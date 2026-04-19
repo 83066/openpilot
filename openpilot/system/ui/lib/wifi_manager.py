@@ -431,6 +431,7 @@ class WifiManager:
         return
 
       self._set_connecting(None)
+      self._enqueue_callbacks(self._disconnected)
 
     elif new_state in (NMDeviceState.PREPARE, NMDeviceState.CONFIG):
       epoch = self._user_epoch
@@ -733,6 +734,15 @@ class WifiManager:
       worker()
     else:
       self._requests.put(worker)
+
+  def disconnect_connection(self, ssid: str, block: bool = False):
+    def worker():
+      self._deactivate_connection(ssid)
+
+    if block:
+      worker()
+    else:
+      threading.Thread(target=worker, daemon=True).start()
 
   def _deactivate_connection(self, ssid: str):
     for active_conn in self._get_active_connections():

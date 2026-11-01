@@ -41,6 +41,8 @@ from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
+from openpilot.sunnypilot.modeld_v2.big_model import (SourceBlender, BigReplyLatch, FrameDelayEstimator,
+                                                      ms_since_eof, nanos_since_boot, select_frame)
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
@@ -54,6 +56,9 @@ from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeC
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
+# phone reply deadline after timestamp_eof: anchored to eof, so a steady 20 Hz loop does not drift
+BIG_REPLY_DEADLINE_MS = 60.
+BIG_WARMUP_FRAMES = 5  # first frames after modeld start or a phone sequence reset use the local model
 
 
 def _pkl_exists(path):
@@ -341,6 +346,13 @@ def main(demo=False):
                   "carControl", "controlsState", "lateralDelay"])
 
   publish_state = PublishState()
+
+  # Phone NPU (xlink Chipmunk via bigmodeld): used whenever a reply makes the deadline, the local model
+  # runs every frame as hot standby. Not used with chestnut, which already runs the big model locally.
+  phone_enabled = not model.chestnut
+  latch = BigReplyLatch(SubMaster(["bigModelReply"]), warmup_replies=BIG_WARMUP_FRAMES)
+  frame_delay_estimator = FrameDelayEstimator()
+  blender = SourceBlender()
   chestnut_state = ChestnutGpuState(pm, model.chestnut) if CHESTNUT else None
 
   # setup filter to track dropped frames
@@ -385,6 +397,7 @@ def main(demo=False):
     if buf_main is None:
       cloudlog.debug("vipc_client_main no frame")
       continue
+    camera_to_model_ms = ms_since_eof(meta_main.timestamp_eof)
 
     if use_extra_client:
       # Keep receiving extra frames until frame id matches main camera
@@ -447,7 +460,7 @@ def main(demo=False):
     bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
     transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
 
-    frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
+    frame_delay = frame_delay_estimator.value / 1e3 if phone_enabled else DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
     lat_action_t = lat_delay + frame_delay + action_delay
     long_action_t = long_delay + frame_delay + action_delay
@@ -491,13 +504,22 @@ def main(demo=False):
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
-      action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
-                                           partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled))
+      small_blendful = partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled)
+      frame = select_frame(
+        model_output, latch=latch, enabled=phone_enabled, run_count=run_count,
+        timestamp_eof=meta_main.timestamp_eof, deadline_after_eof_ms=BIG_REPLY_DEADLINE_MS,
+        warmup_frames=BIG_WARMUP_FRAMES, current_time_ns=nanos_since_boot, blender=blender,
+        action_for=lambda output, lat_t, long_t: model.get_action_from_model(
+          output, prev_action, lat_t, long_t, v_ego, small_blendful if output is model_output else None),
+        action_t=(lat_action_t, long_action_t))
+      model_output = frame.model_output
+      action = log.ModelDataV2.Action(desiredCurvature=float(frame.desired_curvature),
+                                      desiredAcceleration=float(frame.desired_acceleration), shouldStop=bool(frame.should_stop))
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen, meta_constants)
-      modelv2_send.modelV2.big = model.chestnut
+      modelv2_send.modelV2.big = model.chestnut or frame.big_output is not None
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
@@ -516,6 +538,17 @@ def main(demo=False):
       mdv2sp_send.modelDataV2SP.blendfulLeftProb = blendful.l_prob
       mdv2sp_send.modelDataV2SP.blendfulRightProb = blendful.r_prob
       mdv2sp_send.modelDataV2SP.blendfulLaneWidth = float(blendful.lane_width.x)
+      sp = mdv2sp_send.modelDataV2SP
+      sp.bigActionT = [lat_action_t, long_action_t]
+      sp.desireClass = DH.desire
+      sp.bigLatencyMs = frame.eof_to_reply_ms
+      sp.bigLateReplyCount, sp.bigLateReplyMs = latch.take_late_replies()
+      sp.cameraToModelMs = camera_to_model_ms
+      sp.bigSource = frame.source
+      sp.bigDeadlineMs = frame.deadline_ms
+      if (stages := latch.take_stages()) is not None:
+        for k, v in stages.items():
+          setattr(sp.bigStages, k, v)
       drivingdata_send.drivingModelData.meta.laneChangeState = DH.lane_change_state
       drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction
 
@@ -524,6 +557,8 @@ def main(demo=False):
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)
       pm.send('modelDataV2SP', mdv2sp_send)
+      if frame.deadline_ms > 0:  # only frames that waited for a phone reply
+        frame_delay_estimator.update(ms_since_eof(meta_main.timestamp_eof))
     last_vipc_frame_id = meta_main.frame_id
 
 if __name__ == "__main__":

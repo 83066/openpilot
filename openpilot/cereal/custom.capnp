@@ -567,6 +567,37 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
   blendfulRightProb @8 :Float32;
   blendfulLaneWidth @9 :Float32;
 
+  # Phone NPU (xlink Chipmunk, TCP 7070) uplink metadata and per-frame status.
+  bigActionT @10 :List(Float32);   # [lat, long] action_t sent to the phone
+  desireClass @11 :UInt8;          # DH.desire level; bigmodeld derives the pulse edge
+  bigLatencyMs @12 :Float32;       # reply arrival - timestamp_eof, 0 = no reply used this frame
+  cameraToModelMs @13 :Float32;    # timestamp_eof -> modeld frame receive
+  bigLateReplyMs @14 :Float32;     # most recent late reply round trip since last publish
+  bigLateReplyCount @15 :UInt16;
+  bigStages @16 :BigStageTimes;
+  bigSource @17 :BigSource;
+  bigDeadlineMs @18 :Float32;      # reply deadline relative to timestamp_eof, 0 = did not wait
+
+  struct BigStageTimes {
+    captureMs @0 :Float32;
+    warpMs @1 :Float32;
+    pairWaitMs @2 :Float32;
+    encodeMs @3 :Float32;
+    sendMs @4 :Float32;
+    replyWaitMs @5 :Float32;
+    phoneTotalMs @6 :Float32;
+  }
+
+  enum BigSource {
+    off @0;
+    big @1;
+    warmup @2;
+    linkDown @3;
+    timeout @4;
+    late @5;
+    zeroOutput @6;
+  }
+
   enum TurnDirection {
     none @0;
     turnLeft @1;
@@ -613,7 +644,12 @@ struct TrafficRadarState @0xcb9fd56c7057593a {
   stopSafetyAllowed @32 :Bool;  # All STOP gates except raw CAN freshness.
 }
 
-struct CustomReserved11 @0xc2243c65e0340384 {
+struct BigModelReply @0xc2243c65e0340384 {
+  # BGM1 REPLY forwarded by bigmodeld to modeld (wire layout in bigmodeld/frame_codec.h)
+  tEof @0 :UInt64;
+  flags @1 :UInt16;            # bit0 = phone started a new sequence, bit1 = zero image pair used
+  outputs @2 :List(Float32);   # outputs[0:2066)
+  stages @3 :ModelDataV2SP.BigStageTimes;
 }
 
 struct CustomReserved12 @0x9ccdc8676701b412 {

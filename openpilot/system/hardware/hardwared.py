@@ -385,7 +385,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     # - TICI on an upstream tici channel or this fork's dev-sp branch
     build_metadata = get_build_metadata()
     is_unsupported_combo = (COMMA_HARDWARE and HARDWARE.get_device_type() == "tici" and
-                            build_metadata.channel_type != "tici" and build_metadata.channel != "dev-sp")
+                            build_metadata.channel_type != "tici" and build_metadata.channel not in ("dev-sp", "dev-sp-npu"))
     startup_conditions["not_tici"] = not is_unsupported_combo
     onroad_conditions["not_tici"] = not is_unsupported_combo
     set_offroad_alert("Offroad_TiciSupport", is_unsupported_combo, extra_text=build_metadata.channel)

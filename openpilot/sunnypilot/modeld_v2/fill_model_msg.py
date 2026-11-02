@@ -10,6 +10,10 @@ SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
 ConfidenceClass = log.ModelDataV2.ConfidenceClass
 
+# The time basis is fixed; only the three coordinate columns change each frame.
+_PATH_POLY_FIT = np.polynomial.polynomial.polyfit(
+  ModelConstants.T_IDXS, np.eye(len(ModelConstants.T_IDXS)), ModelConstants.POLY_PATH_DEGREE)
+
 
 def get_curvature_from_output(output, plan, vego, lat_action_t, mlsim):
   if not mlsim:
@@ -53,9 +57,9 @@ def fill_xyvat(builder, t, x, y, v, a, x_std=None, y_std=None, v_std=None, a_std
   if a_std is not None:
     builder.aStd = a_std.tolist()
 
-def fill_xyz_poly(builder, degree, x, y, z):
+def fill_xyz_poly(builder, x, y, z):
   xyz = np.stack([x, y, z], axis=1)
-  coeffs = np.polynomial.polynomial.polyfit(ModelConstants.T_IDXS, xyz, deg=degree)
+  coeffs = _PATH_POLY_FIT @ xyz
   builder.xCoefficients = coeffs[:, 0].tolist()
   builder.yCoefficients = coeffs[:, 1].tolist()
   builder.zCoefficients = coeffs[:, 2].tolist()
@@ -113,7 +117,7 @@ def fill_model_msg(base_msg: capnp._DynamicStructBuilder, extended_msg: capnp._D
     temporal_pose.rotStd = net_output_data['plan_stds'][0,0,Plan.ORIENTATION_RATE].tolist()
 
   # poly path
-  fill_xyz_poly(driving_model_data.path, ModelConstants.POLY_PATH_DEGREE, *net_output_data['plan'][0,:,Plan.POSITION].T)
+  fill_xyz_poly(driving_model_data.path, *net_output_data['plan'][0,:,Plan.POSITION].T)
 
   # action (includes lateral planning now)
   modelV2.action = action

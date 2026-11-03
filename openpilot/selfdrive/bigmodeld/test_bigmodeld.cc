@@ -283,7 +283,7 @@ static void test_sender_road_out_goes() {
   CHECK_NEAR(fv.hdr.warp_road[8], 9.0, 1e-6);
   CHECK(std::memcmp(fv.road, road, sizeof road) == 0);
   CHECK(std::memcmp(fv.wide, wide, sizeof wide) == 0);
-  for (size_t i = sock.written.size() - bgm1::kMacSize; i < sock.written.size(); i++) {
+  for (size_t i = sock.written.size() - bgm1::kTailReservedSize; i < sock.written.size(); i++) {
     CHECK(sock.written[i] == 0);
   }
 

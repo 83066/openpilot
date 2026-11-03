@@ -185,10 +185,12 @@ void MetaProvider::fill(uint64_t t_eof, bgm1::FrameHeader* out) const {
   std::lock_guard<std::mutex> lk(mtx_);
   out->t_eof = t_eof;
   const uint64_t now = nanos_since_boot();
+  out->vehicle = {};
   if (vehicle_time_ && std::isfinite(vehicle_speed_) && vehicle_speed_ >= 0 &&
       now >= vehicle_time_ && now - vehicle_time_ < 100000000ULL) {
-    out->vehicle_speed = vehicle_speed_;
-    out->vehicle_time = now;
+    out->vehicle.speed_cm_per_s = uint16_t(std::min(65535.0f, std::round(vehicle_speed_ * 100.0f)));
+    out->vehicle.vehicle_state_flags = bgm1::kVehicleSpeedValid;
+    if (vehicle_speed_ < 0.01f) out->vehicle.vehicle_state_flags |= bgm1::kVehicleStandstill;
   }
   // desire 电平 → pulse 边沿（MODEL_ABI §4.2）：d!=0 且换值才 one-hot 一次，通道 0 恒 0。
   // latch 每 fill 采样一次（fill=一帧模型执行输入，对齐上游 model.run() 内 prev_desire 语义）。

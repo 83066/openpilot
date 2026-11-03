@@ -11,7 +11,7 @@
 //     72  36  warp_road f32[9]（3×3 透视矩阵，行主序，与 lean modeld 送进 frame_prepare 的同义；
 //                v2 起为 C4 已应用的矩阵，仅遥测/dump，App 不再 warp）
 //    108  36  warp_wide f32[9]
-//    144  16  保留（置 0，解析端忽略）
+//    144  16  NAV1 u32 + vehicle_speed f32 + vehicle_time u64; zero means unavailable.
 //    160  ..  road 段（road_len = MsgHdr.len，HEVC Annex-B 码流；v2 = warp 后 512×256 NV12 编码）
 //     ..   4  wide_len u32
 //     ..  ..  wide 段（HEVC Annex-B 码流）
@@ -36,6 +36,7 @@
 // Python 镜像实现见 android/tools/bgm1_frame.py，两端对同一 golden 字节样例互证。
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -87,6 +88,8 @@ struct FrameHeader {
   float action_t[2] = {0};
   float warp_road[9] = {0};
   float warp_wide[9] = {0};
+  float vehicle_speed = 0;
+  uint64_t vehicle_time = 0;
 
   bool road_idr() const { return flags & kFlagRoadIdr; }
   bool wide_idr() const { return flags & kFlagWideIdr; }
@@ -177,6 +180,12 @@ size_t pack_err(const ErrMsg& e, uint8_t* out, size_t cap);
 // 解析完整 ERR（含长度校验；MAC 位本阶段不校验）。
 Err parse_err(const uint8_t* data, size_t size, ErrMsg* out);
 
+// Optional same-connection navigation clock exchange; advertised in HELLO capabilities.
+constexpr uint32_t kCapabilityNavigationClock=1;
+constexpr uint8_t kTypeClockRequest=0x20,kTypeClockReply=0x21,kTypeClockBind=0x22;
+size_t pack_clock(uint8_t type,uint32_t sequence,const std::array<uint64_t,4>& time,uint8_t* out,size_t capacity);
+Err parse_clock(const uint8_t* data,size_t size,uint8_t* type,uint32_t* sequence,std::array<uint64_t,4>* time);
+
 // ---- HELLO（type 0x01，06 号）：连接建立后服务端首条消息（无鉴权，ADR-0003）----
 // 线上布局：MsgHdr（type=0x01，frame_idx=0，len=16）‖ instance_id u64 ‖ max_frame u32 ‖
 // 保留 u32（置 0）‖ MAC（零），线长 48。instance_id 每次服务端启动随机，C4 用来区分
@@ -188,6 +197,7 @@ constexpr size_t kHelloWireSize = kMsgHdrSize + kHelloPayloadSize + kMacSize;  /
 struct Hello {
   uint64_t instance_id = 0;
   uint32_t max_frame = kDefaultMaxSegment;
+  uint32_t capabilities = 0;
 };
 
 // 组完整 HELLO：MsgHdr ‖ payload ‖ MAC（零）。返回写入字节数，cap 不足返回 0。

@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
@@ -355,6 +356,15 @@ class Bigmodeld {
   void reply_thread() {
     setup_realtime("bgm_reply");
     std::vector<uint8_t> buf;
+    bool clock_capable=false,clock_pending=false;uint32_t clock_sequence=0;uint64_t clock_sent=0,last_clock=0;
+    auto probe_clock=[&]{
+      const auto now=nanos_since_boot();
+      if(!hello_seen_ || !clock_capable || clock_pending || now-last_clock<1000000000ULL)return;
+      if(++clock_sequence==0)++clock_sequence;
+      std::array<uint64_t,4> time{now,0,0,0};std::vector<uint8_t> packet(40);
+      bgm1::pack_clock(bgm1::kTypeClockRequest,clock_sequence,time,packet.data(),packet.size());
+      if(sender_->submit_control(sender_->conn_epoch(),std::move(packet))){clock_pending=true;clock_sent=now;last_clock=now;}
+    };
 
     // 坏流/EOF/ERR 统一收尾：记断连 + 走重连路径 + 清半包缓冲（16 号 code-review：Duplicated Code）
     auto fail = [&](const char* why) {
@@ -367,10 +377,12 @@ class Bigmodeld {
 
     while (!do_exit) {
       if (!sender_->connected()) {
+        clock_capable=false;clock_pending=false;last_clock=0;
         hello_seen_ = false;
         util::sleep_for(50);
         continue;
       }
+      probe_clock();
       uint8_t tmp[8192];
       int n = sock_.read_some(tmp, sizeof tmp);
       if (n < 0) {
@@ -391,6 +403,8 @@ class Bigmodeld {
         size_t need = 0;
         if (type == bgm1::kTypeHello && len == bgm1::kHelloPayloadSize) {
           need = bgm1::kHelloWireSize;
+        } else if (type == bgm1::kTypeClockReply && len == 24 && clock_capable) {
+          need=56;
         } else if (type == bgm1::kTypeReply && len == bgm1::kReplyPayloadSize) {
           need = bgm1::kReplyWireSize;
         } else if (type == bgm1::kTypeErr && len == bgm1::kErrPayloadSize) {
@@ -411,7 +425,7 @@ class Bigmodeld {
             fail("HELLO 非法/重复");
             break;
           }
-          hello_seen_ = true;
+          hello_seen_ = true;clock_capable=(h.capabilities & bgm1::kCapabilityNavigationClock)!=0;clock_pending=false;last_clock=0;probe_clock();
           max_segment_.store(h.max_frame, std::memory_order_relaxed);  // 段长上限以 HELLO 为准（spec）
           link_.on_hello(h.instance_id);
           link_state_write();
@@ -420,6 +434,11 @@ class Bigmodeld {
         } else if (!hello_seen_) {
           fail("首条消息不是 HELLO");
           break;
+        } else if (type == bgm1::kTypeClockReply) {
+          uint8_t parsed_type=0;uint32_t sequence=0;std::array<uint64_t,4> time{};
+          if(!clock_pending || bgm1::parse_clock(buf.data(),need,&parsed_type,&sequence,&time)!=bgm1::Err::kOk || sequence!=clock_sequence || time[0]!=clock_sent){fail("CLOCK reply invalid");break;}
+          time[3]=nanos_since_boot();std::vector<uint8_t> packet(64);bgm1::pack_clock(bgm1::kTypeClockBind,sequence,time,packet.data(),packet.size());
+          sender_->submit_control(sender_->conn_epoch(),std::move(packet));clock_pending=false;last_clock=time[3];
         } else if (type == bgm1::kTypeReply) {
           const uint64_t reply_ns = nanos_since_boot();
           bgm1::Reply r;
@@ -466,7 +485,7 @@ class Bigmodeld {
 
   // ===== 标定/输入元数据线程：extrinsicsCalibration.rpyCalib + modelDataV2SP → 帧头 =====
   void calib_thread() {
-    SubMaster sm({"extrinsicsCalibration", "modelDataV2SP"});
+    SubMaster sm({"extrinsicsCalibration", "modelDataV2SP", "carState"});
     Params params;
     while (!do_exit) {
       sm.update(1000);
@@ -479,6 +498,10 @@ class Bigmodeld {
           const float offset = std::strtof(params.get("CameraOffset").c_str(), nullptr);
           meta_.set_rpy(r, height.size() ? height[0] : 1.22f, offset);
         }
+      }
+      if (sm.updated("carState")) {
+        meta_.set_vehicle_state(sm["carState"].getCarState().getVEgo(),
+                                sm.valid("carState") ? sm["carState"].getLogMonoTime() : 0);
       }
       // 04 号 C-2：modeld 权威元数据（电平采样，迟到 ≤2 帧按 04 号口径接受）
       if (sm.updated("modelDataV2SP")) {

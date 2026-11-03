@@ -75,7 +75,11 @@ void pack_frame_header(const FrameHeader& hdr, uint8_t out[kFrameHdrSize]) {
   for (int i = 0; i < 2; i++) put_f32(out + 64 + 4 * i, hdr.action_t[i]);
   for (int i = 0; i < 9; i++) put_f32(out + 72 + 4 * i, hdr.warp_road[i]);
   for (int i = 0; i < 9; i++) put_f32(out + 108 + 4 * i, hdr.warp_wide[i]);
-  // 144..159 保留，置 0
+  if (hdr.vehicle_time) {
+    put_u32(out + 144, 0x3156414e);
+    put_f32(out + 148, hdr.vehicle_speed);
+    put_u64(out + 152, hdr.vehicle_time);
+  }
 }
 
 Err parse_msg_hdr(const uint8_t in[kMsgHdrSize], uint8_t* type, uint16_t* flags,
@@ -102,6 +106,10 @@ Err parse_frame_header(const uint8_t in[kFrameHdrSize], FrameHeader* out) {
   for (int i = 0; i < 2; i++) h.action_t[i] = get_f32(in + 64 + 4 * i);
   for (int i = 0; i < 9; i++) h.warp_road[i] = get_f32(in + 72 + 4 * i);
   for (int i = 0; i < 9; i++) h.warp_wide[i] = get_f32(in + 108 + 4 * i);
+  if (get_u32(in + 144) == 0x3156414e) {
+    h.vehicle_speed = get_f32(in + 148);
+    h.vehicle_time = get_u64(in + 152);
+  }
   if (out) *out = h;
   return Err::kOk;
 }
@@ -205,7 +213,8 @@ size_t pack_hello(const Hello& h, uint8_t* out, size_t cap) {
   put_msg_hdr(out, kTypeHello, 0, 0, uint32_t(kHelloPayloadSize));
   put_u64(out + kMsgHdrSize, h.instance_id);
   put_u32(out + kMsgHdrSize + 8, h.max_frame);
-  // 保留 u32 与尾部 16 B MAC 置零
+  put_u32(out + kMsgHdrSize + 12, h.capabilities);
+  // 尾部 16 B MAC 置零
   return kHelloWireSize;
 }
 
@@ -220,8 +229,25 @@ Err parse_hello(const uint8_t* data, size_t size, Hello* out) {
   Hello h;
   h.instance_id = get_u64(data + kMsgHdrSize);
   h.max_frame = get_u32(data + kMsgHdrSize + 8);
+  h.capabilities = get_u32(data + kMsgHdrSize + 12);
   if (out) *out = h;
   return Err::kOk;
+}
+
+size_t pack_clock(uint8_t type,uint32_t sequence,const std::array<uint64_t,4>& time,uint8_t* out,size_t capacity){
+  const size_t count=type==kTypeClockRequest?1:type==kTypeClockReply?3:type==kTypeClockBind?4:0;
+  const size_t bytes=kMsgHdrSize+count*8+kMacSize;
+  if(!count || !sequence || capacity<bytes)return 0;
+  std::memset(out,0,bytes);put_msg_hdr(out,type,0,sequence,count*8);
+  for(size_t i=0;i<count;++i)put_u64(out+kMsgHdrSize+i*8,time[i]);return bytes;
+}
+Err parse_clock(const uint8_t* data,size_t size,uint8_t* type,uint32_t* sequence,std::array<uint64_t,4>* time){
+  if(size<kMsgHdrSize)return Err::kTruncated;
+  uint16_t flags=0;uint32_t length=0;*type=data[5];auto result=parse_msg_hdr_typed(data,*type,&flags,sequence,&length);if(result!=Err::kOk)return result;
+  const size_t count=*type==kTypeClockRequest?1:*type==kTypeClockReply?3:*type==kTypeClockBind?4:0;
+  if(!count || flags || !*sequence)return Err::kBadType;
+  if(length!=count*8 || size!=kMsgHdrSize+count*8+kMacSize)return Err::kLenMismatch;
+  time->fill(0);for(size_t i=0;i<count;++i)(*time)[i]=get_u64(data+kMsgHdrSize+i*8);return Err::kOk;
 }
 
 }  // namespace bgm1

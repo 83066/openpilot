@@ -546,6 +546,9 @@ def main(demo=False):
       sp.cameraToModelMs = camera_to_model_ms
       sp.bigSource = frame.source
       sp.bigDeadlineMs = frame.deadline_ms
+      nav_flags = latch.navigation_flags(meta_main.timestamp_eof) if frame.big_output is not None else 0
+      sp.navigationModel = bool(nav_flags & 4)
+      sp.navigationActive = bool(nav_flags & 8)
       if (stages := latch.take_stages()) is not None:
         for k, v in stages.items():
           setattr(sp.bigStages, k, v)

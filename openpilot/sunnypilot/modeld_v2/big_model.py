@@ -107,6 +107,7 @@ class _Reply(NamedTuple):
   eof_to_reply_ms: float
   arrival_ns: int
   warming: bool = False
+  flags: int = 0
 
 
 class BigReplyLatch:
@@ -125,6 +126,7 @@ class BigReplyLatch:
     self._replies_since_reset = warmup_replies
     self._cv = threading.Condition()
     self._last: _Reply | None = None
+    self._accepted_navigation = (0, 0)
     self._last_seen = 0.0
     self._gave_up_t_eof = 0   # 最近一帧没用上 REPLY 的 tEof；tEof ≤ 它的 REPLY 一到就是迟到
     self._late_count = 0
@@ -141,7 +143,7 @@ class BigReplyLatch:
       if t_eof <= self._gave_up_t_eof:
         self._late_count += 1
         self._late_ms = eof_to_reply_ms
-      self._last = _Reply(t_eof, outputs, eof_to_reply_ms, arrival_ns, warming)
+      self._last = _Reply(t_eof, outputs, eof_to_reply_ms, arrival_ns, warming, flags)
       self._last_seen = time.monotonic()
       if stages is not None:
         # ponytail: 一帧周期内到两个 REPLY 只留最新的分段（罕见）
@@ -164,6 +166,11 @@ class BigReplyLatch:
   def link_alive(self) -> bool:
     return time.monotonic() - self._last_seen < self.alive_s
 
+  def navigation_flags(self, t_eof: int) -> int:
+    with self._cv:
+      accepted_eof, flags = self._accepted_navigation
+      return flags if accepted_eof == t_eof else 0
+
   def wait_for(self, t_eof: int, deadline_ns: int) -> tuple[np.ndarray | None, float, str]:
     """要 tEof 匹配的当帧 REPLY：已到且按时立即返回（零等待），否则等到 deadline。
     返回 (outputs[2066) f32, REPLY 往返 ms, 'big')；超时 (None, 0., 'timeout')、迟到 (None, 0., 'late')；
@@ -177,6 +184,7 @@ class BigReplyLatch:
           if r.arrival_ns <= deadline_ns:
             if r.warming:
               return None, r.eof_to_reply_ms, 'warmup'
+            self._accepted_navigation = (t_eof, r.flags & 12)
             return r.outputs, r.eof_to_reply_ms, 'big'
           # 票面「按截止时刻择优」：迟到 REPLY（往返超预算）已在手也不用，落小模型兜底
           self._gave_up_t_eof = t_eof

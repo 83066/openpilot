@@ -1,4 +1,5 @@
 #include "frame_meta.h"
+#include "common/timing.h"
 
 #include <cmath>
 #include <cstring>
@@ -174,9 +175,21 @@ void MetaProvider::reset_desire_latch() {
   prev_desire_class_ = 0;
 }
 
+void MetaProvider::set_vehicle_state(float speed, uint64_t timestamp) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  vehicle_speed_ = speed;
+  vehicle_time_ = timestamp;
+}
+
 void MetaProvider::fill(uint64_t t_eof, bgm1::FrameHeader* out) const {
   std::lock_guard<std::mutex> lk(mtx_);
   out->t_eof = t_eof;
+  const uint64_t now = nanos_since_boot();
+  if (vehicle_time_ && std::isfinite(vehicle_speed_) && vehicle_speed_ >= 0 &&
+      now >= vehicle_time_ && now - vehicle_time_ < 100000000ULL) {
+    out->vehicle_speed = vehicle_speed_;
+    out->vehicle_time = now;
+  }
   // desire 电平 → pulse 边沿（MODEL_ABI §4.2）：d!=0 且换值才 one-hot 一次，通道 0 恒 0。
   // latch 每 fill 采样一次（fill=一帧模型执行输入，对齐上游 model.run() 内 prev_desire 语义）。
   for (int i = 0; i < 8; i++) out->desire[i] = 0.f;

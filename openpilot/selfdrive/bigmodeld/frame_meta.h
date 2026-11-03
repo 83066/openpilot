@@ -55,6 +55,7 @@ class MetaProvider {
   // 新序列首帧组帧前调用（双路 IDR 恢复/重连 = App 侧 new_seq，bgm1_server.cpp）：
   // MODEL_ABI §4.3 清 previousDesire，持续中的 desire 在新序列首帧重出 pulse。
   void reset_desire_latch();
+  void set_vehicle_state(float speed, uint64_t timestamp);
 
   // 生成一帧的头元数据。t_eof = road 帧 timestamp_eof（ns）。
   // 只填 t_eof/desire/traffic_convention/action_t/warp_*；flags/frame_idx/road_len/wide_len 归调用方。
@@ -75,6 +76,8 @@ class MetaProvider {
   float camera_height_ = 1.22f;
   float warp_road_[9] = {0};
   float warp_wide_[9] = {0};
+  float vehicle_speed_ = 0;
+  uint64_t vehicle_time_ = 0;
   float action_t_[2] = {0.f, 0.f};
   uint8_t desire_class_ = 0;
   mutable uint8_t prev_desire_class_ = 0;  // pulse 边沿 latch：每次 fill() 采样

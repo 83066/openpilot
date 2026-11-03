@@ -37,6 +37,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -98,6 +99,7 @@ class UplinkSender {
 
   // 发送循环单步（发送线程）；返回本次是否有进展（无进展时调用方可以小睡）。
   bool step();
+  bool submit_control(ConnEpoch epoch,std::vector<uint8_t> bytes);
 
   // step() 无进展时发送线程在此等：有 submit_* / notify_disconnect 即返回 true，否则超时 false。
   // 超时按状态定、以 max_wait_ms 封顶（调用方的退出检查周期）：空闲只等事件；在途帧只等 wide
@@ -156,6 +158,9 @@ class UplinkSender {
   std::condition_variable work_cv_;
   bool work_pending_ = false;  // submit_* 置位、wait_for_work 消费
   bool connected_ = false;
+  std::deque<std::vector<uint8_t>> controls_;
+  size_t control_sent_=0;
+  uint64_t control_progress_ms_=0;
   ConnEpoch conn_epoch_{};  // 每次建连 +1（kNewConnection 事件带出）
   bool stream_open_ = false;  // 序列头门：已发出合格双路 IDR 对
   int connect_failures_ = 0;

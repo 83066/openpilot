@@ -189,7 +189,7 @@ procs += [
   PythonProcess("alert_output", "openpilot.sunnypilot.system.alert_output",
                 lambda started, params, CP: not PC and get_hardware_profile() == HardwareProfile.C3XL),
 
-  PythonProcess("phonelinkd", "openpilot.system.phonelinkd", always_run, enabled=not PC),
+  PythonProcess("phonelinkd", "openpilot.system.phonelinkd", always_run, enabled=not PC, restart_if_crash=True),
 
   # Models
   PythonProcess("models_manager", "openpilot.sunnypilot.models.manager", only_offroad),

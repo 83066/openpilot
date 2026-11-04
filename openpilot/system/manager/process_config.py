@@ -189,6 +189,8 @@ procs += [
   PythonProcess("alert_output", "openpilot.sunnypilot.system.alert_output",
                 lambda started, params, CP: not PC and get_hardware_profile() == HardwareProfile.C3XL),
 
+  PythonProcess("phonelinkd", "openpilot.system.phonelinkd", always_run, enabled=not PC),
+
   # Models
   PythonProcess("models_manager", "openpilot.sunnypilot.models.manager", only_offroad),
   NativeProcess("modeld_tinygrad", "openpilot/sunnypilot/modeld_v2", ["./modeld"], and_(only_onroad, is_tinygrad_model)),

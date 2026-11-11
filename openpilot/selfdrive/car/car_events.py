@@ -148,7 +148,7 @@ class CarEvents:
       events.add(EventName.gasPressedOverride)
     if CS.vehicleSensorsInvalid:
       events.add(EventName.vehicleSensorsInvalid)
-    if CS.invalidLkasSetting:
+    if CS.invalidLkasSetting and self.CP.brand != 'tesla':  # owner choice: stock Tesla AP active is not an alert
       events.add(EventName.invalidLkasSetting)
     if CS.lowSpeedAlert:
       events.add(EventName.belowSteerSpeed)

@@ -384,6 +384,9 @@ class Device(DeviceSP):
 
       clipped_brightness = float(np.interp(clipped_brightness, [0, 1], [min_brightness, 100]))
 
+    if gui_app.sunnypilot_ui() and ui_state.screen_brightness:
+      clipped_brightness = ui_state.screen_brightness
+
     brightness = round(self._brightness_filter.update(clipped_brightness))
 
     if gui_app.sunnypilot_ui():

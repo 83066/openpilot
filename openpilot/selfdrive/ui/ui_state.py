@@ -386,6 +386,7 @@ class Device(DeviceSP):
 
     if gui_app.sunnypilot_ui() and ui_state.screen_brightness:
       clipped_brightness = ui_state.screen_brightness
+      self._brightness_filter.x = clipped_brightness  # apply menu steps immediately
 
     brightness = round(self._brightness_filter.update(clipped_brightness))
 

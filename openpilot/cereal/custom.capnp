@@ -576,6 +576,7 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
   bigLateReplyCount @15 :UInt16;
   bigStages @16 :BigStageTimes;
   bigSource @17 :BigSource;
+  navLaneChange @21 :Int8;        # one-frame stalk request: -1 left, 1 right, 0 none
   navigationModel @19 :Bool;      # adopted phone frame uses a navigation-capable model
   navigationActive @20 :Bool;     # adopted frame used fresh navigation inputs
   bigDeadlineMs @18 :Float32;      # reply deadline relative to timestamp_eof, 0 = did not wait

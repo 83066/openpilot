@@ -46,6 +46,12 @@ class LaneChangeSettingsLayout(Widget):
                       f"2 {tr('s')}" if x == 4 else
                       f"3 {tr('s')}")
     )
+    self._nav_lane_change = toggle_item_sp(
+      param="NavLaneChange",
+      title=lambda: tr("Navigation Lane Change"),
+      description=lambda: tr("Tesla only. When the phone navigation model predicts a lane change, activate the vehicle's turn signal "
+                             "and use lane change assistance. Select Nudgeless above to complete lane changes without steering input."),
+    )
     self._bsm_delay = toggle_item_sp(
       param="AutoLaneChangeBsmDelay",
       title=lambda: tr("Auto Lane Change: Delay with Blind Spot"),
@@ -60,6 +66,8 @@ class LaneChangeSettingsLayout(Widget):
 
     items = [
       self._lane_change_timer,
+      LineSeparatorSP(40),
+      self._nav_lane_change,
       LineSeparatorSP(40),
       self._bsm_delay,
       LineSeparatorSP(40),

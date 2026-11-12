@@ -8,6 +8,9 @@ adding Tesla branches throughout generic card.
 import time
 from typing import Any
 
+from opendbc.car.can_definitions import CanData
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import MIN_SPEED, SPACING_NS
+
 from openpilot.sunnypilot.selfdrive.car.tesla.ambient_lighting import AmbientLightingController
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import snapshot_as_dict
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode
@@ -21,7 +24,7 @@ CONTEXT_STALE_S = 0.2
 LIGHTING_STALE_NS = 2_000_000_000
 LIGHTING_MESSAGE = "ID3F5VCFRONT_lighting"
 DISPLAY_MESSAGE = "UI_status2"
-CONTEXT_SERVICES = ("selfdriveStateSP",)
+CONTEXT_SERVICES = ("selfdriveStateSP", "modelV2", "modelDataV2SP")
 
 
 def longitudinal_context(sm, now: float) -> tuple[int, bool, bool, float, bool, bool, bool, float, bool, float, bool]:
@@ -73,6 +76,12 @@ class TeslaCardAdapter:
     self.speed_limit_assist_configured: bool | None = None
     self.ambient = AmbientLightingController() if self.enabled else None
 
+    self.nav_enabled = False
+    self.nav_param_ns = 0
+    self.nav_template = None
+    self.nav_template_ns = self.nav_sent_ns = self.nav_pulse_until = 0
+    self.nav_last_tap = -SPACING_NS
+    self.nav_turn = 0
     self._startup_configured = False
     if params is not None:
       self.service_params(params)
@@ -117,6 +126,9 @@ class TeslaCardAdapter:
 
     for mono_time, frames in can_list:
       for address, data, source in frames:
+        if source == self.VEHICLE_BUS and address == 0x249:
+          self.nav_template = bytes(data) if len(data) == 4 and data[2] & 0x0F == 0 else None
+          self.nav_template_ns = mono_time
         if self.ambient is not None:
           self.ambient.observe_frame(mono_time, address, data, source)
         if update_template is not None and source == self.VEHICLE_BUS and address == self.SPEED_BUTTON_ADDRESS:
@@ -132,9 +144,45 @@ class TeslaCardAdapter:
     left_level = int(getattr(state, "tesla_blindspot_left_level", 2 if getattr(car_state, "leftBlindspot", False) else 0))
     right_level = int(getattr(state, "tesla_blindspot_right_level", 2 if getattr(car_state, "rightBlindspot", False) else 0))
     self.ambient.update_blindspot(left_level, right_level, self._night_mode(now_nanos), now_nanos)
-    return self.ambient.take_can_sends(now_nanos)
+    sends = self.ambient.take_can_sends(now_nanos)
+    model = self.sm['modelDataV2SP']
+    cs = car_state
+    safe = (self.nav_enabled and cs.canValid and car_control.latActive and cs.vEgo >= MIN_SPEED and
+            not (cs.steeringPressed or cs.gasPressed or cs.brakePressed))
+    fresh = (self.sm.valid['modelDataV2SP'] and
+             0 <= now_nanos - self.sm.logMonoTime['modelDataV2SP'] <= 200_000_000)
+    direction = model.navLaneChange if self.sm.updated['modelDataV2SP'] and fresh else 0
+    if (safe and direction in (-1, 1) and not self.nav_turn and
+        now_nanos - self.nav_last_tap >= SPACING_NS and model.navigationActive and model.navigationModel and
+        not (cs.leftBlinker or cs.rightBlinker) and str(self.sm['modelV2'].meta.laneChangeState) == 'off' and
+        not (cs.leftBlindspot if direction == -1 else cs.rightBlindspot)):
+      self.nav_turn = 6 if direction == -1 else 2
+      self.nav_pulse_until = now_nanos + 600_000_000
+      self.nav_last_tap = now_nanos
+    if (not safe or not fresh or not model.navigationActive or not model.navigationModel or now_nanos >= self.nav_pulse_until or
+        (cs.leftBlindspot if self.nav_turn == 6 else cs.rightBlindspot)):
+      self.nav_turn = 0
+    if (self.nav_turn and self.nav_template is not None and self.nav_template_ns > self.nav_sent_ns and
+        0 <= now_nanos - self.nav_template_ns <= 300_000_000):
+      data = bytearray(self.nav_template)
+      counter = (data[1] + 1) & 0x0F
+      data[1] = (data[1] & 0xF0) | counter
+      data[2] = (data[2] & 0xF8) | self.nav_turn
+      crc = 0
+      for value in (data[1] & 0xF0, data[2], data[3], 0):
+        crc ^= value
+        for _ in range(8):
+          crc = ((crc << 1) ^ 0x2F) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+      data[0] = crc ^ (0x9B, 0xE8, 0x2A, 0xD3, 0xD3, 0x83, 0x4C, 0x5E, 0x3F, 0x5E, 0xE2, 0x28, 0x3A, 0x13, 0xAF, 0xCE)[counter]
+      sends.append(CanData(0x249, bytes(data), self.VEHICLE_BUS))
+      self.nav_sent_ns = self.nav_template_ns
+    return sends
 
   def service_params(self, params) -> None:
+    now_ns = time.monotonic_ns()
+    if now_ns - self.nav_param_ns >= 1_000_000_000:
+      self.nav_enabled = params.get_bool("NavLaneChange")
+      self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
       update_config = getattr(getattr(self.car_interface, "CS", None), "update_config", None)
       if update_config is not None:

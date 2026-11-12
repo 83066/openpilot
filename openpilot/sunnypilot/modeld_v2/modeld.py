@@ -43,7 +43,8 @@ from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.modeld_v2.big_model import (SourceBlender, BigReplyLatch, FrameDelayEstimator,
                                                       ms_since_eof, nanos_since_boot, select_frame)
-from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
+from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan, Meta
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import Decider, MIN_SPEED
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
@@ -381,6 +382,9 @@ def main(demo=False):
   prev_action = log.ModelDataV2.Action()
 
   DH = DesireHelper()
+  nav_decider = Decider()
+  nav_enabled = False
+  nav_param_ns = 0
   meta_constants = load_meta_constants()
   RELC = RoadEdgeLaneChangeController()
   blendful = Blendful()
@@ -421,6 +425,10 @@ def main(demo=False):
       meta_extra = meta_main
 
     sm.update(0)
+    now_ns = time.monotonic_ns()
+    if now_ns - nav_param_ns >= 1_000_000_000:
+      nav_enabled = params.get_bool("NavLaneChange")
+      nav_param_ns = now_ns
     desire = DH.desire
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
@@ -549,6 +557,14 @@ def main(demo=False):
       nav_flags = latch.navigation_flags(meta_main.timestamp_eof) if frame.big_output is not None else 0
       sp.navigationModel = bool(nav_flags & 4)
       sp.navigationActive = bool(nav_flags & 8)
+      cs = sm['carState']
+      ready = (nav_enabled and sm.all_checks(['carState', 'carControl']) and sm['carControl'].latActive and
+               cs.vEgo >= MIN_SPEED and not (cs.steeringPressed or cs.gasPressed or cs.brakePressed or
+               cs.leftBlinker or cs.rightBlinker) and DH.lane_change_state == log.LaneChangeState.off)
+      sp.navLaneChange = nav_decider.update(
+        now_ns, nav_enabled and sp.navigationModel and sp.navigationActive, frame.big_output is not None,
+        model_output['meta'][0, Meta.LEFT_BLINKER], model_output['meta'][0, Meta.RIGHT_BLINKER],
+        ready, cs.leftBlindspot, cs.rightBlindspot)
       if (stages := latch.take_stages()) is not None:
         for k, v in stages.items():
           setattr(sp.bigStages, k, v)

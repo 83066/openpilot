@@ -76,6 +76,9 @@ def always_run(started: bool, params: Params, CP: car.CarParams) -> bool:
 def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started
 
+def ble_turn_intent(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and CP.brand == "tesla" and bool(params.get("TeslaBleTurnSignalDevice", return_default=True))
+
 def navigation(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and params.get_bool("NavigationEnabled")
 
@@ -185,6 +188,8 @@ procs = [
 
 # sunnypilot
 procs += [
+  PythonProcess("ble_turn_intentd", "openpilot.sunnypilot.selfdrive.car.tesla.ble_turn_intentd",
+                ble_turn_intent, restart_if_crash=True),
   PythonProcess("trafficcontrold", "openpilot.sunnypilot.selfdrive.traffic_control.trafficcontrold", only_onroad),
   PythonProcess("alert_output", "openpilot.sunnypilot.system.alert_output",
                 lambda started, params, CP: not PC and get_hardware_profile() == HardwareProfile.C3XL),

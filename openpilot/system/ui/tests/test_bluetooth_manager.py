@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from contextlib import contextmanager
+from collections import deque
 
 from jeepney.low_level import HeaderFields
 from openpilot.system.ui.lib.bluetooth_manager import ADAPTER, DEVICE, BluetoothManager
@@ -62,3 +64,43 @@ class TestBluetoothManager(TestCase):
     self.manager.__dict__["_bus"] = SimpleNamespace(send_and_get_reply=Mock(side_effect=TimeoutError("device unavailable")))
     with self.assertRaises(TimeoutError):
       self.manager.set_connected(self.device, True)
+
+  def test_gatt_stream_accepts_unpaired_firmware_and_handles_disconnect(self):
+    service = self.device + "/service0001"
+    characteristic = service + "/char0002"
+    props = self.objects[self.device][DEVICE]
+    props.update(Paired=("b", False), ServicesResolved=("b", True))
+    self.objects[service] = {"org.bluez.GattService1": {
+      "Device": ("o", self.device), "UUID": ("s", "service-uuid")}}
+    self.objects[characteristic] = {"org.bluez.GattCharacteristic1": {
+      "Service": ("o", service), "UUID": ("s", "tx-uuid"), "Flags": ("as", ["notify"])}}
+    signals = deque()
+
+    @contextmanager
+    def signal_filter(*args, **kwargs):
+      yield signals
+
+    monitor = Mock()
+    monitor.__enter__ = Mock(return_value=monitor)
+    monitor.__exit__ = Mock(return_value=False)
+    monitor.filter.side_effect = signal_filter
+
+    def call(message, **kwargs):
+      if message.header.fields[HeaderFields.member] == "StartNotify":
+        signals.extend([
+          SimpleNamespace(header=SimpleNamespace(fields={HeaderFields.path: characteristic}),
+                          body=("org.bluez.GattCharacteristic1", {"Value": ("ay", bytes(range(16)))}, [])),
+          SimpleNamespace(header=SimpleNamespace(fields={HeaderFields.path: self.device}),
+                          body=(DEVICE, {"Connected": ("b", False)}, [])),
+        ])
+      return SimpleNamespace(body=())
+
+    monitor.send_and_get_reply.side_effect = call
+    with patch("openpilot.system.ui.lib.bluetooth_manager.open_dbus_connection", return_value=monitor):
+      stream = self.manager.notifications("11:22:33:44:55:66", "service-uuid", "tx-uuid")
+      self.assertEqual(next(stream), bytes(range(16)))
+      with self.assertRaises(ConnectionError):
+        next(stream)
+      self.assertIn("Connect", self.members())
+      with self.assertRaises(ValueError):
+        next(self.manager.notifications("11:22:33:44:55:66", "wrong-service", "tx-uuid"))

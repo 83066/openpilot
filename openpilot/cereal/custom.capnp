@@ -655,7 +655,15 @@ struct BigModelReply @0xc2243c65e0340384 {
   stages @3 :ModelDataV2SP.BigStageTimes;
 }
 
-struct CustomReserved12 @0x9ccdc8676701b412 {
+struct BleTurnIntent @0x9ccdc8676701b412 {
+  direction @0 :Direction;
+  receivedNanos @1 :UInt64;
+  sourceAddress @2 :Text;
+  enum Direction {
+    none @0;
+    left @1;
+    right @2;
+  }
 }
 
 struct CustomReserved13 @0xcd96dafb67a082d0 {

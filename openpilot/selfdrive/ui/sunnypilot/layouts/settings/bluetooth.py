@@ -4,6 +4,7 @@ from collections.abc import Callable
 from functools import partial
 
 from jeepney.wrappers import DBusErrorResponse
+from openpilot.common.params import Params
 
 from openpilot.system.ui.lib.bluetooth_manager import BluetoothManager, BluetoothState
 from openpilot.system.ui.lib.multilang import tr
@@ -25,6 +26,8 @@ class BluetoothLayout(Widget):
     self._error = ""
     self._last_refresh = 0.0
     self._visible = False
+    self._params = Params()
+    self._peer = self._params.get("TeslaBleTurnSignalDevice", return_default=True)
 
     self._power_action = ToggleActionSP(enabled=lambda: self._state.available and self._future is None)
     power = ListItemSP(lambda: tr("Bluetooth"), action_item=self._power_action,
@@ -41,12 +44,22 @@ class BluetoothLayout(Widget):
     unavailable.set_visible(lambda: not self._state.available and self._future is None)
     empty = ListItemSP(lambda: tr("Scanning...") if self._state.scanning else tr("No devices found"))
     empty.set_visible(lambda: self._state.powered and not self._devices)
-    self._items = [power, address, scan, error, unavailable, empty]
+    self._turn_action = ToggleActionSP(enabled=lambda: self._future is None and
+                                     (bool(self._peer) or sum(d.connected for d in self._state.devices) == 1))
+    self._turn_action.set_state(bool(self._peer))
+    turn = ListItemSP(lambda: tr("CH CAN turn signals"), action_item=self._turn_action,
+                     description=lambda: self._peer or tr("Connect one ESP32 CH CAN device, then enable. Takes effect after restart."),
+                     callback=self._set_turn_peer)
+    self._items = [power, address, scan, turn, error, unavailable, empty]
     self._scroller = self._child(Scroller(self._items, spacing=0, line_separator=True))
 
   def _submit(self, operation: Callable[[], BluetoothState]):
     self._error = ""
     self._future = self._executor.submit(operation)
+
+  def _set_turn_peer(self):
+    self._peer = next(d.address for d in self._state.devices if d.connected) if self._turn_action.get_state() else ""
+    self._params.put("TeslaBleTurnSignalDevice", self._peer, block=True)
 
   def show_event(self):
     super().show_event()

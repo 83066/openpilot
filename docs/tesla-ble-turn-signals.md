@@ -1,0 +1,22 @@
+# ESP32 CH CAN 转向意图
+
+目标为 dev-sp-npu。ESP32 只上报 CH CAN；C3 经现有 Panda / VEHICLE bus 1 发送 SCCM 0x249 转向灯轻拨报文。不向 ESP32 下发 CAN，不改 ESP32 或 Panda 固件。
+
+蓝牙设置中先连接一台 ESP32，再开启 `CH CAN turn signals`。仅有一台已连接设备时才能新选地址；开关显示已选地址。改动后重启生效，关闭开关后重启恢复原来的导航转向灯路径。接收端校验所选地址、Nordic UART 服务 6e400001-b5a3-f393-e0a9-e50e54dccaec 和通知特征 6e400003-b5a3-f393-e0a9-e50e54dccaec。Kimi 固件的通知特征不要求配对认证，不强制 BlueZ Paired=true。
+
+通知长度为 16：ID uint32 little-endian、DLC、flags（bit0 扩展帧，bit1 RTR）、8 字节数据、2 字节保留零。仅标准数据帧 0x24A / DLC8 的 data[7]&3 产生意图：2 左、3 右、0/1 无。格式异常让接收进程退出并发布无效状态。该固件不带源时间戳或序号，receivedNanos 仅是 C3 收到通知的时间，不能证明 ESP32 上游数据年龄。
+
+bleTurnIntent 使用 Event 槽 138、原 CustomReserved12 类型 ID；保持 bigModelReply 槽 137 和全部 NPU 字段不变。仅 card 负责 CAN 输出，接收进程只发布意图。
+
+首次连接先等待无方向意图，再接受新的左/右边沿。通知超过 2 秒、断连、无效输入、源地址变化、手动拨杆、盲区、相反方向灯、双闪或退出横向控制时停止请求。无方向意图结束当前脉冲。必须有有效 CAN、原车中立拨杆模板（250ms 内且在意图之后）及 UI_warning（500ms 内）。模板 checksum 和原车字段均校验，发送仅更改方向、counter 和 checksum。
+
+仅在 C3 enabled 且 latActive、没有踩踏板或手动转向时工作。脉冲最长 350ms，发送间隔至少 50ms，启动间隔至少 3 秒，匹配现有 Panda 每 10 秒最多 30 帧的限制。offroad 不运行接收进程，noOutput 仍禁止所有发送。BLE 配置存在时由 BLE 独占本功能的拨杆输出，避免与导航意图重复发送；不改导航模型或 NPU 推理。自动亮灯不允许免确认自动变道。
+
+检查：
+
+```sh
+python -m unittest -q openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ble_turn_intent openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ble_turn_signals openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ble_turn_intentd openpilot.system.ui.tests.test_bluetooth_manager
+python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ble_turn_signals_e2e
+```
+
+第二项使用隔离 Params/IPC 和编译的 Panda 安全库，覆盖 CH 通知解码、左右输出、断连撤销和控制权撤销，不向真实 CAN 发包。现场 BLE 通知、车辆实际灯光仍需分别验证。

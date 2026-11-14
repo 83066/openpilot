@@ -97,6 +97,7 @@ _services: dict[str, tuple] = {
   "modelDataV2SP": (True, 20., 10, QueueSize.BIG),
   "trafficRadarState": (True, 20., 5, QueueSize.SMALL),
   "bigModelReply": (False, 0., None, QueueSize.BIG),
+  "bleTurnIntent": (True, 0., 1),
   "liveLocationKalman": (True, 20.),
 
   # debug

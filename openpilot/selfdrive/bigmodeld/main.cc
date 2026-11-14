@@ -438,7 +438,7 @@ class Bigmodeld {
           const auto& nav = r.nav_ext;
           if ((nav.present_flags & bgm1::kNavPresentNavState) && nav.nav_state.age_ms < 2000) {
             if (nav.nav_state.nav_input_flags & 3) flags |= 4;
-            if ((nav.nav_state.nav_input_flags & 3) == 3 && (nav.nav_health_flags & bgm1::kNavHealthNavOk)) flags |= 8;
+            if ((nav.nav_state.nav_input_flags & 3) != 0 && (nav.nav_health_flags & bgm1::kNavHealthNavOk)) flags |= 8;
           }
           br.setFlags(flags);
           auto outs = br.initOutputs(bgm1::kReplyOutputsCount);

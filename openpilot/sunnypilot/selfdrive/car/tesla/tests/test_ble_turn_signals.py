@@ -4,7 +4,6 @@ from unittest import TestCase
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import stalk_checksum, create_stalk_frame
 from opendbc.car.tesla.teslacan import tesla_checksum
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import TeslaBleTurnSignals
-from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeController, AutoLaneChangeMode
 
 PEER = "11:22:33:44:55:66"
 BASE = 10_000_000_000
@@ -95,17 +94,6 @@ class TestBleTurnSignals(TestCase):
     obj.observe_intent("none", BASE + 50_000_000, PEER, False)
     obj.observe_frame(BASE + 60_000_000, 0x249, stock(6), 1)
     self.assertEqual(obj.update(self.cs, True, BASE + 60_000_000), [])
-
-  def test_auto_lights_require_manual_lane_change_confirmation(self):
-    alc = AutoLaneChangeController.__new__(AutoLaneChangeController)
-    alc.lane_change_set_timer = AutoLaneChangeMode.NUDGELESS
-    alc.prev_brake_pressed = alc.prev_lane_change = False
-    alc.lane_change_wait_timer = 1.0
-    alc.lane_change_delay = .05
-    alc.ble_turn_signals_configured = True
-    self.assertFalse(alc.update_allowed())
-    alc.ble_turn_signals_configured = False
-    self.assertTrue(alc.update_allowed())
 
   def test_repeat_counter_and_pulse_gap(self):
     obj = controller()

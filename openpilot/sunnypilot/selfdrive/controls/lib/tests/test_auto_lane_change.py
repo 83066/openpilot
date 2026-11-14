@@ -4,6 +4,9 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+from types import SimpleNamespace
+
+from openpilot.common.params import Params
 from openpilot.common.parameterized import parameterized
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState, LaneChangeDirection
@@ -289,3 +292,37 @@ class TestAutoLaneChangeController(OpenpilotTestCase):
     # BSM detected with nudge - should still be blocked
     self.alc.update_lane_change(blindspot_detected=True, edge_detected=False, brake_pressed=False, torque_applied=True)
     assert self.alc.lane_change_blocked
+
+  @parameterized.expand([
+    ("left", 1, "none", True),
+    ("right", 1, "none", True),
+    ("left", 1, "blindspot", False),
+    ("right", 1, "blindspot", False),
+    ("left", 1, "edge", False),
+    ("right", 1, "edge", False),
+    ("left", 1, "brake", False),
+    ("left", 1, "inactive", False),
+    ("left", 1, "slow", False),
+    ("left", 1, "no_blinker", False),
+    ("left", -1, "none", False),
+    ("left", 0, "none", False),
+  ])
+  def test_ble_blinker_uses_selected_lane_change_mode(self, direction, mode, blocker, expected):
+    params = Params()
+    params.put("TeslaBleTurnSignalDevice", "B8:1F:3F:D1:DC:C9", block=True)
+    params.put("AutoLaneChangeTimer", mode, block=True)
+    dh = DesireHelper()
+    left = direction == "left"
+    cs = SimpleNamespace(vEgo=5.0 if blocker == "slow" else 25.0,
+                         leftBlinker=left and blocker != "no_blinker",
+                         rightBlinker=not left and blocker != "no_blinker",
+                         leftBlindspot=left and blocker == "blindspot",
+                         rightBlindspot=not left and blocker == "blindspot",
+                         steeringPressed=False, steeringTorque=0, brakePressed=blocker == "brake")
+    for _ in range(10):
+      dh.update(cs, blocker != "inactive", 1.0,
+                left_edge_detected=left and blocker == "edge",
+                right_edge_detected=not left and blocker == "edge")
+    assert (dh.lane_change_state == LaneChangeState.laneChangeStarting) == expected
+    if expected:
+      assert dh.lane_change_direction == (LaneChangeDirection.left if left else LaneChangeDirection.right)

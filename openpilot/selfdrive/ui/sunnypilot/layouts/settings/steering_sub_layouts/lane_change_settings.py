@@ -48,9 +48,9 @@ class LaneChangeSettingsLayout(Widget):
     )
     self._nav_lane_change = toggle_item_sp(
       param="NavLaneChange",
-      title=lambda: tr("Navigation Lane Change"),
-      description=lambda: tr("Tesla only. When the phone navigation model predicts a lane change, activate the vehicle's turn signal "
-                             "and use lane change assistance. Select Nudgeless above to complete lane changes without steering input."),
+      title=lambda: "Navigation Lane Change",
+      description=lambda: ("Tesla only. When the phone navigation model predicts a lane change, activate the vehicle's turn signal "
+                           "and use lane change assistance. Select Nudgeless above to complete lane changes without steering input."),
     )
     self._bsm_delay = toggle_item_sp(
       param="AutoLaneChangeBsmDelay",

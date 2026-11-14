@@ -47,6 +47,7 @@ def test_tesla_stalk_pulse():
   a.nav_template_ns = a.nav_sent_ns = a.nav_pulse_until = 0
   a.nav_last_tap = -8_000_000_000
   a.nav_turn = 0
+  a.turn_signals = None
   a.traffic_control_observer = a.lighting_parser = None
   cs = SimpleNamespace(canValid=True, vEgo=30., steeringPressed=False, gasPressed=False, brakePressed=False,
                        leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False)

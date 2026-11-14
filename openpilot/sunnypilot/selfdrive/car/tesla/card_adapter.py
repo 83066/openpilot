@@ -10,7 +10,7 @@ from typing import Any
 
 from opendbc.car.can_definitions import CanData
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
-from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import PEER_PARAM, TeslaBleTurnSignals
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, MIN_GAP_NS, PEER_PARAM, TeslaBleTurnSignals
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import MIN_SPEED, SPACING_NS
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ambient_lighting import AmbientLightingController
@@ -153,7 +153,19 @@ class TeslaCardAdapter:
     if self.turn_signals is not None:
       allowed = (car_control.enabled and car_control.latActive and
                  not (car_state.steeringPressed or car_state.gasPressed or car_state.brakePressed))
-      return sends + self.turn_signals.update(car_state, allowed, now_nanos)
+      ble_sends = self.turn_signals.update(car_state, allowed, now_nanos)
+      intent = self.sm['bleTurnIntent']
+      ble_requested = (self.sm.valid['bleTurnIntent'] and intent.sourceAddress == self.turn_signals.peer and
+                       0 < intent.receivedNanos <= now_nanos and now_nanos - intent.receivedNanos <= INTENT_FRESH_NS and
+                       str(intent.direction) in ('left', 'right'))
+      # A blocked BLE request must not be bypassed by a conflicting navigation request.
+      if ble_requested or ble_sends or self.turn_signals.pulse != "none" or not self.turn_signals.enabled:
+        self.nav_turn = 0
+        if ble_sends:
+          self.nav_last_tap = now_nanos
+        return sends + ble_sends
+      if not self.nav_turn and now_nanos - self.turn_signals.last_started_ns < MIN_GAP_NS:
+        return sends
     model = self.sm['modelDataV2SP']
     cs = car_state
     safe = (self.nav_enabled and cs.canValid and car_control.latActive and cs.vEgo >= MIN_SPEED and
@@ -168,6 +180,8 @@ class TeslaCardAdapter:
       self.nav_turn = 6 if direction == -1 else 2
       self.nav_pulse_until = now_nanos + 600_000_000
       self.nav_last_tap = now_nanos
+      if self.turn_signals is not None:
+        self.turn_signals.last_started_ns = now_nanos
     if (not safe or not fresh or not model.navigationActive or not model.navigationModel or now_nanos >= self.nav_pulse_until or
         (cs.leftBlindspot if self.nav_turn == 6 else cs.rightBlindspot)):
       self.nav_turn = 0

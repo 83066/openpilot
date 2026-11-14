@@ -33,6 +33,10 @@ class Scroller(Widget):
 
     self.scroll_panel = GuiScrollPanel()
 
+    self.set_items(items)
+
+  def set_items(self, items: Sequence[Widget]) -> None:
+    self._items.clear()
     for item in items:
       self.add_widget(item)
 

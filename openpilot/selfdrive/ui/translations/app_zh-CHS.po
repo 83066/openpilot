@@ -891,3 +891,30 @@ msgstr "导航自动变道"
 #: selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
 msgid "Tesla only. When the phone navigation model predicts a lane change, activate the vehicle's turn signal and use lane change assistance. Select Nudgeless above to complete lane changes without steering input."
 msgstr "仅限 Tesla。手机导航模型预测变道时自动打转向灯，并沿用现有变道辅助。上方选择 Nudgeless（免扭矩）模式后，无需轻推方向盘即可完成变道。"
+
+msgid "Bluetooth"
+msgstr "蓝牙"
+
+msgid "Nearby BLE devices"
+msgstr "附近的 BLE 设备"
+
+msgid "Bluetooth Address"
+msgstr "蓝牙地址"
+
+msgid "No Bluetooth adapter found"
+msgstr "未检测到蓝牙控制器"
+
+msgid "No devices found"
+msgstr "未发现设备"
+
+msgid "Bluetooth operation failed. Please try again."
+msgstr "蓝牙操作失败，请重试。"
+
+msgid "Connect"
+msgstr "连接"
+
+msgid "Disconnect"
+msgstr "断开"
+
+msgid "Connected"
+msgstr "已连接"

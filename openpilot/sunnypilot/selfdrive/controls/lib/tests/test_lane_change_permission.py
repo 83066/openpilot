@@ -43,8 +43,8 @@ class TestLanePermission(OpenpilotTestCase):
       payload = packer.make_can_msg("DAS_status", 2, {"DAS_autoLaneChangeState": status, "DAS_statusCounter": status % 16})[1]
       adapter.observe_can([(1_000_000_000, [(0x39b, payload, 2)])])
       adapter.publish_state(state, 1_000_000_001)
-      assert state.laneChangeLeftAllowed == (status in (0, 1, 5, 6, 8, 9))
-      assert state.laneChangeRightAllowed == (status in (0, 1, 5, 7, 8, 10))
+      assert state.laneChangeLeftAllowed == (status in (0, 1, 5, 6, 8, 9, 12, 14, 16, 24, 25, 27))
+      assert state.laneChangeRightAllowed == (status in (0, 1, 5, 7, 8, 10, 11, 13, 15, 22, 23, 26))
     adapter.lane_status = 8
     adapter.publish_state(state, 1_750_000_001)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed

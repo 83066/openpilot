@@ -52,9 +52,11 @@ class TeslaBleTurnSignals:
     self.pending = self.pulse = "none"
 
   def observe_intent(self, direction: str, received_ns: int, peer: str, valid: bool):
-    if not valid or peer != self.peer or received_ns <= self.received_ns:
+    if not valid or peer != self.peer or received_ns < self.received_ns:
       self._disarm()
       return
+    if received_ns == self.received_ns:
+      return  # Other CH frames republish this sample; they must not renew or revoke it.
     if received_ns - self.received_ns > INTENT_FRESH_NS:
       self._disarm()
     self.received_ns = received_ns

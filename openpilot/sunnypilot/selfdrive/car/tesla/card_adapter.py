@@ -239,9 +239,11 @@ class TeslaCardAdapter:
     elif not fresh or self.lane_status == 31:
       left = right = False
     elif self.lane_status in (21, 26, 27):
-      left = right = not self.lane_line_check
+      left = not self.lane_line_check or self.lane_status == 27
+      right = not self.lane_line_check or self.lane_status == 26
     elif self.lane_status in (11, 12, 13, 14, 15, 16, 22, 23, 24, 25):
-      left = right = not self.lane_obstacle_check
+      left = not self.lane_obstacle_check or self.lane_status in (12, 14, 16, 24, 25)
+      right = not self.lane_obstacle_check or self.lane_status in (11, 13, 15, 22, 23)
     else:
       # Disabled, no-lanes and OEM speed-unavailable do not veto SP.
       left = not self.lane_permission_check or self.lane_status in (0, 1, 5, 6, 8, 9)

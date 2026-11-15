@@ -32,6 +32,24 @@ def controller(direction="left", now=BASE):
 
 
 class TestBleTurnSignals(TestCase):
+  def test_ble_repeated_sample_does_not_cancel_or_extend(self):
+    signals = SimpleNamespace(TeslaBleTurnSignals=TeslaBleTurnSignals)
+    for direction in ('left', 'right'):
+      obj = signals.TeslaBleTurnSignals(True, 'peer')
+      obj.observe_intent('none', 1_000_000_000, 'peer', True)
+      obj.observe_intent('none', 1_000_000_000, 'peer', True)
+      obj.observe_intent(direction, 1_100_000_000, 'peer', True)
+      self.assertEqual(obj.pending, direction)
+      obj.observe_intent(direction, 1_100_000_000, 'peer', True)
+      self.assertEqual(obj.pending, direction)
+      self.assertEqual(obj.received_ns, 1_100_000_000)
+      obj.observe_intent(direction, 1_099_000_000, 'peer', True)
+      self.assertEqual(obj.pending, 'none')
+      obj.observe_intent('none', 1_200_000_000, 'peer', True)
+      obj.observe_intent(direction, 1_300_000_000, 'peer', True)
+      obj.observe_intent(direction, 1_300_000_000, 'peer', False)
+      self.assertEqual(obj.pending, 'none')
+
   def setUp(self):
     self.cs = SimpleNamespace(canValid=True, leftBlinker=False, rightBlinker=False,
                               leftBlindspot=False, rightBlindspot=False)

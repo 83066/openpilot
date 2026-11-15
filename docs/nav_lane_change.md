@@ -7,6 +7,9 @@ Steering > Customize Lane Change > Navigation Lane Change.
 Only an adopted phone big-model frame with navigationModel AND navigationActive
 can request a stalk tap. Intent is max(now, +2 s) blinker probability >60%,
 held in the same direction for 1 s, with at least 8 s between requests.
+A fallback gap of at most 200 ms preserves confirmation; only a newly adopted
+navigation-active big frame can emit a request. Longer gaps or a fresh inactive
+navigation frame clear confirmation.
 Requires fresh valid car/control context, active lateral control,
 no steering/gas/brake input, no existing blinker or lane change, with no speed or target-blindspot gate for signalling. ModelDataV2SP.navLaneChange @21 is a one-frame signed request.
 
@@ -72,8 +75,10 @@ Steering > Lane Change Settings contains six independent switches, read live:
 - TeslaLanePermissionCheck (default on): OEM availability states. 0/1/5 do not
   veto; 6/7/8 permit left/right/both; 9/10 preserve the ongoing side. Other
   generic unavailable/abort states deny. This switch does not own line/obstacle states.
-- TeslaLaneLineCheck (default on): states 21/26/27.
-- TeslaLaneObstacleCheck (default on): states 11–16/22–25.
+- TeslaLaneLineCheck (default on): state 21 blocks both sides; 26 blocks left
+  and 27 blocks right.
+- TeslaLaneObstacleCheck (default on): states 11/13/15/22/23 block left;
+  12/14/16/24/25 block right. Independent SP BSM and road-edge checks still apply.
 - LaneChangeRecheck (default on): withdraw a started lane-change desire when
   permission disappears or target-side BSM becomes occupied.
 - SmartCruiseControlVision (existing): curvature-based turn slowdown. No minimum

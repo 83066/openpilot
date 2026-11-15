@@ -3,10 +3,18 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import Decider,
 
 def test_nav_lane_change():
   d = Decider()
+  previous_time = 0
+  previous_args = (True, True, (0., 0.), (0., 0.), True)
 
   def update(seconds, left=(0.7, 0.8), right=(0.1, 0.2), **gates):
-    return d.update(int(seconds * 1e9), gates.get('navigation_active', True), gates.get('big_frame', True),
-                    left, right, gates.get('ready', True))
+    nonlocal previous_time, previous_args
+    now = int(seconds * 1e9)
+    for tick in range(previous_time + 50_000_000, now, 50_000_000):
+      d.update(tick, *previous_args)
+    previous_time = now
+    previous_args = (gates.get('navigation_active', True), gates.get('big_frame', True),
+                     left, right, gates.get('ready', True))
+    return d.update(now, *previous_args)
 
   assert update(0, left=(0.6, 0.5)) == 0
   assert update(1) == 0
@@ -20,6 +28,25 @@ def test_nav_lane_change():
   assert update(20, navigation_active=False) == 0
   assert update(21, left=(0.1, 0.2), right=(0.7, 0.8)) == 0
   assert update(22, left=(0.1, 0.2), right=(0.7, 0.8)) == RIGHT
+
+
+def test_nav_short_fallback():
+  for direction in (LEFT, RIGHT):
+    d = Decider()
+    left, right = ((.9,.9),(.1,.1)) if direction == LEFT else ((.1,.1),(.9,.9))
+    taps = []
+    for i in range(41):
+      big = i % 15 != 0
+      value = d.update(i * 50_000_000, big, big, left, right, True)
+      assert not (value and not big)
+      taps.append(value)
+    assert [t for t in taps if t] == [direction]
+    d = Decider()
+    assert d.update(0, True, True, left, right, True) == 0
+    assert d.update(500_000_000, False, False, left, right, True) == 0
+    assert d.update(1_000_000_000, True, True, left, right, True) == 0
+    assert d.update(1_500_000_000, False, True, left, right, True) == 0
+    assert d.update(2_000_000_000, True, True, left, right, True) == 0
 
 
 def test_tesla_stalk_pulse():
@@ -90,5 +117,7 @@ def test_raw_big_model_blinker_output():
     right = output['meta'][0, Meta.RIGHT_BLINKER]
     decider = Decider()
     assert decider.update(0, True, True, left, right, True) == 0
+    for i in range(1, 20):
+      assert decider.update(i * 50_000_000, True, True, left, right, True) == 0
     assert decider.update(1_000_000_000, True, True, left, right, True) == direction
     assert decider.update(10_000_000_000, True, False, left, right, True) == 0

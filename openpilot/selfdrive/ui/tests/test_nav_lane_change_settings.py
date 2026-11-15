@@ -31,6 +31,8 @@ def test_feature_switches_persist_independently():
     from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering_sub_layouts.lane_change_settings import LaneChangeSettingsLayout
     params = Params()
     page = LaneChangeSettingsLayout(lambda: None)
+    assert "TeslaLaneLineCheck" not in page._feature_toggles
+    assert "TeslaLaneObstacleCheck" not in page._feature_toggles
     for key, item in page._feature_toggles.items():
       initial = params.get_bool(key)
       item.action_item.toggle._handle_mouse_release(MousePos(0, 0))

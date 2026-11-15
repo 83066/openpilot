@@ -85,9 +85,8 @@ class DesireHelper:
       elif self.lane_change_state == LaneChangeState.laneChangeStarting:
         self.lane_change_timer += DT_MDL
         left = self.lane_change_direction == LaneChangeDirection.left
-        permitted = left_lane_allowed if left else right_lane_allowed
         blocked = carstate.leftBlindspot if left else carstate.rightBlindspot
-        if self.alc.lane_change_recheck and (not permitted or blocked):
+        if self.alc.lane_change_recheck and blocked:
           # Withdraw the lane-change desire; never command a reverse maneuver.
           self.lane_change_state = LaneChangeState.preLaneChange
           self.lane_change_timer = 0.0

@@ -148,8 +148,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"NavDestination", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, JSON}},
     {"NavLaneChange", {PERSISTENT, BOOL, "0"}},
     {"TeslaLanePermissionCheck", {PERSISTENT | BACKUP, BOOL, "1"}},
-    {"TeslaLaneLineCheck", {PERSISTENT | BACKUP, BOOL, "1"}},
-    {"TeslaLaneObstacleCheck", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"LaneChangeRecheck", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"NavigationEnabled", {PERSISTENT, BOOL, "0"}},
     {"Offroad_ChestnutModelError", {CLEAR_ON_MANAGER_START, JSON}},

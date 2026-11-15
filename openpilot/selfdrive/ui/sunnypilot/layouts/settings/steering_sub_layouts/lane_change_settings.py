@@ -65,10 +65,8 @@ class LaneChangeSettingsLayout(Widget):
 
     self._feature_toggles = {"NavLaneChange": self._nav_lane_change}
     for key, title, description in (
-      ("TeslaLanePermissionCheck", "原车左右变道可用检查", "开启：按原车 6/7/8 判断左/右/双侧可用，9/10 保留进行中方向。0/1/5 不阻挡；关闭：跳过该组状态检查。"),
-      ("TeslaLaneLineCheck", "原车车道线限制检查", "开启：状态 21、26、27 阻挡变道；关闭：忽略这组限制。状态 1 不阻挡。"),
-      ("TeslaLaneObstacleCheck", "原车变道障碍物检查", "开启：状态 11–16、22–25 阻挡变道；关闭：忽略这组状态。独立的车辆盲区检查仍生效。"),
-      ("LaneChangeRecheck", "变道开始后持续复查", "开启：变道开始后，许可撤回或目标侧盲区出现时撤回变道意图；关闭：只在开始前检查。"),
+      ("TeslaLanePermissionCheck", "原车左右变道可用检查", "开启：启动变道前读取 CH 0x247，8 允许左侧、9 允许右侧、10 允许双侧。其他状态或数据过期不允许启动；关闭：跳过此项。"),
+      ("LaneChangeRecheck", "变道开始后盲区复查", "开启：变道开始后，目标侧盲区出现时撤回变道意图；关闭：只在开始前检查。"),
       ("SmartCruiseControlVision", "视觉转弯减速", "按模型预测曲率提前减速，无最低车速门槛。需要 SP 纵向控制生效。"),
     ):
       self._feature_toggles[key] = toggle_item_sp(param=key, title=title, description=description)

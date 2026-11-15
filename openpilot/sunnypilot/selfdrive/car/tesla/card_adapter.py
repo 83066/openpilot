@@ -8,7 +8,6 @@ adding Tesla branches throughout generic card.
 import time
 from typing import Any
 
-from opendbc.can import CANParser
 from opendbc.car.can_definitions import CanData
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, MIN_GAP_NS, PEER_PARAM, TeslaBleTurnSignals
@@ -79,9 +78,8 @@ class TeslaCardAdapter:
     self.speed_limit_assist_configured: bool | None = None
     self.ambient = AmbientLightingController() if self.enabled else None
 
-    self.lane_parser = CANParser("tesla_model3_party", [("DAS_status", 0)], 2) if self.enabled else None
-    self.lane_permission_check = self.lane_line_check = self.lane_obstacle_check = True
-    self.lane_status = 31
+    self.lane_permission_check = True
+    self.lane_status = 0
     self.lane_status_ns = 0
     self.nav_enabled = False
     self.nav_param_ns = 0
@@ -134,10 +132,6 @@ class TeslaCardAdapter:
 
     for mono_time, frames in can_list:
       for address, data, source in frames:
-        if source == 2 and address == 0x39B and len(data) == 8:
-          updated = self.lane_parser.update([(mono_time, [(address, data, source)])])
-          self.lane_status = int(self.lane_parser.vl["DAS_status"]["DAS_autoLaneChangeState"])
-          self.lane_status_ns = mono_time if address in updated else 0
         if self.turn_signals is not None:
           self.turn_signals.observe_frame(mono_time, address, data, source)
         if source == self.VEHICLE_BUS and address == 0x249:
@@ -213,8 +207,6 @@ class TeslaCardAdapter:
     if now_ns - self.nav_param_ns >= 1_000_000_000:
       self.nav_enabled = params.get_bool("NavLaneChange")
       self.lane_permission_check = params.get("TeslaLanePermissionCheck", return_default=True)
-      self.lane_line_check = params.get("TeslaLaneLineCheck", return_default=True)
-      self.lane_obstacle_check = params.get("TeslaLaneObstacleCheck", return_default=True)
       self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
       peer = params.get(PEER_PARAM, return_default=True)
@@ -233,23 +225,8 @@ class TeslaCardAdapter:
       return
     now = time.monotonic_ns() if now_ns is None else now_ns
     fresh = 0 < self.lane_status_ns <= now and now - self.lane_status_ns <= 750_000_000
-    checks_enabled = self.lane_permission_check or self.lane_line_check or self.lane_obstacle_check
-    if not checks_enabled:
-      left = right = True
-    elif not fresh or self.lane_status == 31:
-      left = right = False
-    elif self.lane_status in (21, 26, 27):
-      left = not self.lane_line_check or self.lane_status == 27
-      right = not self.lane_line_check or self.lane_status == 26
-    elif self.lane_status in (11, 12, 13, 14, 15, 16, 22, 23, 24, 25):
-      left = not self.lane_obstacle_check or self.lane_status in (12, 14, 16, 24, 25)
-      right = not self.lane_obstacle_check or self.lane_status in (11, 13, 15, 22, 23)
-    else:
-      # Disabled, no-lanes and OEM speed-unavailable do not veto SP.
-      left = not self.lane_permission_check or self.lane_status in (0, 1, 5, 6, 8, 9)
-      right = not self.lane_permission_check or self.lane_status in (0, 1, 5, 7, 8, 10)
-    state_sp.laneChangeLeftAllowed = left
-    state_sp.laneChangeRightAllowed = right
+    state_sp.laneChangeLeftAllowed = not self.lane_permission_check or (fresh and self.lane_status in (8, 10))
+    state_sp.laneChangeRightAllowed = not self.lane_permission_check or (fresh and self.lane_status in (9, 10))
     publish_tesla_traffic_control(
       state_sp,
       self.traffic_control_observer.snapshot(time.monotonic_ns() if now_ns is None else now_ns),
@@ -258,6 +235,12 @@ class TeslaCardAdapter:
   def update_context(self, now: float | None = None) -> None:
     if self.turn_signals is not None and self.sm.updated['bleTurnIntent']:
       intent = self.sm['bleTurnIntent']
+      if (self.sm.valid['bleTurnIntent'] and intent.sourceAddress == self.turn_signals.peer and
+          intent.laneChangeReceivedNanos >= self.lane_status_ns):
+        self.lane_status = intent.laneChangeState
+        self.lane_status_ns = intent.laneChangeReceivedNanos
+      else:
+        self.lane_status_ns = 0
       self.turn_signals.observe_intent(str(intent.direction), intent.receivedNanos, intent.sourceAddress,
                                        self.sm.valid['bleTurnIntent'])
     state = getattr(self.car_interface, "CS", None)

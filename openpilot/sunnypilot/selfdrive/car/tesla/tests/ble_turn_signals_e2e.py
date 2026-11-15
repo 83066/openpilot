@@ -3,6 +3,7 @@
 python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ble_turn_signals_e2e
 """
 import time
+import struct
 from types import SimpleNamespace
 
 from opendbc.car.tesla.values import CAR
@@ -46,7 +47,7 @@ def main():
     control.carControl.enabled = True
     control.carControl.latActive = True
     control_bytes = control.to_bytes()
-    packet = bytearray.fromhex("4a020000080000000000000000000000")
+    packet = bytearray(struct.pack("<IBB8sBBI", 0x24A, 8, 0, bytes(8), 0, 0, 1))
 
     def intent(direction, valid=True):
       packet[13] = {"none": 0, "left": 2, "right": 3}[direction]

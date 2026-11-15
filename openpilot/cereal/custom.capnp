@@ -661,6 +661,13 @@ struct BleTurnIntent @0x9ccdc8676701b412 {
   direction @0 :Direction;
   receivedNanos @1 :UInt64;
   sourceAddress @2 :Text;
+  chAddress @3 :UInt32;
+  chData @4 :Data;
+  chFlags @5 :UInt8;
+  chReceivedNanos @6 :UInt64;
+  sourceMillis @7 :UInt32;
+  laneChangeState @8 :UInt8;
+  laneChangeReceivedNanos @9 :UInt64;
   enum Direction {
     none @0;
     left @1;

@@ -4,13 +4,13 @@
 
 蓝牙设置中先连接一台 ESP32，再开启 `CH CAN turn signals`。仅有一台已连接设备时才能新选地址；开关显示已选地址。改动后重启生效，导航转向灯路径由 `NavLaneChange` 开关控制。接收端校验所选地址、Nordic UART 服务 6e400001-b5a3-f393-e0a9-e50e54dccaec 和通知特征 6e400003-b5a3-f393-e0a9-e50e54dccaec。Kimi 固件的通知特征不要求配对认证，不强制 BlueZ Paired=true。
 
-通知长度为 16：ID uint32 little-endian、DLC、flags（bit0 扩展帧，bit1 RTR）、8 字节数据、2 字节保留零。仅标准数据帧 0x24A / DLC8 的 data[7]&3 产生意图：2 左、3 右、0/1 无。格式异常让接收进程退出并发布无效状态。该固件不带源时间戳或序号，receivedNanos 仅是 C3 收到通知的时间，不能证明 ESP32 上游数据年龄。
+通知长度为 20：ID uint32 little-endian、DLC、flags（bit0 扩展帧，bit1 RTR）、8 字节数据、recordType、status、源 millis uint32 little-endian。仅标准数据帧 0x24A / DLC8 的 data[7]&3 产生意图：2 左、3 右、0/1 无。格式异常让接收进程退出并发布无效状态。接收端按源 millis 的相对进度估计 receivedNanos，并处理 uint32 回绕，排队传输不会刷新旧帧年龄。ESP32 未订阅时清空转发队列，避免新连接重放旧意图。
 
 bleTurnIntent 使用 Event 槽 138、原 CustomReserved12 类型 ID；保持 bigModelReply 槽 137 和全部 NPU 字段不变。仅 card 负责 CAN 输出，接收进程只发布意图。
 
 首次连接先等待无方向意图，再接受新的左/右边沿。通知超过 2 秒、断连、无效输入、源地址变化、手动拨杆、相反方向灯、双闪或退出横向控制时停止请求。无方向意图结束当前脉冲。必须有有效 CAN、原车中立拨杆模板（250ms 内且在意图之后）及 UI_warning（500ms 内）。模板 checksum 和原车字段均校验，发送仅更改方向、counter 和 checksum。
 
-仅在 C3 enabled 且 latActive、没有踩踏板或手动转向时工作。脉冲最长 350ms，发送间隔至少 50ms，启动间隔至少 3 秒，匹配现有 Panda 每 10 秒最多 30 帧的限制。offroad 不运行接收进程，noOutput 仍禁止所有发送。新鲜、地址匹配且有效的 BLE 左右请求优先；BLE 无方向、失效或超过 2 秒未更新时，允许手机 NPU 导航模型请求接替。BLE 请求受阻时不回退导航绕过限制。BLE 请求打断导航脉冲；来源切换保留发送冷却，避免立即反向打灯。导航仍要求 `NavLaneChange` 开启、导航模型及导航激活、模型消息新鲜及原有车况限制；不改导航模型或 NPU 推理。自动亮灯后，沿用现有变道辅助模式：选择 `Nudgeless` 或延时模式允许免扭矩确认；`Nudge` 仍需驾驶员确认，`Off` 禁止变道辅助。必须收到车辆实际转向灯反馈，不能仅凭 BLE 意图跳过车道许可、横向控制、盲区、路沿与刹车限制。该路径不依赖 `NavLaneChange` 开关。
+仅在 C3 enabled 且 latActive、没有踩踏板或手动转向时工作。脉冲最长 350ms，发送间隔至少 50ms，启动间隔至少 3 秒，匹配现有 Panda 每 10 秒最多 30 帧的限制。已选设备时 offroad 也运行只读接收进程，实际发送仍受 C3 控制权约束，noOutput 仍禁止所有发送。新鲜、地址匹配且有效的 BLE 左右请求优先；BLE 无方向、失效或超过 2 秒未更新时，允许手机 NPU 导航模型请求接替。BLE 请求受阻时不回退导航绕过限制。BLE 请求打断导航脉冲；来源切换保留发送冷却，避免立即反向打灯。导航仍要求 `NavLaneChange` 开启、导航模型及导航激活、模型消息新鲜及原有车况限制；不改导航模型或 NPU 推理。自动亮灯后，沿用现有变道辅助模式：选择 `Nudgeless` 或延时模式允许免扭矩确认；`Nudge` 仍需驾驶员确认，`Off` 禁止变道辅助。必须收到车辆实际转向灯反馈，不能仅凭 BLE 意图跳过车道许可、横向控制、盲区、路沿与刹车限制。该路径不依赖 `NavLaneChange` 开关。
 
 检查：
 
@@ -23,4 +23,12 @@ python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ble_turn_signals_e2e
 
 盲区占用只阻止实际变道，不阻止提前打灯。Tesla 不再叠加固定变道车速门槛；其他车型保留原门槛。
 
-接收消息重复携带同一个意图时间戳时，执行端保持当前状态，不续期、不撤销。时间倒退、来源不符或消息无效仍撤销请求；原有超时、手动接管和脉冲限制保持不变。该规则也适用于设备上 20 字节协议接收器为其他 CH CAN 帧重复发布转向摘要的情况。
+
+当前 Waveshare 转发 11 个 CH ID：0x247、0x24A、0x399、0x239、0x249、0x293、0x3F5、0x238、0x2F8、0x3FD、0x331。
+`bleTurnIntent` 同时携带 chAddress/chData/chFlags/chReceivedNanos/sourceMillis，来源固定为所选 ESP32 的 CH；不发布到 Panda 的 can 通道。原有 direction/receivedNanos 只在 RX 0x24A 更新，其他原始帧不会刷新或撤销缓存的意图。TX 诊断记录忽略，BOOT/BUS_OFF 和断连立即发布无效状态。新原始字段只提供数据，不更改此前变道许可开关或 NPU 规划逻辑。
+
+## CH 变道可用状态
+
+仅按 `0x247.DAS_laneChangeState`（小端 bit 50–55）判定启动许可：8 左、9 右、10 双侧，其他值不允许。状态及原始时间戳单独缓存在 `bleTurnIntent.laneChangeState/laneChangeReceivedNanos`，其他 CH 报文不会续期；超过 750ms、断连、BOOT/BUS_OFF 或来源不符即失效。不接入 `0x39B`、线型和障碍原因。
+
+重复转向摘要的相同时间戳不续期、不撤销请求；倒退时间戳、无效消息及错误来源仍撤销。实际变道继续保留 SP 原有盲区、路沿和驾驶员接管约束。原车许可只控制启动，变道开始后的复查只检查目标侧盲区。

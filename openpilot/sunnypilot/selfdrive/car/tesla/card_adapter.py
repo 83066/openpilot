@@ -22,6 +22,23 @@ from openpilot.sunnypilot.selfdrive.traffic_control.tesla_observer import (
 )
 
 
+LANE_STATE_REASONS = {
+  0: "功能禁用", 1: "道路不适用", 2: "车速不满足", 3: "无车道线", 4: "原车未激活",
+  5: "岔路模式", 6: "超声波未就绪", 7: "模式无效", 8: "仅左侧可用", 9: "仅右侧可用",
+  10: "双侧可用", 11: "原车失活中止", 12: "转向灯原因中止", 13: "超时中止",
+  14: "盲区占用中止", 15: "模式无效中止", 16: "车道线类型中止", 17: "岔路可用中止",
+  18: "视觉定位丢失", 19: "ACC/自动转向激活中止", 20: "转向灯确认超时",
+  21: "行为无效中止", 22: "低于最低速度中止", 23: "行为变化中止", 24: "变道进度误差过大",
+  25: "变道确认超时", 26: "确认前请求变道", 27: "正在左变道", 28: "正在右变道",
+  29: "左侧受阻", 30: "右侧受阻", 31: "导流区中止", 32: "施工中止", 33: "收费站中止",
+  34: "急弯中止", 35: "天气原因中止", 36: "盲区限制", 37: "未握方向盘中止",
+  38: "无后方目标", 39: "源/目标车道合并", 40: "暂缓中止", 41: "转向灯锁存限制",
+  42: "Autopilot 正在中止", 43: "目标车道不稳定", 63: "未知状态",
+}
+OBSTACLE_REASONS = {11: "等待左侧障碍物通过", 12: "等待右侧障碍物通过",
+                    13: "等待左前方障碍物通过", 14: "等待右前方障碍物通过",
+                    22: "左侧车辆碰撞时间受限", 24: "右侧车辆碰撞时间受限"}
+
 CONTEXT_STALE_S = 0.2
 LIGHTING_STALE_NS = 2_000_000_000
 LIGHTING_MESSAGE = "ID3F5VCFRONT_lighting"
@@ -81,6 +98,9 @@ class TeslaCardAdapter:
     self.lane_permission_check = True
     self.lane_status = 0
     self.lane_status_ns = 0
+    self.request_status = 0
+    self.auto_lane_status = 0
+    self.auto_lane_status_ns = 0
     self.nav_enabled = False
     self.nav_param_ns = 0
     self.nav_template = None
@@ -225,8 +245,23 @@ class TeslaCardAdapter:
       return
     now = time.monotonic_ns() if now_ns is None else now_ns
     fresh = 0 < self.lane_status_ns <= now and now - self.lane_status_ns <= 750_000_000
-    state_sp.laneChangeLeftAllowed = not self.lane_permission_check or (fresh and self.lane_status in (8, 10))
-    state_sp.laneChangeRightAllowed = not self.lane_permission_check or (fresh and self.lane_status in (9, 10))
+    auto_fresh = 0 < self.auto_lane_status_ns <= now and now - self.auto_lane_status_ns <= 750_000_000
+    for side, available, request, obstacles in (("Left", (8, 10), 20, (11, 13, 22)),
+                                                ("Right", (9, 10), 21, (12, 14, 24))):
+      reasons = []
+      if fresh and self.request_status == request:
+        reasons.append(f"0x247 请求状态={request}：{'左' if side == 'Left' else '右'}侧目标车过慢")
+      if auto_fresh and self.auto_lane_status in obstacles:
+        reasons.append(f"0x399 变道状态={self.auto_lane_status}：{OBSTACLE_REASONS[self.auto_lane_status]}")
+      setattr(state_sp, f"laneChange{side}Obstacle", bool(reasons))
+      if self.lane_permission_check:
+        if not fresh:
+          reasons.insert(0, "0x247 数据过期" if self.lane_status_ns else "0x247 未收到有效数据")
+        elif self.lane_status not in available:
+          reason = LANE_STATE_REASONS.get(self.lane_status, "未定义状态")
+          reasons.insert(0, f"0x247 可用状态={self.lane_status}：{reason}")
+      setattr(state_sp, f"laneChange{side}Allowed", not reasons)
+      setattr(state_sp, f"laneChange{side}BlockReasons", reasons)
     publish_tesla_traffic_control(
       state_sp,
       self.traffic_control_observer.snapshot(time.monotonic_ns() if now_ns is None else now_ns),
@@ -239,8 +274,15 @@ class TeslaCardAdapter:
           intent.laneChangeReceivedNanos >= self.lane_status_ns):
         self.lane_status = intent.laneChangeState
         self.lane_status_ns = intent.laneChangeReceivedNanos
+        self.request_status = intent.requestedBehaviorStatus
       else:
         self.lane_status_ns = 0
+      if (self.sm.valid['bleTurnIntent'] and intent.sourceAddress == self.turn_signals.peer and
+          intent.autoLaneChangeReceivedNanos >= self.auto_lane_status_ns):
+        self.auto_lane_status = intent.autoLaneChangeState
+        self.auto_lane_status_ns = intent.autoLaneChangeReceivedNanos
+      else:
+        self.auto_lane_status_ns = 0
       self.turn_signals.observe_intent(str(intent.direction), intent.receivedNanos, intent.sourceAddress,
                                        self.sm.valid['bleTurnIntent'])
     state = getattr(self.car_interface, "CS", None)

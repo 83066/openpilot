@@ -539,7 +539,9 @@ def main(demo=False):
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
                 CP.brand != 'tesla' or (permission_fresh and permission.laneChangeLeftAllowed),
                 CP.brand != 'tesla' or (permission_fresh and permission.laneChangeRightAllowed),
-                lane_change_speed_min=0. if CP.brand == 'tesla' else LANE_CHANGE_SPEED_MIN)
+                lane_change_speed_min=0. if CP.brand == 'tesla' else LANE_CHANGE_SPEED_MIN,
+                left_obstacle=CP.brand == 'tesla' and permission_fresh and permission.laneChangeLeftObstacle,
+                right_obstacle=CP.brand == 'tesla' and permission_fresh and permission.laneChangeRightObstacle)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid

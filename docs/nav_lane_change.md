@@ -15,7 +15,7 @@ starts the existing SP lane-change state machine.
 
 ## CH availability gate
 
-`TeslaLanePermissionCheck` checks only `0x247.DAS_laneChangeState`, little-endian
+`TeslaLanePermissionCheck` checks `0x247.DAS_laneChangeState`, little-endian
 bits 50–55, received from the selected ESP32 CH source:
 
 | Value | Initiation permission |
@@ -32,10 +32,24 @@ Turning the availability switch off skips only this OEM gate.
 
 This gate applies at maneuver initiation. A later OEM state transition to
 in-progress does not withdraw SP's maneuver. `LaneChangeRecheck` now rechecks
-only the existing target-side blindspot signal during the maneuver.
+the target-side blindspot and the selected CH obstacle reasons during the maneuver.
+An obstacle withdraws the desire; it does not command a reverse maneuver.
 
-No `0x39B` ALC gate, requested-behavior reason, OEM lane-type or OEM obstacle
-reason is used. The old `TeslaLaneLineCheck` and `TeslaLaneObstacleCheck`
+The following additional obstacles block initiation independently of the availability switch:
+
+| Field | Left | Right |
+|---|---|---|
+| `0x247.DAS_rqstedBehaviorStatus` (bits 40–44) | 20 slow target | 21 slow target |
+| `0x399.DAS_autoLaneChangeState` (bits 46–50) | 11 side obstacle | 12 side obstacle |
+| same | 13 forward obstacle | 14 forward obstacle |
+| same | 22 vehicle TTC | 24 vehicle TTC |
+
+These fields are not `0x247.DAS_laneChangeState`. Both frames have independent
+750 ms freshness, selected-source validation and BOOT/BUS_OFF/disconnect reset.
+Stale/missing obstacle data does not assert an obstacle; the existing 0x247
+availability gate still denies initiation when enabled and unavailable.
+Other request/ALC reason values, including 23/25, are not new obstacle gates.
+No `0x39B` ALC gate or separate OEM lane-type gate is used. The old `TeslaLaneLineCheck` and `TeslaLaneObstacleCheck`
 switches and parameter definitions are removed. Their old stored values are
 not read or deleted by this source change.
 
@@ -53,3 +67,13 @@ directions, preserved blindspot recheck, and settings persistence. The existing
 BLE end-to-end check uses isolated IPC and the compiled Panda safety library,
 with no real CAN output. Real vehicle availability and maneuver behavior still
 require validation; source changes alone do not establish deployment.
+
+## Onroad diagnostics
+
+The C3 standard SP HUD shows left/right initiation restrictions continuously,
+including every simultaneous CH reason with address, field category and numeric value,
+0x247 availability/missing/expired data and existing 0x39B rear blindspot blockers.
+The panel consumes card's published reasons rather than re-decoding raw BLE frames.
+“报文检查通过” describes only these checks; SP mode, delay, road-edge and other
+conditions may still prevent a lane change. The panel does not imply permission
+to drive or that these reverse-engineered states have been validated on-road.

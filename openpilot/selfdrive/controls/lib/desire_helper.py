@@ -34,7 +34,8 @@ class DesireHelper:
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
-             left_lane_allowed=True, right_lane_allowed=True, lane_change_speed_min=LANE_CHANGE_SPEED_MIN):
+             left_lane_allowed=True, right_lane_allowed=True, lane_change_speed_min=LANE_CHANGE_SPEED_MIN,
+             left_obstacle=False, right_obstacle=False):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
@@ -85,7 +86,7 @@ class DesireHelper:
       elif self.lane_change_state == LaneChangeState.laneChangeStarting:
         self.lane_change_timer += DT_MDL
         left = self.lane_change_direction == LaneChangeDirection.left
-        blocked = carstate.leftBlindspot if left else carstate.rightBlindspot
+        blocked = (carstate.leftBlindspot or left_obstacle) if left else (carstate.rightBlindspot or right_obstacle)
         if self.alc.lane_change_recheck and blocked:
           # Withdraw the lane-change desire; never command a reverse maneuver.
           self.lane_change_state = LaneChangeState.preLaneChange

@@ -481,6 +481,10 @@ struct CarStateSP @0xb86e6369214c01c8 {
   teslaTrafficControl @3 :TeslaTrafficControl;
   laneChangeLeftAllowed @4 :Bool;
   laneChangeRightAllowed @5 :Bool;
+  laneChangeLeftObstacle @6 :Bool;
+  laneChangeRightObstacle @7 :Bool;
+  laneChangeLeftBlockReasons @8 :List(Text);
+  laneChangeRightBlockReasons @9 :List(Text);
 }
 
 struct TeslaRoadContext {
@@ -668,6 +672,9 @@ struct BleTurnIntent @0x9ccdc8676701b412 {
   sourceMillis @7 :UInt32;
   laneChangeState @8 :UInt8;
   laneChangeReceivedNanos @9 :UInt64;
+  requestedBehaviorStatus @10 :UInt8;
+  autoLaneChangeState @11 :UInt8;
+  autoLaneChangeReceivedNanos @12 :UInt64;
   enum Direction {
     none @0;
     left @1;

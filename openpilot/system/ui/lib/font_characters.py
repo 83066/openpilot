@@ -7,7 +7,10 @@ from pathlib import Path
 @lru_cache(maxsize=1)
 def runtime_ui_characters() -> set[str]:
   characters: set[str] = set()
-  for source in Path(str(files("openpilot.selfdrive.ui"))).rglob("*.py"):
+  sources = list(Path(str(files("openpilot.selfdrive.ui"))).rglob("*.py"))
+  # Card publishes Chinese lane-change diagnostics over carStateSP.
+  sources.append(Path(str(files("openpilot.sunnypilot.selfdrive.car.tesla"))) / "card_adapter.py")
+  for source in sources:
     if "tests" in source.parts:
       continue
     for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):

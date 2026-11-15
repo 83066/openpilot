@@ -104,10 +104,9 @@ class TeslaBleTurnSignals:
     left = direction == "left"
     own_blinker = car_state.leftBlinker if left else car_state.rightBlinker
     opposite_blinker = car_state.rightBlinker if left else car_state.leftBlinker
-    blindspot = car_state.leftBlindspot if left else car_state.rightBlindspot
     own_status = (self.blinkers if left else self.blinkers >> 2) & 3
     opposite_status = (self.blinkers >> 2 if left else self.blinkers) & 3
-    if (opposite_blinker or blindspot or opposite_status != 0 or own_status == 3 or
+    if (opposite_blinker or opposite_status != 0 or own_status == 3 or
         (self.pulse == "none" and (own_blinker or own_status != 0))):
       self._disarm()
       return []

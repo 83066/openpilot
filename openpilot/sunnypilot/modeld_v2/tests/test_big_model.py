@@ -345,7 +345,6 @@ def test_modeld_c3_wiring_source():
   assert "camera_to_model_ms = ms_since_eof(meta_main.timestamp_eof)" in src
   assert "sp.bigSource = frame.source" in src and "sp.bigDeadlineMs = frame.deadline_ms" in src
   assert "modelV2.big = model.chestnut or frame.big_output is not None" in src
-  assert "monotonic_ns" not in src
   assert "monotonic_ns" not in inspect.getsource(BigReplyLatch)
 
 

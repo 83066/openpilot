@@ -49,7 +49,7 @@ class TestTurnSignalPriority(TestCase):
   def test_blocked_ble_does_not_fall_back(self):
     self.adapter.turn_signals = controller()
     self.sm["bleTurnIntent"].direction = "left"
-    self.cs.leftBlindspot = True
+    self.cs.brakePressed = True
     self.assertEqual(self.send(), [])
 
   def test_invalid_or_stale_ble_allows_navigation(self):
@@ -92,4 +92,15 @@ class TestTurnSignalPriority(TestCase):
           self.cs.vEgo = 0
         if condition == "no_navigation":
           self.sm["modelDataV2SP"].navigationActive = False
-        self.assertEqual(self.send(), [])
+        if condition in ("blindspot", "slow"):
+          self.assertEqual(len(self.send()), 1)
+        else:
+          self.assertEqual(self.send(), [])
+
+  def test_ble_signals_before_blindspot_clears(self):
+    self.adapter.turn_signals = controller()
+    self.sm["bleTurnIntent"].direction = "left"
+    self.cs.leftBlindspot = True
+    sends = self.send()
+    self.assertEqual(len(sends), 1)
+    self.assertEqual(sends[0].dat[2] & 15, 6)

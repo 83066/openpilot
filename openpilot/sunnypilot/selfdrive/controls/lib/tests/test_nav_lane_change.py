@@ -6,7 +6,7 @@ def test_nav_lane_change():
 
   def update(seconds, left=(0.7, 0.8), right=(0.1, 0.2), **gates):
     return d.update(int(seconds * 1e9), gates.get('navigation_active', True), gates.get('big_frame', True),
-                    left, right, gates.get('ready', True), gates.get('blindspot_left', False), gates.get('blindspot_right', False))
+                    left, right, gates.get('ready', True))
 
   assert update(0, left=(0.6, 0.5)) == 0
   assert update(1) == 0
@@ -14,13 +14,11 @@ def test_nav_lane_change():
   assert update(2) == LEFT
   assert update(9.99) == 0
   assert update(10) == LEFT
-  assert update(18, blindspot_left=True) == 0
   assert update(18, ready=False) == 0
   assert update(18, big_frame=False) == 0
   assert update(19) == 0
   assert update(20, navigation_active=False) == 0
   assert update(21, left=(0.1, 0.2), right=(0.7, 0.8)) == 0
-  assert update(22, left=(0.1, 0.2), right=(0.7, 0.8), blindspot_right=True) == 0
   assert update(22, left=(0.1, 0.2), right=(0.7, 0.8)) == RIGHT
 
 
@@ -49,8 +47,8 @@ def test_tesla_stalk_pulse():
   a.nav_turn = 0
   a.turn_signals = None
   a.traffic_control_observer = a.lighting_parser = None
-  cs = SimpleNamespace(canValid=True, vEgo=30., steeringPressed=False, gasPressed=False, brakePressed=False,
-                       leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False)
+  cs = SimpleNamespace(canValid=True, vEgo=2., steeringPressed=False, gasPressed=False, brakePressed=False,
+                       leftBlinker=False, rightBlinker=False, leftBlindspot=True, rightBlindspot=True)
   cc = SimpleNamespace(latActive=True)
   # Reference plugin's CRC/counter format: idle counter 15 -> left counter 0.
   idle = bytes.fromhex("3baf0012")
@@ -76,3 +74,21 @@ def test_tesla_stalk_pulse():
   a.sm.logMonoTime['modelDataV2SP'] = 10_600_000_000
   a.observe_can([(10_600_000_000, [(0x249, idle, 1)])])
   assert a.control_sends(cs, cc, 10_600_000_000) == []
+
+
+def test_raw_big_model_blinker_output():
+  import numpy as np
+  from openpilot.sunnypilot.modeld_v2.big_model import BIG_OUTPUT_LEN, parse_big_outputs
+  from openpilot.sunnypilot.modeld_v2.constants import Meta
+
+  for direction, offset in ((LEFT, 833), (RIGHT, 834)):
+    raw = np.zeros(BIG_OUTPUT_LEN, dtype=np.float32)
+    raw[800:855] = -8.
+    raw[offset] = 8.
+    output = parse_big_outputs(raw)
+    left = output['meta'][0, Meta.LEFT_BLINKER]
+    right = output['meta'][0, Meta.RIGHT_BLINKER]
+    decider = Decider()
+    assert decider.update(0, True, True, left, right, True) == 0
+    assert decider.update(1_000_000_000, True, True, left, right, True) == direction
+    assert decider.update(10_000_000_000, True, False, left, right, True) == 0

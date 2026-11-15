@@ -34,7 +34,7 @@ from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
-from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LANE_CHANGE_SPEED_MIN
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
@@ -463,7 +463,8 @@ def main(demo=False):
       permission_fresh = sm.all_checks(['carStateSP'])
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
                 CP.brand != 'tesla' or (permission_fresh and permission.laneChangeLeftAllowed),
-                CP.brand != 'tesla' or (permission_fresh and permission.laneChangeRightAllowed))
+                CP.brand != 'tesla' or (permission_fresh and permission.laneChangeRightAllowed),
+                lane_change_speed_min=0. if CP.brand == 'tesla' else LANE_CHANGE_SPEED_MIN)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid

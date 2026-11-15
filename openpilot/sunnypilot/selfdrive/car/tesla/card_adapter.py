@@ -12,7 +12,7 @@ from opendbc.can import CANParser
 from opendbc.car.can_definitions import CanData
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, MIN_GAP_NS, PEER_PARAM, TeslaBleTurnSignals
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import MIN_SPEED, SPACING_NS
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import SPACING_NS
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ambient_lighting import AmbientLightingController
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import snapshot_as_dict
@@ -176,22 +176,20 @@ class TeslaCardAdapter:
         return sends
     model = self.sm['modelDataV2SP']
     cs = car_state
-    safe = (self.nav_enabled and cs.canValid and car_control.latActive and cs.vEgo >= MIN_SPEED and
+    safe = (self.nav_enabled and cs.canValid and car_control.latActive and
             not (cs.steeringPressed or cs.gasPressed or cs.brakePressed))
     fresh = (self.sm.valid['modelDataV2SP'] and
              0 <= now_nanos - self.sm.logMonoTime['modelDataV2SP'] <= 200_000_000)
     direction = model.navLaneChange if self.sm.updated['modelDataV2SP'] and fresh else 0
     if (safe and direction in (-1, 1) and not self.nav_turn and
         now_nanos - self.nav_last_tap >= SPACING_NS and model.navigationActive and model.navigationModel and
-        not (cs.leftBlinker or cs.rightBlinker) and str(self.sm['modelV2'].meta.laneChangeState) == 'off' and
-        not (cs.leftBlindspot if direction == -1 else cs.rightBlindspot)):
+        not (cs.leftBlinker or cs.rightBlinker) and str(self.sm['modelV2'].meta.laneChangeState) == 'off'):
       self.nav_turn = 6 if direction == -1 else 2
       self.nav_pulse_until = now_nanos + 600_000_000
       self.nav_last_tap = now_nanos
       if self.turn_signals is not None:
         self.turn_signals.last_started_ns = now_nanos
-    if (not safe or not fresh or not model.navigationActive or not model.navigationModel or now_nanos >= self.nav_pulse_until or
-        (cs.leftBlindspot if self.nav_turn == 6 else cs.rightBlindspot)):
+    if (not safe or not fresh or not model.navigationActive or not model.navigationModel or now_nanos >= self.nav_pulse_until):
       self.nav_turn = 0
     if (self.nav_turn and self.nav_template is not None and self.nav_template_ns > self.nav_sent_ns and
         0 <= now_nanos - self.nav_template_ns <= 300_000_000):
@@ -231,8 +229,9 @@ class TeslaCardAdapter:
       return
     now = time.monotonic_ns() if now_ns is None else now_ns
     fresh = 0 < self.lane_status_ns <= now and now - self.lane_status_ns <= 750_000_000
-    state_sp.laneChangeLeftAllowed = fresh and self.lane_status in (6, 8)
-    state_sp.laneChangeRightAllowed = fresh and self.lane_status in (7, 8)
+    # OEM disabled/no-lanes states do not veto SP; explicit road and obstacle blocks do.
+    state_sp.laneChangeLeftAllowed = fresh and self.lane_status in (0, 1, 6, 8, 9)
+    state_sp.laneChangeRightAllowed = fresh and self.lane_status in (0, 1, 7, 8, 10)
     publish_tesla_traffic_control(
       state_sp,
       self.traffic_control_observer.snapshot(time.monotonic_ns() if now_ns is None else now_ns),

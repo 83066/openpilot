@@ -34,7 +34,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.common.transformations.model import get_warp_matrix
-from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LANE_CHANGE_SPEED_MIN
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 
@@ -44,7 +44,7 @@ from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.modeld_v2.big_model import (SourceBlender, BigReplyLatch, FrameDelayEstimator,
                                                       ms_since_eof, nanos_since_boot, select_frame)
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan, Meta
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import Decider, MIN_SPEED
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import Decider
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
@@ -538,7 +538,8 @@ def main(demo=False):
       permission_fresh = sm.all_checks(['carStateSP'])
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
                 CP.brand != 'tesla' or (permission_fresh and permission.laneChangeLeftAllowed),
-                CP.brand != 'tesla' or (permission_fresh and permission.laneChangeRightAllowed))
+                CP.brand != 'tesla' or (permission_fresh and permission.laneChangeRightAllowed),
+                lane_change_speed_min=0. if CP.brand == 'tesla' else LANE_CHANGE_SPEED_MIN)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
@@ -563,12 +564,12 @@ def main(demo=False):
       sp.navigationActive = bool(nav_flags & 8)
       cs = sm['carState']
       ready = (nav_enabled and sm.all_checks(['carState', 'carControl']) and sm['carControl'].latActive and
-               cs.vEgo >= MIN_SPEED and not (cs.steeringPressed or cs.gasPressed or cs.brakePressed or
+               not (cs.steeringPressed or cs.gasPressed or cs.brakePressed or
                cs.leftBlinker or cs.rightBlinker) and DH.lane_change_state == log.LaneChangeState.off)
+      signal_output = frame.big_output if frame.big_output is not None else model_output
       sp.navLaneChange = nav_decider.update(
         now_ns, nav_enabled and sp.navigationModel and sp.navigationActive, frame.big_output is not None,
-        model_output['meta'][0, Meta.LEFT_BLINKER], model_output['meta'][0, Meta.RIGHT_BLINKER],
-        ready, cs.leftBlindspot, cs.rightBlindspot)
+        signal_output['meta'][0, Meta.LEFT_BLINKER], signal_output['meta'][0, Meta.RIGHT_BLINKER], ready)
       if (stages := latch.take_stages()) is not None:
         for k, v in stages.items():
           setattr(sp.bigStages, k, v)

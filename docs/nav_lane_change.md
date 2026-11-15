@@ -7,17 +7,17 @@ Steering > Customize Lane Change > Navigation Lane Change.
 Only an adopted phone big-model frame with navigationModel AND navigationActive
 can request a stalk tap. Intent is max(now, +2 s) blinker probability >60%,
 held in the same direction for 1 s, with at least 8 s between requests.
-Requires fresh valid car/control context, active lateral control, >=30 km/h,
-no steering/gas/brake input, no existing blinker or lane change, and no target
-blindspot. ModelDataV2SP.navLaneChange @21 is a one-frame signed request.
+Requires fresh valid car/control context, active lateral control,
+no steering/gas/brake input, no existing blinker or lane change, with no speed or target-blindspot gate for signalling. ModelDataV2SP.navLaneChange @21 is a one-frame signed request.
 
 The Tesla adapter rechecks vehicle gates and a <=200 ms model request. It clones
 only fresh (<=300 ms) idle 4-byte vehicle-bus 0x249 frames, once per received
 frame, for at most 0.6 s. Loss of navigation, lateral control, valid CAN or model
-freshness, driver intervention, or target blindspot terminates the pulse.
-No DesireHelper change: only the real car blinker starts SP's existing lane
-change. AutoLaneChangeTimer=1 is still needed for nudgeless completion; SP's
-blindspot, road-edge and speed checks remain in force.
+freshness or driver intervention terminates the pulse.
+Only the real car blinker starts SP's lane-change state machine.
+AutoLaneChangeTimer=1 is still needed for nudgeless completion; SP's blindspot
+and road-edge checks remain in force. Tesla uses the explicit OEM permission
+gates described below instead of the generic lane-change speed floor.
 
 Safety lives in opendbc (panda includes opendbc/safety/safety.h): only bus 1,
 4-byte 0x249, vehicle-bus configuration and controls_allowed; valid-CRC idle
@@ -42,3 +42,23 @@ not establish these facts. C3 active SHA is user-reported 9863baf, not read back
 
 No phone road attributes arrive here: single-lane/roundabout/ramp/tunnel gates
 from the reference plugin are absent. No navigation turn-only feature is ported.
+
+## Signal and maneuver gates
+
+The phone-model signal request reads the current decoded big-model meta head,
+not the big/small blended meta. Raw offsets 833/834 are present-time left/right
+blinker logits; the production parser applies sigmoid. Active navigation and
+fresh adopted big output remain required. Signalling does not require a free
+target lane or a minimum speed; these are not permission to move laterally.
+
+Tesla maneuver initiation uses fresh OEM status plus SP blindspot/edge gates,
+without the generic 20 mph floor. Other brands keep their existing speed floor.
+OEM ALC disabled (0) and no-lanes (1) do not veto SP; ongoing left/right states
+(9/10) preserve the corresponding permission. State 1 is not proof that a lane
+is safe; SP blindspot/edge gates still apply. Other blocked/unavailable states,
+including solid-line state 21, and stale or invalid data remain denied. Low-speed LaneTurnDesire behavior is unchanged.
+
+Host regression covers raw big-model logits -> parsed probabilities -> signal
+request, low-speed signalling with an occupied blindspot, and low-speed maneuver
+permission/obstacle rejection. This does not verify actual phone inference or
+vehicle stalk acceptance; device access is currently unavailable.

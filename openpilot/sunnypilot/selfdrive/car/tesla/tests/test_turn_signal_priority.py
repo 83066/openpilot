@@ -2,6 +2,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock
 
+from openpilot.cereal import messaging
+
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ble_turn_signals import BASE, PEER, controller, stock, warning
 
@@ -14,7 +16,9 @@ class TestTurnSignalPriority(TestCase):
   def setUp(self):
     self.sm = State(modelDataV2SP=SimpleNamespace(navLaneChange=1, navigationActive=True, navigationModel=True),
                     modelV2=SimpleNamespace(meta=SimpleNamespace(laneChangeState="off")),
-                    bleTurnIntent=SimpleNamespace(direction="none", receivedNanos=BASE, sourceAddress=PEER))
+                    bleTurnIntent=messaging.new_message("bleTurnIntent").bleTurnIntent)
+    self.sm["bleTurnIntent"].receivedNanos = BASE
+    self.sm["bleTurnIntent"].sourceAddress = PEER
     self.sm.valid = {"modelDataV2SP": True, "bleTurnIntent": True}
     self.sm.updated = {"modelDataV2SP": True}
     self.sm.logMonoTime = {"modelDataV2SP": BASE}
@@ -104,3 +108,12 @@ class TestTurnSignalPriority(TestCase):
     sends = self.send()
     self.assertEqual(len(sends), 1)
     self.assertEqual(sends[0].dat[2] & 15, 6)
+
+  def test_raw_ch_updates_do_not_disarm_a_cached_intent(self):
+    self.sm.updated["bleTurnIntent"] = True
+    self.assertTrue(self.adapter.turn_signals.armed)
+    self.adapter.update_context()
+    self.assertTrue(self.adapter.turn_signals.armed)
+    self.sm.valid["bleTurnIntent"] = False
+    self.adapter.update_context()
+    self.assertFalse(self.adapter.turn_signals.armed)

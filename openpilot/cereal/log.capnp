@@ -2651,7 +2651,7 @@ struct Event {
     trafficRadarState @136 :Custom.TrafficRadarState;
     bigModelReply @137 :Custom.BigModelReply;
     bleTurnIntent @138 :Custom.BleTurnIntent;
-    customReserved13 @139 :Custom.CustomReserved13;
+    navStateSP @139 :Custom.NavStateSP;
     customReserved14 @140 :Custom.CustomReserved14;
     customReserved15 @141 :Custom.CustomReserved15;
     customReserved16 @142 :Custom.CustomReserved16;

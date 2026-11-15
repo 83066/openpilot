@@ -246,6 +246,8 @@ void pack_nav_ext(const NavExt& n, uint8_t* p) {  // p 已清零；present_flags
 // 原地填充 *out。*out 必须是刚构造的缺省值：present_flags 为 0 的子结构、坏块（CURVE point_count>8）靠「保持缺省」
 // 表达，这里不再逐字段清零（省拷贝）。以后若让 parse_reply 直接写调用方的 *out（不经局部 Reply），
 // 必须先把 *out 的 nav_ext 清零。
+}  // namespace
+
 void parse_nav_ext(const uint8_t* p, NavExt* out) {
   NavExt& n = *out;
   n.present_flags = p[0];
@@ -306,8 +308,6 @@ void parse_nav_ext(const uint8_t* p, NavExt* out) {
     n.nav_debug.nav_cpu_usage_percent = q[6];
   }
 }
-
-}  // namespace
 
 size_t pack_reply(const Reply& r, uint8_t* out, size_t cap) {
   if (cap < kReplyWireSize) return 0;

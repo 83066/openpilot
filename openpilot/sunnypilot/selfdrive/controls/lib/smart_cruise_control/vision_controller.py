@@ -87,7 +87,7 @@ class SmartCruiseControlVision:
       rate_plan = np.array(np.abs(sm['modelV2'].orientationRate.z))
       vel_plan = np.array(sm['modelV2'].velocity.x)
 
-      self.current_lat_acc = self.v_ego ** 2 * abs(sm['controlsState'].desiredCurvature)
+      self.current_lat_acc = self.v_ego ** 2 * abs(sm['controlsState'].curvature)
 
       # Evaluate the predicted curve at our current speed, not the model's hoped-for slowdown.
       curvatures = rate_plan / np.maximum(vel_plan, 1.0)

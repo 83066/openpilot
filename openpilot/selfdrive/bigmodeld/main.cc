@@ -34,6 +34,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <map>
+#include <optional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -53,6 +55,7 @@
 #include "frame_scheduler.h"
 #include "frame_stages.h"
 #include "meta_cache.h"
+#include "nav_outputs.h"
 #include "pair_matcher.h"
 #include "server_locator.h"
 #include "uplink_sender.h"
@@ -91,6 +94,20 @@ constexpr int kCaptureFifoPrio = 50;
 const std::vector<int> kCaptureCore[2] = {{2}, {6}};
 
 enum StreamId { kRoad = 0, kWide = 1 };
+
+cereal::NavStateSP::NavState::Status nav_status_from_wire(uint8_t status) {
+  using Status = cereal::NavStateSP::NavState::Status;
+  switch (status) {
+    case 0: return Status::NOT_RUNNING;
+    case 1: return Status::IDLE;
+    case 2: return Status::NAVIGATING;
+    case 3: return Status::REROUTING;
+    case 4: return Status::POSITION_LOST;
+    case 5: return Status::ARRIVED;
+    case 6: return Status::MAP_MISSING;
+    default: return Status::FAULT;
+  }
+}
 
 void setup_realtime(const char* who, int prio = kSchedFifoPrio, const std::vector<int>& cores = kCpuAffinity) {
   if (util::set_realtime_priority(prio) != 0) {
@@ -360,14 +377,20 @@ class Bigmodeld {
     auto fail = [&](const char* why) {
       LOGE("bigmodeld: REPLY 流异常（%s），断连重连", why);
       sender_->notify_disconnect();
-      hello_seen_ = false;
+      link_session_.on_disconnect(nav_link_tick());
+      publish_map_targets();
       link_mark_connecting();
       buf.clear();
     };
 
     while (!do_exit) {
+      if (link_session_.on_epoch(u32(sender_->conn_epoch()), [&] { return nav_link_tick(); })) {
+        buf.clear();
+        publish_map_targets();
+      }
       if (!sender_->connected()) {
-        hello_seen_ = false;
+        link_session_.on_disconnect(nav_link_tick());
+        publish_map_targets();
         util::sleep_for(50);
         continue;
       }
@@ -380,8 +403,12 @@ class Bigmodeld {
       }
       if (n == 0) {
         sock_.wait_readable(kIdleWaitMs);
+        link_session_.on_idle(sender_->connected(), nav_link_tick());
+        publish_map_targets();
         continue;
       }
+      link_session_.on_idle(sender_->connected(), nav_link_tick());
+      publish_map_targets();
       buf.insert(buf.end(), tmp, tmp + n);
 
       // MsgHdr 分流：HELLO/REPLY/ERR 定长整条解析，坏流即断连重来
@@ -406,19 +433,19 @@ class Bigmodeld {
         if (type == bgm1::kTypeHello) {
           // 06 号：HELLO 必须是连接首条消息且每连接仅一条（ver/instance_id/max_frame）
           bgm1::Hello h;
-          bgm1::Err pe = hello_seen_ ? bgm1::Err::kBadType : bgm1::parse_hello(buf.data(), need, &h);
+          bgm1::Err pe = link_session_.hello_seen() ? bgm1::Err::kBadType : bgm1::parse_hello(buf.data(), need, &h);
           if (pe != bgm1::Err::kOk) {
             LOGE("bigmodeld: HELLO 解析失败 err=%d", int(pe));
             fail("HELLO 非法/重复");
             break;
           }
-          hello_seen_ = true;
+          link_session_.on_hello_ok();
           max_segment_.store(h.max_frame, std::memory_order_relaxed);  // 段长上限以 HELLO 为准（spec）
           link_.on_hello(h.instance_id);
           link_state_write();
           LOGW("bigmodeld: HELLO instance_id=0x%llx max_frame=%u（%s）",
                (unsigned long long)h.instance_id, h.max_frame, link_.value().c_str());
-        } else if (!hello_seen_) {
+        } else if (!link_session_.hello_seen()) {
           fail("首条消息不是 HELLO");
           break;
         } else if (type == bgm1::kTypeReply) {
@@ -455,13 +482,17 @@ class Bigmodeld {
             st.setReplyWaitMs(s.reply_wait);
           }
           pm_.send("bigModelReply", msg);
+          publish_nav_state(r);
+          link_session_.on_reply(reply_ns, r.t_eof, r.nav_ext, nav_link_tick());
+          publish_map_targets();
         } else {
           bgm1::ErrMsg e;
           if (bgm1::parse_err(buf.data(), need, &e) == bgm1::Err::kOk) {
             LOGE("bigmodeld: 服务端 ERR code=%u detail=%u frame_idx=%u", e.code, e.detail, e.frame_idx);
           }
           sender_->notify_disconnect();
-          hello_seen_ = false;
+          link_session_.on_disconnect(nav_link_tick());
+          publish_map_targets();
           link_mark_connecting();
           buf.clear();
           break;
@@ -477,6 +508,7 @@ class Bigmodeld {
     Params params;
     while (!do_exit) {
       sm.update(1000);
+      write_pending_map_targets();
       if (sm.updated("extrinsicsCalibration")) {
         auto c = sm["extrinsicsCalibration"].getExtrinsicsCalibration();
         auto rpy = c.getRpyCalib();
@@ -501,6 +533,12 @@ class Bigmodeld {
         }
       }
     }
+  }
+
+  void cleanup_map_params() {
+    // 所有线程已 join，无并发读者/写者
+    clear_map_targets(MapParamsOps{
+        [this](const char* key, const std::string& value) { mem_params_.put(key, value); }});
   }
 
  private:
@@ -664,6 +702,125 @@ class Bigmodeld {
     link_state_write();
   }
 
+  void publish_nav_state(const bgm1::Reply& r) {
+    const NavStateSnapshot s = nav_state_snapshot_from_reply(r);
+    MessageBuilder msg;
+    auto evt = msg.initEvent();
+    auto ns = evt.initNavStateSP();
+    ns.setFrameIndex(s.frame_index);
+    ns.setTimestampEofNs(s.timestamp_eof_ns);
+    ns.setPhoneLocationOk(s.phone_location_ok);
+    ns.setRouteOk(s.route_ok);
+    ns.setNavOk(s.nav_ok);
+    ns.setRerouting(s.rerouting);
+    ns.setHasNavState(s.has_nav_state);
+    ns.setHasRoadAttributes(s.has_road_attributes);
+    ns.setHasCurveAhead(s.has_curve_ahead);
+    ns.setHasNavDebug(s.has_nav_debug);
+
+    if (s.has_nav_state) {
+      auto nav = ns.initNavState();
+      nav.setStatus(nav_status_from_wire(s.nav_state.status));
+      nav.setManeuverType(s.nav_state.maneuver_type);
+      nav.setNextManeuverType(s.nav_state.next_maneuver_type);
+      nav.setRoundaboutExitIndex(s.nav_state.roundabout_exit_index);
+      nav.setDistanceToManeuverM(s.nav_state.distance_to_maneuver_m);
+      nav.setRouteRemainingM(s.nav_state.route_remaining_m);
+      nav.setRouteRemainingSeconds(s.nav_state.route_remaining_seconds);
+      nav.setAgeMs(s.nav_state.age_ms);
+      nav.setNavMapFed(s.nav_state.nav_map_fed);
+      nav.setNavigationFed(s.nav_state.navigation_fed);
+      nav.setOnRoute(s.nav_state.on_route);
+      nav.setOffRouteDistanceM(s.nav_state.off_route_distance_m);
+      nav.setHeadingDeg(s.nav_state.heading_deg);
+    }
+    if (s.has_road_attributes) {
+      auto road = ns.initRoadAttributes();
+      road.setSpeedLimitKph(s.road_attributes.speed_limit_kph);
+      road.setSpeedLimitSource(s.road_attributes.speed_limit_source);
+      road.setSpeedLimitAheadKph(s.road_attributes.speed_limit_ahead_kph);
+      road.setSpeedLimitAheadDistanceM(s.road_attributes.speed_limit_ahead_distance_m);
+      road.setRoadClass(s.road_attributes.road_class);
+      road.setRamp(s.road_attributes.ramp);
+      road.setTunnel(s.road_attributes.tunnel);
+      road.setBridge(s.road_attributes.bridge);
+      road.setRoundabout(s.road_attributes.roundabout);
+      road.setToll(s.road_attributes.toll);
+      road.setOneway(s.road_attributes.oneway);
+      road.setLaneCount(s.road_attributes.lane_count);
+      road.setMatchDistanceM(s.road_attributes.match_distance_m);
+      road.setMatchTrusted(s.road_attributes.match_trusted);
+      road.setAgeMs(s.road_attributes.age_ms);
+    }
+    if (s.has_curve_ahead) {
+      auto curve = ns.initCurveAhead();
+      const uint8_t max_points = uint8_t(bgm1::kCurveMaxPoints);
+      const uint8_t count = s.curve_ahead.point_count > max_points ? max_points
+                                                                   : s.curve_ahead.point_count;
+      curve.setPointCount(count);
+      curve.setMaxLateralAccelerationMPerS2(s.curve_ahead.max_lateral_acceleration_m_per_s2);
+      curve.setHorizonDistanceM(s.curve_ahead.horizon_distance_m);
+      curve.setAgeMs(s.curve_ahead.age_ms);
+      curve.setAlongRoute(s.curve_ahead.along_route);
+      curve.setRoadLookahead(s.curve_ahead.road_lookahead);
+      curve.setSmoothed(s.curve_ahead.smoothed);
+      auto points = curve.initPoints(count);
+      for (uint8_t i = 0; i < count; i++) {
+        auto p = points[i];
+        p.setDistanceAlongRouteM(s.curve_ahead.points[i].distance_along_route_m);
+        p.setTargetSpeedKph(s.curve_ahead.points[i].target_speed_kph);
+        p.setCurvaturePerM(s.curve_ahead.points[i].curvature_per_m);
+      }
+    }
+    if (s.has_nav_debug) {
+      auto debug = ns.initNavDebug();
+      debug.setRenderDurationUs(s.nav_debug.render_duration_us);
+      debug.setMapMatchDurationUs(s.nav_debug.map_match_duration_us);
+      debug.setRouteComputeDurationMs(s.nav_debug.route_compute_duration_ms);
+      debug.setNavCpuUsagePercent(s.nav_debug.nav_cpu_usage_percent);
+    }
+    pm_.send("navStateSP", msg);
+  }
+
+  NavLinkTick nav_link_tick() {
+    return NavLinkTick{nanos_since_boot()};
+  }
+
+  // 手机 CURVE 沿路线距离 + 手机采样期限 → 弯道目标。
+  // 决策与序列化在 NavLinkSession / MapTargetWriter（纯逻辑、宿主单测）；reply 线程只把结果放进
+  // 本次写入槽，真正的 Params 文件 I/O 由非实时线程 calib_thread 做（P2）。
+  // 锁内只 swap 指针（AU-9）：旧值留在局部变量，出锁后释放，实时线程不在锁内分配/释放堆。
+  void publish_map_targets() {
+    std::optional<std::string> json = link_session_.take_pending();
+    if (!json) return;
+    {
+      std::lock_guard<std::mutex> lk(map_params_mtx_);
+      pending_map_target_velocities_.swap(json);
+    }
+  }
+
+  // calib_thread（非实时）每拍取走待写的弯道目标；没有待写就什么都不做。
+  void write_pending_map_targets() {
+    std::optional<std::string> pending;
+    {
+      std::lock_guard<std::mutex> lk(map_params_mtx_);
+      pending.swap(pending_map_target_velocities_);
+    }
+    if (pending) write_mem_param("NavMapTargetVelocities", *pending);
+  }
+
+  // 阻塞 put 只在非实时线程（calib_thread）或所有线程 join 之后的退出路径调用；
+  // Params::put 自身线程安全，且这里没有并发写者，故不持锁做 I/O（避免 reply 线程等锁）。
+  // AU-9：put 失败要留痕（SCC-map 读不到新目标）；按 key 限流 1 Hz，1 s 刷新会自愈。
+  void write_mem_param(const char* key, const std::string& value) {
+    if (mem_params_.put(key, value) == 0) return;  // Params::put 成功返回 0
+    const uint64_t now_ns = nanos_since_boot();
+    uint64_t& last_log_ns = mem_param_error_log_ns_[key];
+    if (now_ns - last_log_ns < 1'000'000'000ULL) return;
+    last_log_ns = now_ns;
+    LOGE("bigmodeld: 写 mem Params %s 失败", key);
+  }
+
   // ---- sender 事件（sender.mtx 锁内回调：只记账 + 推队列 + 日志，不取 state_mtx）----
   void on_uplink_event(const UplinkEventInfo& e) {
     switch (e.ev) {
@@ -806,12 +963,16 @@ class Bigmodeld {
   MetaProvider meta_;
   TcpSocket sock_;
   std::unique_ptr<UplinkSender> sender_;
-  PubMaster pm_{{"bigModelReply"}};  // 04 号 C：REPLY 经 msgq 转交 modeld
+  PubMaster pm_{{"bigModelReply", "navStateSP"}};  // 04 号 C：REPLY 经 msgq 转交 modeld
+  std::optional<std::string> pending_map_target_velocities_;
+  Params mem_params_{"/dev/shm/params"};  // SCC-map 读的 mem Params（与 Python Params 同一路径）
+  std::mutex map_params_mtx_;             // 只保护 pending_map_target_velocities_（不包 I/O）
+  std::map<std::string, uint64_t> mem_param_error_log_ns_;  // write_mem_param 失败日志限流（calib 线程独占）
   FrameStageLog stages_;  // C4 本机分段计时（随 REPLY 上报）
 
   // 06 号：链路状态（HELLO instance_id 对比 → blip/restart）→ Param "BigmodelLinkState"（07 号读）
   LinkStateTracker link_;
-  bool hello_seen_ = false;       // 本连接已收 HELLO（reply 线程独占）
+  NavLinkSession link_session_;
   std::atomic<uint32_t> max_segment_{bgm1::kDefaultMaxSegment};  // 段长上限（HELLO 一到即更新）
   std::mutex link_param_mtx_;     // 串行化 Param 写（putNonBlocking 的 future 非线程安全）
 
@@ -905,6 +1066,7 @@ int main(int argc, char* argv[]) {
   }
 
   Bigmodeld bg(loc.get(), bitrate);
+  bg.cleanup_map_params();
   std::vector<std::thread> ts;
   ts.emplace_back(&Bigmodeld::capture_thread, &bg, kRoad);
   ts.emplace_back(&Bigmodeld::capture_thread, &bg, kWide);
@@ -912,6 +1074,7 @@ int main(int argc, char* argv[]) {
   ts.emplace_back(&Bigmodeld::reply_thread, &bg);
   ts.emplace_back(&Bigmodeld::calib_thread, &bg);
   for (auto& t : ts) t.join();
+  bg.cleanup_map_params();
 
   LOGW("bigmodeld: exit");
   return 0;

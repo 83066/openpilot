@@ -298,6 +298,8 @@ struct NavExt {
 };
 
 // REPLY 整条消息。outputs/telemetry 解析时拷贝（小端转主机序），组帧时原样写回。
+void parse_nav_ext(const uint8_t* data, NavExt* out);  // 160 bytes; output must be zero initialized.
+
 struct Reply {
   uint16_t flags = 0;
   uint32_t frame_idx = 0;  // 回显

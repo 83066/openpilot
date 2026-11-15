@@ -223,3 +223,22 @@ class TestSmartCruiseControlVision(OpenpilotTestCase):
     self.scc_v.v_target = 1.
     self.scc_v.a_target = 0.
     assert self.scc_v.get_v_target_from_control() == 1.
+
+
+def test_turn_state_uses_actual_curvature():
+  from types import SimpleNamespace
+  from openpilot.common.prefix import OpenpilotPrefix
+  with OpenpilotPrefix():
+    c = SmartCruiseControlVision()
+    c.long_enabled = c.enabled = True
+    c.v_ego, c.a_ego = 15., 0.
+    c.state = VisionState.turning
+    sm = {"modelV2": SimpleNamespace(orientationRate=SimpleNamespace(z=[.225]*33), velocity=SimpleNamespace(x=[15.]*33)),
+          "controlsState": SimpleNamespace(curvature=.015, desiredCurvature=.004)}
+    c._update_calculations(sm)
+    c.is_enabled, c.is_active = c._update_state_machine()
+    assert c.state == VisionState.turning and c._update_solution() < 0
+    sm["controlsState"].curvature = .004
+    c._update_calculations(sm)
+    c.is_enabled, c.is_active = c._update_state_machine()
+    assert c.state == VisionState.leaving

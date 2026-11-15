@@ -43,8 +43,8 @@ class TestLanePermission(OpenpilotTestCase):
       payload = packer.make_can_msg("DAS_status", 2, {"DAS_autoLaneChangeState": status, "DAS_statusCounter": status % 16})[1]
       adapter.observe_can([(1_000_000_000, [(0x39b, payload, 2)])])
       adapter.publish_state(state, 1_000_000_001)
-      assert state.laneChangeLeftAllowed == (status in (0, 1, 6, 8, 9))
-      assert state.laneChangeRightAllowed == (status in (0, 1, 7, 8, 10))
+      assert state.laneChangeLeftAllowed == (status in (0, 1, 5, 6, 8, 9))
+      assert state.laneChangeRightAllowed == (status in (0, 1, 5, 7, 8, 10))
     adapter.lane_status = 8
     adapter.publish_state(state, 1_750_000_001)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
@@ -81,3 +81,43 @@ class TestLanePermission(OpenpilotTestCase):
                 right_lane_allowed=state.laneChangeRightAllowed, lane_change_speed_min=0.)
       assert dh.lane_change_state == LaneChangeState.preLaneChange
       assert dh.desire == 0
+
+  def test_independent_oem_switches(self):
+    adapter = TeslaCardAdapter("tesla", SimpleNamespace(CS=None), {})
+    state = messaging.new_message("carStateSP").carStateSP
+    adapter.lane_status_ns = 1_000_000_000
+    for status, switch in ((7, "lane_permission_check"), (21, "lane_line_check"), (22, "lane_obstacle_check")):
+      adapter.lane_status = status
+      adapter.publish_state(state, 1_000_000_001)
+      assert not state.laneChangeLeftAllowed
+      setattr(adapter, switch, False)
+      adapter.publish_state(state, 1_000_000_001)
+      assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+      setattr(adapter, switch, True)
+    adapter.lane_permission_check = adapter.lane_line_check = adapter.lane_obstacle_check = False
+    adapter.publish_state(state, 3_000_000_000)
+    assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+
+  def test_maneuver_recheck_switch(self):
+    dh = DesireHelper()
+    dh.alc.update_params = lambda: None
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGELESS
+    dh.alc.lane_change_recheck = False
+    dh.lane_change_state = LaneChangeState.laneChangeStarting
+    dh.lane_change_direction = 1
+    cs = SimpleNamespace(vEgo=15., leftBlinker=True, rightBlinker=False,
+                         leftBlindspot=False, rightBlindspot=False, brakePressed=False)
+    dh.update(cs, True, 1., left_lane_allowed=False)
+    assert dh.lane_change_state == LaneChangeState.laneChangeStarting
+    dh.alc.lane_change_recheck = True
+    dh.update(cs, True, 1., left_lane_allowed=False)
+    assert dh.lane_change_state == LaneChangeState.preLaneChange
+
+  def test_tesla_road_edge_check_has_no_speed_floor(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
+    edge = RoadEdgeLaneChangeController(minimum_speed=0.)
+    edge.enabled = True
+    edge.update_params = lambda: None
+    for _ in range(30):
+      edge.update([0., 0.], [0., 0., 0., 0.], 0.)
+    assert edge.left_edge_detected and edge.right_edge_detected

@@ -338,7 +338,7 @@ def main(demo=False):
   prev_action = log.ModelDataV2.Action()
 
   DH = DesireHelper()
-  RELC = RoadEdgeLaneChangeController()
+  RELC = RoadEdgeLaneChangeController(minimum_speed=0.) if CP.brand == "tesla" else RoadEdgeLaneChangeController()
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame

@@ -80,6 +80,7 @@ class TeslaCardAdapter:
     self.ambient = AmbientLightingController() if self.enabled else None
 
     self.lane_parser = CANParser("tesla_model3_party", [("DAS_status", 0)], 2) if self.enabled else None
+    self.lane_permission_check = self.lane_line_check = self.lane_obstacle_check = True
     self.lane_status = 31
     self.lane_status_ns = 0
     self.nav_enabled = False
@@ -211,6 +212,9 @@ class TeslaCardAdapter:
     now_ns = time.monotonic_ns()
     if now_ns - self.nav_param_ns >= 1_000_000_000:
       self.nav_enabled = params.get_bool("NavLaneChange")
+      self.lane_permission_check = params.get("TeslaLanePermissionCheck", return_default=True)
+      self.lane_line_check = params.get("TeslaLaneLineCheck", return_default=True)
+      self.lane_obstacle_check = params.get("TeslaLaneObstacleCheck", return_default=True)
       self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
       peer = params.get(PEER_PARAM, return_default=True)
@@ -229,9 +233,21 @@ class TeslaCardAdapter:
       return
     now = time.monotonic_ns() if now_ns is None else now_ns
     fresh = 0 < self.lane_status_ns <= now and now - self.lane_status_ns <= 750_000_000
-    # OEM disabled/no-lanes states do not veto SP; explicit road and obstacle blocks do.
-    state_sp.laneChangeLeftAllowed = fresh and self.lane_status in (0, 1, 6, 8, 9)
-    state_sp.laneChangeRightAllowed = fresh and self.lane_status in (0, 1, 7, 8, 10)
+    checks_enabled = self.lane_permission_check or self.lane_line_check or self.lane_obstacle_check
+    if not checks_enabled:
+      left = right = True
+    elif not fresh or self.lane_status == 31:
+      left = right = False
+    elif self.lane_status in (21, 26, 27):
+      left = right = not self.lane_line_check
+    elif self.lane_status in (11, 12, 13, 14, 15, 16, 22, 23, 24, 25):
+      left = right = not self.lane_obstacle_check
+    else:
+      # Disabled, no-lanes and OEM speed-unavailable do not veto SP.
+      left = not self.lane_permission_check or self.lane_status in (0, 1, 5, 6, 8, 9)
+      right = not self.lane_permission_check or self.lane_status in (0, 1, 5, 7, 8, 10)
+    state_sp.laneChangeLeftAllowed = left
+    state_sp.laneChangeRightAllowed = right
     publish_tesla_traffic_control(
       state_sp,
       self.traffic_control_observer.snapshot(time.monotonic_ns() if now_ns is None else now_ns),

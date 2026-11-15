@@ -20,7 +20,8 @@ EDGE_CLEARANCE = 3.7
 
 
 class RoadEdgeLaneChangeController:
-  def __init__(self):
+  def __init__(self, minimum_speed=MIN_SPEED):
+    self.minimum_speed = minimum_speed
     self.params = Params()
     self.enabled = self.params.get_bool("RoadEdgeLaneChangeEnabled")
     self.param_read_counter = 0
@@ -50,7 +51,7 @@ class RoadEdgeLaneChangeController:
   def update(self, road_edge_stds, lane_line_probs, v_ego: float, road_edges=None) -> None:
     self.update_params()
 
-    if not self.enabled or v_ego < MIN_SPEED:
+    if not self.enabled or v_ego < self.minimum_speed:
       self.reset()
       return
 

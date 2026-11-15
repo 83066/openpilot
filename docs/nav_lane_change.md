@@ -62,3 +62,41 @@ Host regression covers raw big-model logits -> parsed probabilities -> signal
 request, low-speed signalling with an occupied blindspot, and low-speed maneuver
 permission/obstacle rejection. This does not verify actual phone inference or
 vehicle stalk acceptance; device access is currently unavailable.
+
+
+## Manual test switches
+
+Steering > Lane Change Settings contains six independent switches, read live:
+
+- NavLaneChange (existing, default off): navigation-model signalling.
+- TeslaLanePermissionCheck (default on): OEM availability states. 0/1/5 do not
+  veto; 6/7/8 permit left/right/both; 9/10 preserve the ongoing side. Other
+  generic unavailable/abort states deny. This switch does not own line/obstacle states.
+- TeslaLaneLineCheck (default on): states 21/26/27.
+- TeslaLaneObstacleCheck (default on): states 11–16/22–25.
+- LaneChangeRecheck (default on): withdraw a started lane-change desire when
+  permission disappears or target-side BSM becomes occupied.
+- SmartCruiseControlVision (existing): curvature-based turn slowdown. No minimum
+  activation speed or minimum target speed; setting persists even without SP
+  longitudinal ownership. Without that ownership it cannot control vehicle speed.
+
+When any OEM check is on, invalid/checksum-failed/stale (>750 ms) data and state
+31 remain denied. With all three OEM checks off their permission output is true;
+modeld still requires valid/live carStateSP. BSM and model road-edge checks at
+maneuver initiation are existing independent gates, not disabled by these switches.
+
+No added speed gate applies to signalling or Tesla lane-change initiation; OEM
+speed-unavailable state 5 is no longer a veto. Tesla road-edge checking also has no minimum speed. Existing low-speed
+LaneTurnDesire classification is a separate turn-versus-lane-change selection,
+not an activation gate for these new features. Other brands retain their thresholds.
+
+Remaining signal conditions: NavLaneChange enabled; adopted fresh phone big-model
+output; navigation model + navigation active; max(now,+2s) probability >0.6;
+intent stable for 1s; 8s signal spacing; lateral control active; valid CAN;
+no driver steering/gas/brake intervention; no existing blinkers or lane change;
+model intent fresh <=200 ms, stalk template <=300 ms, pulse <=600 ms. BLE arbitration
+remains separate. Existing automatic lane-change mode/delay and driver braking
+rules still apply. Lane-change timeout is 10s; finishing requires probability
+<0.02 after at least 0.5s. Turn slowdown retains the lateral-acceleration thresholds
+and five-frame prediction confirmation, model p97 curvature, acceleration/jerk
+limits and longitudinal ownership. These are not minimum vehicle-speed gates.

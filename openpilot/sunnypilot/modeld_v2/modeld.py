@@ -386,7 +386,7 @@ def main(demo=False):
   nav_enabled = False
   nav_param_ns = 0
   meta_constants = load_meta_constants()
-  RELC = RoadEdgeLaneChangeController()
+  RELC = RoadEdgeLaneChangeController(minimum_speed=0.) if CP.brand == "tesla" else RoadEdgeLaneChangeController()
   blendful = Blendful()
   blendful_enabled = False
 

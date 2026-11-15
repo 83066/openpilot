@@ -48,9 +48,8 @@ class LaneChangeSettingsLayout(Widget):
     )
     self._nav_lane_change = toggle_item_sp(
       param="NavLaneChange",
-      title=lambda: "Navigation Lane Change",
-      description=lambda: ("Tesla only. When the phone navigation model predicts a lane change, activate the vehicle's turn signal "
-                           "and use lane change assistance. Select Nudgeless above to complete lane changes without steering input."),
+      title=lambda: "导航模型自动打灯",
+      description=lambda: ("按导航大模型输出自动打灯，无最低车速要求。变道是否执行由下方各检查项和自动变道延时决定。"),
     )
     self._bsm_delay = toggle_item_sp(
       param="AutoLaneChangeBsmDelay",
@@ -64,15 +63,19 @@ class LaneChangeSettingsLayout(Widget):
       description=lambda: tr("Blocks the lane change if the model sees a road edge on your signaled side."),
     )
 
-    items = [
-      self._lane_change_timer,
-      LineSeparatorSP(40),
-      self._nav_lane_change,
-      LineSeparatorSP(40),
-      self._bsm_delay,
-      LineSeparatorSP(40),
-      self._road_edge_block,
-    ]
+    self._feature_toggles = {"NavLaneChange": self._nav_lane_change}
+    for key, title, description in (
+      ("TeslaLanePermissionCheck", "原车左右变道可用检查", "开启：按原车 6/7/8 判断左/右/双侧可用，9/10 保留进行中方向。0/1/5 不阻挡；关闭：跳过该组状态检查。"),
+      ("TeslaLaneLineCheck", "原车车道线限制检查", "开启：状态 21、26、27 阻挡变道；关闭：忽略这组限制。状态 1 不阻挡。"),
+      ("TeslaLaneObstacleCheck", "原车变道障碍物检查", "开启：状态 11–16、22–25 阻挡变道；关闭：忽略这组状态。独立的车辆盲区检查仍生效。"),
+      ("LaneChangeRecheck", "变道开始后持续复查", "开启：变道开始后，许可撤回或目标侧盲区出现时撤回变道意图；关闭：只在开始前检查。"),
+      ("SmartCruiseControlVision", "视觉转弯减速", "按模型预测曲率提前减速，无最低车速门槛。需要 SP 纵向控制生效。"),
+    ):
+      self._feature_toggles[key] = toggle_item_sp(param=key, title=title, description=description)
+
+    items = [self._lane_change_timer]
+    for item in (*self._feature_toggles.values(), self._bsm_delay, self._road_edge_block):
+      items.extend((LineSeparatorSP(40), item))
 
     return items
 

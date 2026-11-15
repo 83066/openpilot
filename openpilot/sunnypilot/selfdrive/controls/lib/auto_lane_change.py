@@ -65,6 +65,7 @@ class AutoLaneChangeController:
 
   def read_params(self) -> None:
     self.lane_change_bsm_delay = self.params.get_bool("AutoLaneChangeBsmDelay")
+    self.lane_change_recheck = self.params.get("LaneChangeRecheck", return_default=True)
     self.lane_change_set_timer = self.params.get("AutoLaneChangeTimer", return_default=True)
 
   def update_params(self) -> None:

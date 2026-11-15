@@ -209,3 +209,17 @@ class TestSmartCruiseControlVision(OpenpilotTestCase):
       assert self.scc_v.state == VisionState.enabled
 
   # TODO-SP: mock modelV2 data to test other states
+
+  def test_low_speed_has_no_activation_or_target_floor(self):
+    self.scc_v.enabled = True
+    self.scc_v.long_enabled = True
+    self.scc_v.state = VisionState.enabled
+    self.scc_v.v_ego = 2.
+    self.scc_v.max_pred_lat_acc = 2.
+    for _ in range(5):
+      self.scc_v._update_state_machine()
+    assert self.scc_v.state == VisionState.entering
+    self.scc_v.is_active = True
+    self.scc_v.v_target = 1.
+    self.scc_v.a_target = 0.
+    assert self.scc_v.get_v_target_from_control() == 1.

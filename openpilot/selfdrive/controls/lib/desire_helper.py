@@ -33,7 +33,8 @@ class DesireHelper:
   def get_lane_change_direction(CS):
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
-  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False):
+  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
+             left_lane_allowed=True, right_lane_allowed=True):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
@@ -76,14 +77,23 @@ class DesireHelper:
           self.lane_change_state = LaneChangeState.off
           self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
-        elif (torque_applied or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked:
+        elif ((left_lane_allowed if carstate.leftBlinker else right_lane_allowed) and
+              (torque_applied or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked):
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
 
       elif self.lane_change_state == LaneChangeState.laneChangeStarting:
         self.lane_change_timer += DT_MDL
-
-        if lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
+        left = self.lane_change_direction == LaneChangeDirection.left
+        permitted = left_lane_allowed if left else right_lane_allowed
+        blocked = carstate.leftBlindspot if left else carstate.rightBlindspot
+        if not permitted or blocked:
+          # Withdraw the lane-change desire; never command a reverse maneuver.
+          self.lane_change_state = LaneChangeState.preLaneChange
+          self.lane_change_timer = 0.0
+          self.alc.lane_change_wait_timer = 0.0
+          self.alc.prev_lane_change = False
+        elif lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
           self.lane_change_timer = 0.0
           if one_blinker:
             self.lane_change_state = LaneChangeState.preLaneChange

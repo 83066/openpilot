@@ -479,6 +479,8 @@ struct CarStateSP @0xb86e6369214c01c8 {
   # Retired visualization field; retain ordinal/type for recorded-log compatibility.
   teslaRoadContext @2 :TeslaRoadContext;
   teslaTrafficControl @3 :TeslaTrafficControl;
+  laneChangeLeftAllowed @4 :Bool;
+  laneChangeRightAllowed @5 :Bool;
 }
 
 struct TeslaRoadContext {

@@ -176,16 +176,18 @@ class TestSmartCruiseControlVision(OpenpilotTestCase):
     # Override model predictions so:
     # predicted_lat_accels = abs(orientationRate.z) * velocity.x == pred_lat_accels
     mdl = generate_modelV2()
-    mdl.modelV2.velocity.x = [1.0 for _ in range(n)]
-    mdl.modelV2.orientationRate.z = [float(x) for x in pred_lat_accels]
+    v_ego = float(MIN_V + 5.0)
+    mdl.modelV2.velocity.x = [v_ego for _ in range(n)]
+    mdl.modelV2.orientationRate.z = [float(x / v_ego) for x in pred_lat_accels]
     self.sm["modelV2"] = mdl.modelV2
 
     v_ego = float(MIN_V + 5.0)
 
     # 1st update: disabled -> enabled
     self.scc_v.update(self.sm, True, False, v_ego, 0.0, 0.0)
-    # 2nd update: evaluate entering condition from enabled state
-    self.scc_v.update(self.sm, True, False, v_ego, 0.0, 0.0)
+    # Require the existing five-frame confirmation before entering.
+    for _ in range(5):
+      self.scc_v.update(self.sm, True, False, v_ego, 0.0, 0.0)
 
     # Controller does percentile on numpy float64 arrays (values already quantized by capnp),
     # so compute expected in float64 to match behavior and avoid interpolation/rounding deltas.

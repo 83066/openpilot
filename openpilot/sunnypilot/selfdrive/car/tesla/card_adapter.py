@@ -8,6 +8,7 @@ adding Tesla branches throughout generic card.
 import time
 from typing import Any
 
+from opendbc.can import CANParser
 from opendbc.car.can_definitions import CanData
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, MIN_GAP_NS, PEER_PARAM, TeslaBleTurnSignals
@@ -78,6 +79,9 @@ class TeslaCardAdapter:
     self.speed_limit_assist_configured: bool | None = None
     self.ambient = AmbientLightingController() if self.enabled else None
 
+    self.lane_parser = CANParser("tesla_model3_party", [("DAS_status", 0)], 2) if self.enabled else None
+    self.lane_status = 31
+    self.lane_status_ns = 0
     self.nav_enabled = False
     self.nav_param_ns = 0
     self.nav_template = None
@@ -129,6 +133,10 @@ class TeslaCardAdapter:
 
     for mono_time, frames in can_list:
       for address, data, source in frames:
+        if source == 2 and address == 0x39B and len(data) == 8:
+          updated = self.lane_parser.update([(mono_time, [(address, data, source)])])
+          self.lane_status = int(self.lane_parser.vl["DAS_status"]["DAS_autoLaneChangeState"])
+          self.lane_status_ns = mono_time if address in updated else 0
         if self.turn_signals is not None:
           self.turn_signals.observe_frame(mono_time, address, data, source)
         if source == self.VEHICLE_BUS and address == 0x249:
@@ -221,6 +229,10 @@ class TeslaCardAdapter:
   def publish_state(self, state_sp, now_ns: int | None = None) -> None:
     if self.traffic_control_observer is None:
       return
+    now = time.monotonic_ns() if now_ns is None else now_ns
+    fresh = 0 < self.lane_status_ns <= now and now - self.lane_status_ns <= 750_000_000
+    state_sp.laneChangeLeftAllowed = fresh and self.lane_status in (6, 8)
+    state_sp.laneChangeRightAllowed = fresh and self.lane_status in (7, 8)
     publish_tesla_traffic_control(
       state_sp,
       self.traffic_control_observer.snapshot(time.monotonic_ns() if now_ns is None else now_ns),

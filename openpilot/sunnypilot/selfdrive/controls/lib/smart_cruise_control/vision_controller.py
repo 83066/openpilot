@@ -90,15 +90,10 @@ class SmartCruiseControlVision:
 
       self.current_lat_acc = self.v_ego ** 2 * abs(sm['controlsState'].desiredCurvature)
 
-      # get the maximum lat accel from the model
-      predicted_lat_accels = rate_plan * vel_plan
-      self.max_pred_lat_acc = np.percentile(predicted_lat_accels, 97)
-
-      # get the maximum curve based on the current velocity
-      v_ego = max(self.v_ego, 0.1)  # ensure a value greater than 0 for calculations
-      max_curve = self.max_pred_lat_acc / (v_ego**2)
-
-      # Get the target velocity for the maximum curve
+      # Evaluate the predicted curve at our current speed, not the model's hoped-for slowdown.
+      curvatures = rate_plan / np.maximum(vel_plan, 1.0)
+      max_curve = np.percentile(curvatures, 97)
+      self.max_pred_lat_acc = self.v_ego ** 2 * max_curve
       self.v_target = (_A_LAT_REG_MAX / max_curve) ** 0.5
 
   def _update_state_machine(self) -> tuple[bool, bool]:

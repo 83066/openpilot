@@ -962,6 +962,369 @@ static void test_meta_provider() {
   CHECK(std::memcmp(wide, h.warp_wide, sizeof wide) == 0);
 }
 
+// ---- v4 FRAME VEHICLE：fill → pack → parse 验最终运动语义 ----
+
+static bgm1::FrameHeader fill_wire(MetaProvider& mp, uint64_t t_eof) {
+  bgm1::FrameHeader h;
+  std::memset(&h, 0x5a, sizeof h);
+  mp.fill(t_eof, &h);
+  uint8_t wire[bgm1::kFrameHdrSize];
+  bgm1::pack_frame_header(h, wire);
+  bgm1::FrameHeader back;
+  CHECK(bgm1::parse_frame_header(wire, &back) == bgm1::Err::kOk);
+  return back;
+}
+
+// 车体系样本（deviceMotion 经 R^T 后的分量）；source_ok 由组装层给出
+static VehicleSample make_vehicle(float forward_speed_m_per_s, float lateral_speed_m_per_s,
+                                  float yaw_rate_rad_per_s,
+                                  bool yaw_ok, bool speed_ok, uint64_t message_time_ns) {
+  VehicleSample v;
+  v.forward_speed_m_per_s = forward_speed_m_per_s;
+  v.lateral_speed_m_per_s = lateral_speed_m_per_s;
+  v.yaw_rate_rad_per_s = yaw_rate_rad_per_s;
+  v.reversing = forward_speed_m_per_s < -0.3f;
+  v.standstill = std::hypot(forward_speed_m_per_s, lateral_speed_m_per_s) < 0.1f;
+  v.yaw_source_ok = yaw_ok;
+  v.speed_source_ok = speed_ok;
+  v.message_time_ns = message_time_ns;
+  return v;
+}
+
+static DeviceMotionFlags make_dm_flags(bool event_valid = true, bool sensors_ok = true,
+                                       bool inputs_ok = true, bool posenet_ok = true,
+                                       ExtrinsicsCalibStatus calib = ExtrinsicsCalibStatus::kCalibrated,
+                                       uint64_t message_time_ns = 0) {
+  DeviceMotionFlags f;
+  f.event_valid = event_valid;
+  f.sensors_ok = sensors_ok;
+  f.inputs_ok = inputs_ok;
+  f.posenet_ok = posenet_ok;
+  f.calib_status = calib;
+  f.message_time_ns = message_time_ns;
+  return f;
+}
+
+// deviceMotion 有效性：100 ms 内（含）+ event_valid/sensorsOK + 有限值；yaw 与 speed 各自判
+static void test_meta_vehicle_device_motion() {
+  const uint64_t t_eof = 10'000'000'000ULL;
+
+  {  // 正常样本
+    MetaProvider mp;
+    mp.set_vehicle(make_vehicle(10.f, 0.f, 0.25f, true, true, t_eof - 5'000'000ULL));
+    bgm1::FrameHeader h = fill_wire(mp, t_eof);
+    CHECK(h.vehicle.yaw_valid() && h.vehicle.yaw_rate_centideg_per_s == 1432);
+    CHECK(h.vehicle.speed_valid() && h.vehicle.speed_cm_per_s == 1000);
+  }
+  {  // 100 ms 边界内有效；超出 1 ns 无效
+    MetaProvider mp;
+    mp.set_vehicle(make_vehicle(10.f, 0.f, 0.25f, true, true, t_eof - 100'000'000ULL));
+    bgm1::FrameHeader h = fill_wire(mp, t_eof);
+    CHECK(h.vehicle.yaw_valid() && h.vehicle.speed_valid());
+    mp.set_vehicle(make_vehicle(10.f, 0.f, 0.25f, true, true, t_eof - 100'000'001ULL));
+    h = fill_wire(mp, t_eof);
+    CHECK(!h.vehicle.yaw_valid() && !h.vehicle.speed_valid());
+    CHECK(h.vehicle.yaw_rate_centideg_per_s == bgm1::kYawRateInvalidCentidegPerS && h.vehicle.speed_cm_per_s == 0);
+  }
+  {  // 明确 101 ms：yaw 与 speed 都无效
+    MetaProvider mp;
+    mp.set_vehicle(make_vehicle(10.f, 0.f, 0.25f, true, true, t_eof - 101'000'000ULL));
+    bgm1::FrameHeader h = fill_wire(mp, t_eof);
+    CHECK(!h.vehicle.yaw_valid() && !h.vehicle.speed_valid());
+  }
+  {  // 消息比 t_eof 新也算新鲜
+    MetaProvider mp;
+    mp.set_vehicle(make_vehicle(10.f, 0.f, 0.25f, true, true, t_eof + 5'000'000ULL));
+    CHECK(fill_wire(mp, t_eof).vehicle.yaw_valid());
+  }
+  {  // 组装层判出 source_ok=false（event_valid / sensorsOK 任一 false）→ 两个 valid 位都 0
+    MetaProvider mp;
+    mp.set_vehicle(make_vehicle(10.f, 0.f, 0.25f, false, false, t_eof));
+    bgm1::FrameHeader h = fill_wire(mp, t_eof);
+    CHECK(!h.vehicle.yaw_valid() && !h.vehicle.speed_valid());
+  }
+  {  // 分量 NaN：yaw NaN 只废 yaw；速度 NaN 只废 speed
+    MetaProvider mp;
+    mp.set_vehicle(make_vehicle(10.f, 0.f, std::nanf(""), true, true, t_eof));
+    bgm1::FrameHeader h = fill_wire(mp, t_eof);
+    CHECK(!h.vehicle.yaw_valid() && h.vehicle.yaw_rate_centideg_per_s == bgm1::kYawRateInvalidCentidegPerS);
+    CHECK(h.vehicle.speed_valid());
+    mp.set_vehicle(make_vehicle(std::nanf(""), 0.f, 0.25f, true, true, t_eof));
+    h = fill_wire(mp, t_eof);
+    CHECK(h.vehicle.yaw_valid() && !h.vehicle.speed_valid());
+  }
+  {  // yaw ±32767 饱和（避开 INT16_MIN）
+    MetaProvider mp;
+    mp.set_vehicle(make_vehicle(1.f, 0.f, 100.0f, true, true, t_eof));
+    CHECK(fill_wire(mp, t_eof).vehicle.yaw_rate_centideg_per_s == 32767);
+    mp.set_vehicle(make_vehicle(1.f, 0.f, -100.0f, true, true, t_eof));
+    CHECK(fill_wire(mp, t_eof).vehicle.yaw_rate_centideg_per_s == -32767);
+  }
+  {  // speed 65535 饱和；负速度已在上面的 reversing 用例覆盖
+    MetaProvider mp;
+    mp.set_vehicle(make_vehicle(1000.f, 0.f, 0.f, true, true, t_eof));
+    CHECK(fill_wire(mp, t_eof).vehicle.speed_cm_per_s == 65535);
+  }
+  {  // speed 用前向分量：横向 NaN 不废 speed，但算不出 standstill
+    MetaProvider mp;
+    mp.set_vehicle(make_vehicle(1.f, std::nanf(""), 0.f, true, true, t_eof));
+    bgm1::FrameHeader h = fill_wire(mp, t_eof);
+    CHECK(h.vehicle.speed_valid() && h.vehicle.speed_cm_per_s == 100);
+    CHECK(!h.vehicle.standstill());
+  }
+  {  // 无 deviceMotion：yaw/speed 都无效，整块 VEHICLE 缺省
+    MetaProvider mp;
+    bgm1::FrameHeader h = fill_wire(mp, t_eof);
+    CHECK(!h.vehicle.yaw_valid() && !h.vehicle.speed_valid());
+    CHECK(h.vehicle.vehicle_state_flags == 0);
+  }
+}
+
+// 车体系换算与 Python rot_from_euler 数值对照（rpy=[0.01,-0.02,0.03]）
+static void test_device_motion_transform() {
+  const float rpy[3] = {0.01f, -0.02f, 0.03f};
+  const float vel[3] = {5.0f, 1.0f, 0.2f};
+  const float ang[3] = {0.1f, -0.2f, 0.3f};
+  const DeviceMotionFlags flags = make_dm_flags(true, true, true, true,
+                                                ExtrinsicsCalibStatus::kCalibrated, 123);
+
+  VehicleSample s = vehicle_sample_from_device_motion(rpy, vel, ang, flags);
+  CHECK(s.message_time_ns == 123 && s.yaw_source_ok && s.speed_source_ok);
+  CHECK_NEAR(s.forward_speed_m_per_s, 5.03073988667, 1e-5);
+  CHECK_NEAR(s.lateral_speed_m_per_s, 0.85052415581, 1e-5);
+  CHECK_NEAR(s.yaw_rate_rad_per_s, 0.300075168029, 1e-5);
+  CHECK(!s.reversing && !s.standstill);
+
+  // 车体系判据：倒车向量 → reversing；零速 → standstill
+  const float back[3] = {-1.0f, 0.0f, 0.0f};
+  const float zero[3] = {0.0f, 0.0f, 0.0f};
+  s = vehicle_sample_from_device_motion(rpy, back, ang, flags);
+  CHECK(s.reversing && !s.standstill);
+  s = vehicle_sample_from_device_motion(rpy, zero, ang, flags);
+  CHECK(!s.reversing && s.standstill);
+
+  // 分量非有限 → 对应 source_ok false
+  const float bad_v[3] = {std::nanf(""), 0.f, 0.f};
+  const float bad_w[3] = {0.f, 0.f, std::nanf("")};
+  s = vehicle_sample_from_device_motion(rpy, bad_v, ang, flags);
+  CHECK(!s.speed_source_ok && s.yaw_source_ok);
+  s = vehicle_sample_from_device_motion(rpy, vel, bad_w, flags);
+  CHECK(s.speed_source_ok && !s.yaw_source_ok);
+}
+
+// S1：yaw 物理语义——rpy=0、ω_device=(0,0,+0.1) 表示从上往下看顺时针（右转），
+// 与 bearing 同向；+z 为车体系 FRD 的 z 轴（向下）。车机取 w_body.z 不变，只改注释。
+static void test_yaw_sign_convention() {
+  const float rpy0[3] = {0.f, 0.f, 0.f};
+  const float rpy_mount[3] = {0.f, 0.f, 0.05f};  // yaw 安装角
+  const float zero[3] = {0.f, 0.f, 0.f};
+  const float w_right[3] = {0.f, 0.f, 0.1f};   // +z：顺时针（右转）
+  const float w_left[3] = {0.f, 0.f, -0.1f};   // −z：逆时针（左转）
+  const DeviceMotionFlags flags = make_dm_flags(true, true, true, true,
+                                                ExtrinsicsCalibStatus::kCalibrated, 1000);
+
+  MetaProvider mp;
+  VehicleSample s = vehicle_sample_from_device_motion(rpy0, zero, w_right, flags);
+  CHECK_NEAR(s.yaw_rate_rad_per_s, 0.1, 1e-6);
+  mp.set_vehicle(s);
+  bgm1::FrameHeader h = fill_wire(mp, 1000);
+  CHECK(h.vehicle.yaw_valid() && h.vehicle.yaw_rate_centideg_per_s == 573);  // 0.1 rad/s = +5.7296 °/s
+
+  s = vehicle_sample_from_device_motion(rpy0, zero, w_left, flags);
+  CHECK_NEAR(s.yaw_rate_rad_per_s, -0.1, 1e-6);
+  mp.set_vehicle(s);
+  h = fill_wire(mp, 1000);
+  CHECK(h.vehicle.yaw_valid() && h.vehicle.yaw_rate_centideg_per_s == -573);
+
+  // 非零 yaw 安装角：纯 z 轴旋转不改变 z 分量，符号仍为正
+  s = vehicle_sample_from_device_motion(rpy_mount, zero, w_right, flags);
+  CHECK_NEAR(s.yaw_rate_rad_per_s, 0.1, 1e-6);
+  mp.set_vehicle(s);
+  CHECK(fill_wire(mp, 1000).vehicle.yaw_rate_centideg_per_s == 573);
+}
+
+// I1 / m-b：speed = event_valid ∧ sensorsOK ∧ inputsOK ∧ posenetOK ∧ 有限；
+// yaw = event_valid ∧ sensorsOK ∧ 有限（不看 inputsOK/posenetOK）；calStatus==invalid 两者都无效。
+static void test_device_motion_validity_flags() {
+  const float rpy[3] = {0.f, 0.f, 0.f};
+  const float vel[3] = {5.f, 0.f, 0.f};
+  const float ang[3] = {0.f, 0.f, 0.1f};
+
+  for (bool inputs : {true, false}) {
+    VehicleSample s = vehicle_sample_from_device_motion(
+        rpy, vel, ang, make_dm_flags(true, true, inputs, true));
+    CHECK(s.yaw_source_ok == true);
+    CHECK(s.speed_source_ok == inputs);
+  }
+  for (bool posenet : {true, false}) {
+    VehicleSample s = vehicle_sample_from_device_motion(
+        rpy, vel, ang, make_dm_flags(true, true, true, posenet));
+    CHECK(s.yaw_source_ok == true);
+    CHECK(s.speed_source_ok == posenet);
+  }
+  // event_valid / sensorsOK 任一 false → yaw 与 speed 都无效
+  for (bool event_valid : {true, false}) {
+    VehicleSample s = vehicle_sample_from_device_motion(
+        rpy, vel, ang, make_dm_flags(event_valid, true, true, true));
+    CHECK(s.yaw_source_ok == event_valid && s.speed_source_ok == event_valid);
+  }
+  for (bool sensors : {true, false}) {
+    VehicleSample s = vehicle_sample_from_device_motion(
+        rpy, vel, ang, make_dm_flags(true, sensors, true, true));
+    CHECK(s.yaw_source_ok == sensors && s.speed_source_ok == sensors);
+  }
+
+  // m-b：invalid 两者都无效；uncalibrated / calibrated / recalibrating 照常
+  using CS = ExtrinsicsCalibStatus;
+  for (CS st : {CS::kUncalibrated, CS::kCalibrated, CS::kRecalibrating}) {
+    VehicleSample s = vehicle_sample_from_device_motion(
+        rpy, vel, ang, make_dm_flags(true, true, true, true, st));
+    CHECK(s.yaw_source_ok && s.speed_source_ok);
+  }
+  VehicleSample s_invalid = vehicle_sample_from_device_motion(
+      rpy, vel, ang, make_dm_flags(true, true, true, true, CS::kInvalid));
+  CHECK(!s_invalid.yaw_source_ok && !s_invalid.speed_source_ok);
+
+  // 线上复核：I1 的 inputsOK/posenetOK 只废 speed；calStatus=invalid 两者都废
+  const uint64_t t_eof = 10'000'000'000ULL;
+  const DeviceMotionFlags f_inputs =
+      make_dm_flags(true, true, false, true, CS::kCalibrated, t_eof);
+  MetaProvider mp;
+  mp.set_vehicle(vehicle_sample_from_device_motion(rpy, vel, ang, f_inputs));
+  bgm1::FrameHeader h = fill_wire(mp, t_eof);
+  CHECK(h.vehicle.yaw_valid() && !h.vehicle.speed_valid());
+
+  const DeviceMotionFlags f_posenet =
+      make_dm_flags(true, true, true, false, CS::kCalibrated, t_eof);
+  mp.set_vehicle(vehicle_sample_from_device_motion(rpy, vel, ang, f_posenet));
+  h = fill_wire(mp, t_eof);
+  CHECK(h.vehicle.yaw_valid() && !h.vehicle.speed_valid());
+
+  const DeviceMotionFlags f_invalid =
+      make_dm_flags(true, true, true, true, CS::kInvalid, t_eof);
+  mp.set_vehicle(vehicle_sample_from_device_motion(rpy, vel, ang, f_invalid));
+  h = fill_wire(mp, t_eof);
+  CHECK(!h.vehicle.yaw_valid() && !h.vehicle.speed_valid());
+}
+
+// m-a：按真实因果链重写相位测试。
+//   t_eof(k) = base + k·50 ms
+//   modelDataV2SP 在 eof+M 唤醒 calib_thread（M = 30/45/60 ms，覆盖 bigModel REPLY 迟到范围）
+//   deviceMotion 在 eof+M+ε 发布（ε = 1..3 ms）→ 唤醒时读到上一帧样本
+//   打包在 eof+L（L = 3/5/10 ms）
+// 稳态下 yaw_valid 与 speed_valid 恒为 1。额外注入「第 40 帧 modelDataV2SP 迟到 60 ms
+// 或丢一帧」；丢帧时该帧的 deviceMotion（依赖 cameraOdometry）一并消失。
+// 断言无效帧 ≤2、之后恢复。窗口若改回 20 ms，本测试会大量红。
+struct PhaseResult {
+  int invalid = 0;
+  int max_run = 0;
+  int invalid_last10 = 0;
+};
+
+static PhaseResult run_phase(uint64_t M, uint64_t eps, uint64_t L, int anomaly,
+                             bool alternate_m = false) {
+  constexpr uint64_t P = 50'000'000;  // 20 Hz
+  constexpr uint64_t base = 5'000'000'000ULL;
+  constexpr int N = 80;
+  constexpr int kAnomalyFrame = 40;
+
+  std::vector<uint64_t> dms, wakes;
+  for (int k = 0; k < N; k++) {
+    const uint64_t Mk = alternate_m ? ((k % 2) ? 60'000'000ULL : 30'000'000ULL) : M;
+    if (anomaly == 1 && k == kAnomalyFrame) continue;  // 丢帧：modelDataV2SP + deviceMotion 一起消失
+    dms.push_back(base + uint64_t(k) * P + Mk + eps);
+    wakes.push_back(base + uint64_t(k) * P + Mk);
+  }
+  if (anomaly == 2) wakes[kAnomalyFrame] += 60'000'000;  // 迟到 60 ms
+  std::sort(wakes.begin(), wakes.end());
+
+  MetaProvider mp;
+  size_t wi = 0, di = 0;
+  uint64_t last_dm = 0, sample_t = 0;
+  bool have_dm = false, have_sample = false;
+  PhaseResult r;
+  int run = 0;
+
+  for (int k = 0; k < N; k++) {
+    const uint64_t eof = base + uint64_t(k) * P;
+    const uint64_t pack = eof + L;
+    // 按时间序处理打包前的唤醒与 deviceMotion（唤醒只消费已到达的最新一条）
+    for (;;) {
+      const bool wake_ready = wi < wakes.size() && wakes[wi] <= pack;
+      const bool dm_ready = di < dms.size() && dms[di] <= pack;
+      if (!wake_ready && !dm_ready) break;
+      if (dm_ready && (!wake_ready || dms[di] <= wakes[wi])) {
+        last_dm = dms[di];
+        have_dm = true;
+        di++;
+      } else {
+        if (have_dm && last_dm <= wakes[wi]) {
+          sample_t = last_dm;
+          have_sample = true;
+        }
+        wi++;
+      }
+    }
+    if (have_sample) {
+      mp.set_vehicle(make_vehicle(10.f, 0.f, 0.1f, true, true, sample_t));
+    }
+    bgm1::FrameHeader h = fill_wire(mp, eof);
+    const bool ok = h.vehicle.yaw_valid() && h.vehicle.speed_valid();
+    if (k >= 3) {
+      if (!ok) {
+        r.invalid++;
+        run++;
+        r.max_run = std::max(r.max_run, run);
+        if (k >= N - 10) r.invalid_last10++;
+      } else {
+        run = 0;
+      }
+    }
+  }
+  return r;
+}
+
+static void test_meta_vehicle_phase() {
+  // 稳态：M 覆盖 30/45/60 ms（bigModel REPLY 截止 60 ms），全部相位组合恒有效
+  for (uint64_t M : {30'000'000ULL, 45'000'000ULL, 60'000'000ULL}) {
+    for (uint64_t eps : {1'000'000ULL, 2'000'000ULL, 3'000'000ULL}) {
+      for (uint64_t L : {3'000'000ULL, 5'000'000ULL, 10'000'000ULL}) {
+        PhaseResult r = run_phase(M, eps, L, 0);
+        CHECK(r.invalid == 0);
+      }
+    }
+  }
+
+  // 交替 M=30/60 ms：紧跟在 60 ms 帧之后的一帧允许无效；统计实际占比
+  int alt_invalid = 0;
+  int alt_frames = 0;
+  for (uint64_t eps : {1'000'000ULL, 3'000'000ULL}) {
+    for (uint64_t L : {3'000'000ULL, 10'000'000ULL}) {
+      PhaseResult r = run_phase(0, eps, L, 0, true);
+      CHECK(r.invalid <= 1);
+      CHECK(r.invalid_last10 == 0);
+      alt_invalid += r.invalid;
+      alt_frames += 77;  // 计 k=3..79
+    }
+  }
+  printf("phase alternate M=30/60: %d/%d invalid (%.1f%%)\n", alt_invalid, alt_frames,
+         alt_frames ? 100.0 * alt_invalid / alt_frames : 0.0);
+
+  // 异常：迟到 60 ms / 丢一帧（deviceMotion 一起去掉）→ 无效帧 ≤2，且之后恢复
+  for (uint64_t M : {30'000'000ULL, 45'000'000ULL, 60'000'000ULL}) {
+    for (uint64_t eps : {1'000'000ULL, 3'000'000ULL}) {
+      for (uint64_t L : {3'000'000ULL, 10'000'000ULL}) {
+        for (int anomaly : {1, 2}) {
+          PhaseResult r = run_phase(M, eps, L, anomaly);
+          CHECK(r.invalid <= 2);
+          CHECK(r.max_run <= 2);
+          CHECK(r.invalid_last10 == 0);
+        }
+      }
+    }
+  }
+}
+
 // 04 号 C-2：modeld 上行元数据（modelDataV2SP）经 MetaProvider 进帧头——
 // action_t 直通 + desire 电平→pulse 边沿（MODEL_ABI §4.2）
 static void test_meta_provider_model_inputs() {
@@ -1463,6 +1826,11 @@ int main() {
   test_warp_golden();
   test_meta_provider();
   test_meta_provider_model_inputs();
+  test_meta_vehicle_device_motion();
+  test_device_motion_transform();
+  test_yaw_sign_convention();
+  test_device_motion_validity_flags();
+  test_meta_vehicle_phase();
 
   test_pair_kill_does_not_recover();
   test_pair_off_fid_aligned_sof();

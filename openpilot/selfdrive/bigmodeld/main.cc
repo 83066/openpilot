@@ -504,8 +504,12 @@ class Bigmodeld {
 
   // ===== 标定/输入元数据线程：extrinsicsCalibration.rpyCalib + modelDataV2SP → 帧头 =====
   void calib_thread() {
-    SubMaster sm({"extrinsicsCalibration", "modelDataV2SP", "carState"});
+    // deviceMotion 只读最新一条、不参与唤醒（20 Hz，随 modelDataV2SP 节拍），同 lean-master。
+    SubMaster sm({"extrinsicsCalibration", "modelDataV2SP", "deviceMotion"},
+                 {"extrinsicsCalibration", "modelDataV2SP"});
     Params params;
+    float calib_rpy[3] = {0.f, 0.f, 0.f};
+    ExtrinsicsCalibStatus calib_status = ExtrinsicsCalibStatus::kUncalibrated;
     while (!do_exit) {
       sm.update(1000);
       write_pending_map_targets();
@@ -514,14 +518,33 @@ class Bigmodeld {
         auto rpy = c.getRpyCalib();
         if (rpy.size() == 3) {
           float r[3] = {rpy[0], rpy[1], rpy[2]};
+          std::memcpy(calib_rpy, r, sizeof calib_rpy);
           auto height = c.getHeight();
           const float offset = std::strtof(params.get("CameraOffset").c_str(), nullptr);
           meta_.set_rpy(r, height.size() ? height[0] : 1.22f, offset);
         }
+        using CalStatus = cereal::ExtrinsicsCalibration::Status;
+        switch (c.getCalStatus()) {
+          case CalStatus::CALIBRATED: calib_status = ExtrinsicsCalibStatus::kCalibrated; break;
+          case CalStatus::INVALID: calib_status = ExtrinsicsCalibStatus::kInvalid; break;
+          case CalStatus::RECALIBRATING: calib_status = ExtrinsicsCalibStatus::kRecalibrating; break;
+          default: calib_status = ExtrinsicsCalibStatus::kUncalibrated; break;
+        }
       }
-      if (sm.updated("carState")) {
-        meta_.set_vehicle_state(sm["carState"].getCarState().getVEgo(),
-                                sm.valid("carState") ? sm["carState"].getLogMonoTime() : 0);
+      if (sm.updated("deviceMotion")) {
+        auto dm = sm["deviceMotion"].getDeviceMotion();
+        auto vel = dm.getVelocityDevice();
+        auto ang = dm.getAngularVelocityDevice();
+        const float v[3] = {vel.getX(), vel.getY(), vel.getZ()};
+        const float w[3] = {ang.getX(), ang.getY(), ang.getZ()};
+        DeviceMotionFlags f;
+        f.event_valid = sm["deviceMotion"].getValid();
+        f.sensors_ok = dm.getSensorsOK();
+        f.inputs_ok = dm.getInputsOK();
+        f.posenet_ok = dm.getPosenetOK();
+        f.calib_status = calib_status;
+        f.message_time_ns = sm["deviceMotion"].getLogMonoTime();
+        meta_.set_vehicle(vehicle_sample_from_device_motion(calib_rpy, v, w, f));
       }
       // 04 号 C-2：modeld 权威元数据（电平采样，迟到 ≤2 帧按 04 号口径接受）
       if (sm.updated("modelDataV2SP")) {

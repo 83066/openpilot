@@ -37,6 +37,43 @@ extern const float kWideRoadIntrinsics[9];
 enum class CameraModel { UNKNOWN, AR_OX, OS04C10 };
 bool camera_intrinsics(CameraModel sensor, bool wide, int width, int height, float out[9]);
 
+// extrinsicsCalibration.calStatus；只有 invalid 时禁用 yaw/speed，uncalibrated / recalibrating 仍用当前 rpy。
+enum class ExtrinsicsCalibStatus : uint8_t {
+  kUncalibrated = 0,
+  kCalibrated = 1,
+  kInvalid = 2,
+  kRecalibrating = 3,
+};
+
+// deviceMotion → 车体系样本（与 lochuan/lean-mici lean-master 1f2ce129 同义）：
+//   v_body = rot_from_euler(rpyCalib)^T · velocityDevice，w_body 同理
+// yaw_source_ok   = event_valid ∧ sensorsOK ∧ calStatus != invalid ∧ w_body.z 有限
+// speed_source_ok = event_valid ∧ sensorsOK ∧ inputsOK ∧ posenetOK ∧ calStatus != invalid ∧ v_body.x 有限
+struct VehicleSample {
+  float forward_speed_m_per_s = 0;     // 车体系 x（带符号）
+  float lateral_speed_m_per_s = 0;     // 车体系 y
+  float yaw_rate_rad_per_s = 0;        // 车体系 z，右转（顺时针）为正
+  bool reversing = false;              // forward_speed < −0.3 m/s
+  bool standstill = false;             // hypot(forward_speed, lateral_speed) < 0.1 m/s
+  bool yaw_source_ok = false;
+  bool speed_source_ok = false;
+  uint64_t message_time_ns = 0;        // deviceMotion logMonoTime（BOOTTIME，与 t_eof 同钟）
+};
+
+struct DeviceMotionFlags {
+  bool event_valid = false;        // cereal Event.valid
+  bool sensors_ok = false;         // deviceMotion.sensorsOK
+  bool inputs_ok = false;          // deviceMotion.inputsOK
+  bool posenet_ok = false;         // deviceMotion.posenetOK
+  ExtrinsicsCalibStatus calib_status = ExtrinsicsCalibStatus::kUncalibrated;
+  uint64_t message_time_ns = 0;
+};
+
+VehicleSample vehicle_sample_from_device_motion(const float rpy[3],
+                                                const float velocity_device[3],
+                                                const float angular_velocity_device[3],
+                                                const DeviceMotionFlags& flags);
+
 // 帧头元数据提供者：rpyCalib 由标定线程喂（extrinsicsCalibration），fill() 由取帧线程调。
 class MetaProvider {
  public:
@@ -55,10 +92,13 @@ class MetaProvider {
   // 新序列首帧组帧前调用（双路 IDR 恢复/重连 = App 侧 new_seq，bgm1_server.cpp）：
   // MODEL_ABI §4.3 清 previousDesire，持续中的 desire 在新序列首帧重出 pulse。
   void reset_desire_latch();
-  void set_vehicle_state(float speed, uint64_t timestamp);
+
+  // deviceMotion 更新时调用（任意线程，只存最新一条车体系样本）。
+  void set_vehicle(const VehicleSample& s);
 
   // 生成一帧的头元数据。t_eof = road 帧 timestamp_eof（ns）。
-  // 只填 t_eof/desire/traffic_convention/action_t/warp_*；flags/frame_idx/road_len/wide_len 归调用方。
+  // 填 t_eof/desire/traffic_convention/action_t/warp_*/vehicle；flags/frame_idx/road_len/wide_len 归调用方。
+  // vehicle：样本 ≤ t_eof+100 ms 内有效，speed/yaw 各自判；无样本时保持缺省（全无效）。
   void fill(uint64_t t_eof, bgm1::FrameHeader* out) const;
 
   // 当前 warp 矩阵（wide=false → road/MED，true → wide/SBIG），与 fill 写进帧头的同一份。
@@ -76,8 +116,7 @@ class MetaProvider {
   float camera_height_ = 1.22f;
   float warp_road_[9] = {0};
   float warp_wide_[9] = {0};
-  float vehicle_speed_ = 0;
-  uint64_t vehicle_time_ = 0;
+  VehicleSample vehicle_;  // 最近一条 deviceMotion（车体系）；message_time_ns == 0 = 从未收到
   float action_t_[2] = {0.f, 0.f};
   uint8_t desire_class_ = 0;
   mutable uint8_t prev_desire_class_ = 0;  // pulse 边沿 latch：每次 fill() 采样

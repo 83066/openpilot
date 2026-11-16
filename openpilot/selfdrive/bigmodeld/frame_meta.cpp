@@ -1,5 +1,4 @@
 #include "frame_meta.h"
-#include "common/timing.h"
 
 #include <cmath>
 #include <cstring>
@@ -68,7 +67,60 @@ const double kSbigmodelIntrinsics[9] = {455, 0, 256,
                                         0, 455, 151.8,
                                         0, 0, 1};
 
+// ---- VEHICLE 编码（协议 v4）----
+constexpr uint64_t kDeviceMotionMaxAgeNs = 100'000'000;  // 2 个 20 Hz FRAME
+constexpr double kRadPerSToCentidegPerS = 180.0 * 100.0 / M_PI;  // rad/s → 0.01 °/s（右转/顺时针为正）
+
+void mat_vec_transposed(const double m[9], const float v[3], double out[3]) {
+  for (int r = 0; r < 3; r++) out[r] = m[r] * v[0] + m[3 + r] * v[1] + m[6 + r] * v[2];
+}
+
+// 非有限值 → 0；先取绝对值再换 cm/s，≥ 65535 饱和。
+uint16_t m_per_s_to_cm_per_s(float m_per_s) {
+  if (!std::isfinite(m_per_s)) return 0;
+  const double cm_per_s = std::fabs(m_per_s) * 100.0;
+  if (cm_per_s >= 65535.0) return 65535;
+  return uint16_t(std::lround(cm_per_s));
+}
+
+// 非有限值 → INT16_MIN（无效哨兵）；结果钳在 ±32767，避开该哨兵。
+int16_t rad_per_s_to_centideg_per_s(float rad_per_s) {
+  if (!std::isfinite(rad_per_s)) return bgm1::kYawRateInvalidCentidegPerS;
+  const double centideg_per_s = double(rad_per_s) * kRadPerSToCentidegPerS;
+  if (centideg_per_s >= 32767.0) return 32767;
+  if (centideg_per_s <= -32767.0) return -32767;
+  return int16_t(std::lround(centideg_per_s));
+}
+
 }  // namespace
+
+VehicleSample vehicle_sample_from_device_motion(const float rpy[3],
+                                                const float velocity_device[3],
+                                                const float angular_velocity_device[3],
+                                                const DeviceMotionFlags& flags) {
+  const double euler[3] = {rpy[0], rpy[1], rpy[2]};
+  double device_from_calib[9];
+  rot_from_euler(euler, device_from_calib);
+
+  // calib_from_device = device_from_calib^T
+  double v_body[3], w_body[3];
+  mat_vec_transposed(device_from_calib, velocity_device, v_body);
+  mat_vec_transposed(device_from_calib, angular_velocity_device, w_body);
+
+  VehicleSample s;
+  s.forward_speed_m_per_s = float(v_body[0]);
+  s.lateral_speed_m_per_s = float(v_body[1]);
+  // 车体系 FRD 的 z 轴向下：正 z 角速度 = 从上往下看顺时针 = 右转，与 bearing 同向。
+  s.yaw_rate_rad_per_s = float(w_body[2]);
+  const bool calib_ok = flags.calib_status != ExtrinsicsCalibStatus::kInvalid;
+  s.yaw_source_ok = flags.event_valid && flags.sensors_ok && calib_ok && std::isfinite(s.yaw_rate_rad_per_s);
+  s.speed_source_ok = flags.event_valid && flags.sensors_ok && flags.inputs_ok && flags.posenet_ok &&
+                      calib_ok && std::isfinite(s.forward_speed_m_per_s);
+  s.reversing = s.forward_speed_m_per_s < -0.3f;
+  s.standstill = std::hypot(s.forward_speed_m_per_s, s.lateral_speed_m_per_s) < 0.1f;
+  s.message_time_ns = flags.message_time_ns;
+  return s;
+}
 
 const float kNarrowRoadIntrinsics[9] = {1141.5f, 0.f, 672.f,
                                         0.f, 1141.5f, 380.f,
@@ -175,23 +227,30 @@ void MetaProvider::reset_desire_latch() {
   prev_desire_class_ = 0;
 }
 
-void MetaProvider::set_vehicle_state(float speed, uint64_t timestamp) {
+void MetaProvider::set_vehicle(const VehicleSample& s) {
   std::lock_guard<std::mutex> lk(mtx_);
-  vehicle_speed_ = speed;
-  vehicle_time_ = timestamp;
+  vehicle_ = s;
 }
 
 void MetaProvider::fill(uint64_t t_eof, bgm1::FrameHeader* out) const {
   std::lock_guard<std::mutex> lk(mtx_);
   out->t_eof = t_eof;
-  const uint64_t now = nanos_since_boot();
-  out->vehicle = {};
-  if (vehicle_time_ && std::isfinite(vehicle_speed_) && vehicle_speed_ >= 0 &&
-      now >= vehicle_time_ && now - vehicle_time_ < 100000000ULL) {
-    out->vehicle.speed_cm_per_s = uint16_t(std::min(65535.0f, std::round(vehicle_speed_ * 100.0f)));
-    out->vehicle.vehicle_state_flags = bgm1::kVehicleSpeedValid;
-    if (vehicle_speed_ < 0.01f) out->vehicle.vehicle_state_flags |= bgm1::kVehicleStandstill;
+  // VEHICLE：deviceMotion 在 t_eof+100 ms 窗口内（比 t_eof 新也算）；speed 与 yaw 各自判有效。
+  out->vehicle = bgm1::Vehicle{};
+  const VehicleSample& veh = vehicle_;
+  const bool fresh = veh.message_time_ns != 0 && t_eof <= veh.message_time_ns + kDeviceMotionMaxAgeNs;
+  uint8_t flags = 0;
+  if (fresh && veh.speed_source_ok && std::isfinite(veh.forward_speed_m_per_s)) {
+    flags |= bgm1::kVehicleSpeedValid;
+    out->vehicle.speed_cm_per_s = m_per_s_to_cm_per_s(veh.forward_speed_m_per_s);
+    if (veh.reversing) flags |= bgm1::kVehicleReverse;
+    if (veh.standstill) flags |= bgm1::kVehicleStandstill;
   }
+  if (fresh && veh.yaw_source_ok && std::isfinite(veh.yaw_rate_rad_per_s)) {
+    out->vehicle.yaw_rate_centideg_per_s = rad_per_s_to_centideg_per_s(veh.yaw_rate_rad_per_s);
+    if (out->vehicle.yaw_rate_centideg_per_s != bgm1::kYawRateInvalidCentidegPerS) flags |= bgm1::kVehicleYawValid;
+  }
+  out->vehicle.vehicle_state_flags = flags;
   // desire 电平 → pulse 边沿（MODEL_ABI §4.2）：d!=0 且换值才 one-hot 一次，通道 0 恒 0。
   // latch 每 fill 采样一次（fill=一帧模型执行输入，对齐上游 model.run() 内 prev_desire 语义）。
   for (int i = 0; i < 8; i++) out->desire[i] = 0.f;

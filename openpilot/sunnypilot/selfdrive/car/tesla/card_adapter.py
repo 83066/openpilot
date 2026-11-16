@@ -96,6 +96,7 @@ class TeslaCardAdapter:
     self.ambient = AmbientLightingController() if self.enabled else None
 
     self.lane_permission_check = True
+    self.lane_obstacle_checks = dict.fromkeys(("TeslaLaneRequestCheck", "TeslaLaneSideCheck", "TeslaLaneFrontCheck", "TeslaLaneTtcCheck"), True)
     self.lane_status = 0
     self.lane_status_ns = 0
     self.request_status = 0
@@ -227,6 +228,8 @@ class TeslaCardAdapter:
     if now_ns - self.nav_param_ns >= 1_000_000_000:
       self.nav_enabled = params.get_bool("NavLaneChange")
       self.lane_permission_check = params.get("TeslaLanePermissionCheck", return_default=True)
+      for key in self.lane_obstacle_checks:
+        self.lane_obstacle_checks[key] = params.get(key, return_default=True)
       self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
       peer = params.get(PEER_PARAM, return_default=True)
@@ -246,22 +249,27 @@ class TeslaCardAdapter:
     now = time.monotonic_ns() if now_ns is None else now_ns
     fresh = 0 < self.lane_status_ns <= now and now - self.lane_status_ns <= 750_000_000
     auto_fresh = 0 < self.auto_lane_status_ns <= now and now - self.auto_lane_status_ns <= 750_000_000
+    state_sp.laneChangeDisabledChecks = (["TeslaLanePermissionCheck"] if not self.lane_permission_check else []) + [
+      key for key, enabled in self.lane_obstacle_checks.items() if not enabled]
     for side, available, request, obstacles in (("Left", (8, 10), 20, (11, 13, 22)),
                                                 ("Right", (9, 10), 21, (12, 14, 24))):
       reasons = []
+      ignored = []
       if fresh and self.request_status == request:
-        reasons.append(f"0x247 请求状态={request}：{'左' if side == 'Left' else '右'}侧目标车过慢")
+        (reasons if self.lane_obstacle_checks["TeslaLaneRequestCheck"] else ignored).append(f"0x247 请求状态={request}：{'左' if side == 'Left' else '右'}侧目标车过慢")
       if auto_fresh and self.auto_lane_status in obstacles:
-        reasons.append(f"0x399 变道状态={self.auto_lane_status}：{OBSTACLE_REASONS[self.auto_lane_status]}")
+        key = "TeslaLaneSideCheck" if self.auto_lane_status in (11, 12) else "TeslaLaneFrontCheck" if self.auto_lane_status in (13, 14) else "TeslaLaneTtcCheck"
+        (reasons if self.lane_obstacle_checks[key] else ignored).append(f"0x399 变道状态={self.auto_lane_status}：{OBSTACLE_REASONS[self.auto_lane_status]}")
       setattr(state_sp, f"laneChange{side}Obstacle", bool(reasons))
-      if self.lane_permission_check:
-        if not fresh:
-          reasons.insert(0, "0x247 数据过期" if self.lane_status_ns else "0x247 未收到有效数据")
-        elif self.lane_status not in available:
-          reason = LANE_STATE_REASONS.get(self.lane_status, "未定义状态")
-          reasons.insert(0, f"0x247 可用状态={self.lane_status}：{reason}")
+      availability_reasons = reasons if self.lane_permission_check else ignored
+      if not fresh:
+        availability_reasons.insert(0, "0x247 数据过期" if self.lane_status_ns else "0x247 未收到有效数据")
+      elif self.lane_status not in available:
+        reason = LANE_STATE_REASONS.get(self.lane_status, "未定义状态")
+        availability_reasons.insert(0, f"0x247 可用状态={self.lane_status}：{reason}")
       setattr(state_sp, f"laneChange{side}Allowed", not reasons)
       setattr(state_sp, f"laneChange{side}BlockReasons", reasons)
+      setattr(state_sp, f"laneChange{side}IgnoredReasons", ignored)
     publish_tesla_traffic_control(
       state_sp,
       self.traffic_control_observer.snapshot(time.monotonic_ns() if now_ns is None else now_ns),

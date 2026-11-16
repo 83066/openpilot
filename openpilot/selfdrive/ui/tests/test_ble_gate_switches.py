@@ -1,0 +1,77 @@
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pyray as rl
+from openpilot.cereal import messaging
+from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
+from openpilot.selfdrive.ui.sunnypilot.onroad import lane_change_status as hud
+
+
+def test_each_obstacle_switch_both_sides():
+  for key, request, status in [('TeslaLaneRequestCheck', 20, 0), ('TeslaLaneRequestCheck', 21, 0),
+                              ('TeslaLaneSideCheck', 0, 11), ('TeslaLaneSideCheck', 0, 12),
+                              ('TeslaLaneFrontCheck', 0, 13), ('TeslaLaneFrontCheck', 0, 14),
+                              ('TeslaLaneTtcCheck', 0, 22), ('TeslaLaneTtcCheck', 0, 24)]:
+    a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+    a.lane_status, a.lane_status_ns = 10, 1_000_000_000
+    a.request_status, a.auto_lane_status, a.auto_lane_status_ns = request, status, 1_000_000_000
+    side = 'Left' if request == 20 or status in (11, 13, 22) else 'Right'
+    state = messaging.new_message('carStateSP').carStateSP
+    for enabled in (True, False, True):
+      a.lane_obstacle_checks[key] = enabled
+      a.publish_state(state, 1_000_000_001)
+      assert getattr(state, f'laneChange{side}Allowed') == (not enabled)
+      assert getattr(state, f'laneChange{side}Obstacle') == enabled
+      assert bool(getattr(state, f'laneChange{side}IgnoredReasons')) == (not enabled)
+      assert (key in state.laneChangeDisabledChecks) == (not enabled)
+    # A second independent blocker still wins when this one is disabled.
+    a.lane_obstacle_checks[key] = False
+    a.lane_status = 0
+    a.publish_state(state, 1_000_000_001)
+    assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
+
+
+def test_ignored_reason_is_visible_and_font_does_not_shrink():
+  state = messaging.new_message('carStateSP').carStateSP
+  state.laneChangeLeftIgnoredReasons = ['0x399 变道状态=13：等待左前方障碍物通过']
+  cs = SimpleNamespace(leftBlindspot=False, rightBlindspot=False)
+  assert '已跳过' in '\n'.join(hud.lane_change_lines(cs, state, True))
+  sm = {'carState': cs, 'carStateSP': state}
+  class SM(dict):
+    recv_frame = {'carStateSP': 1}
+    def all_checks(self, names): return True
+  ui = SimpleNamespace(CP=SimpleNamespace(brand='tesla'), sm=SM(sm), started_frame=0)
+  with patch.object(hud, 'ui_state', ui), patch.object(hud.gui_app, 'font', return_value=rl.Font()), \
+       patch.object(hud, 'wrap_text', side_effect=lambda font, line, size, width: [line]), \
+       patch.object(hud.rl, 'draw_rectangle_rec'), patch.object(hud.rl, 'draw_text_ex') as draw:
+    hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 1080))
+    assert draw.call_args_list
+    assert all(call.args[3] >= 44 for call in draw.call_args_list)
+
+
+def test_settings_switches_reach_adapter():
+  from openpilot.common.params import Params
+  from openpilot.common.prefix import OpenpilotPrefix
+  from openpilot.system.ui.lib.application import MousePos, gui_app
+  from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering_sub_layouts.lane_change_settings import LaneChangeSettingsLayout
+  import time
+  with OpenpilotPrefix(), patch.object(gui_app, 'font', return_value=rl.Font()):
+    params = Params()
+    # Match manager initialization before constructing parameter-backed toggles.
+    for key in Params().all_keys():
+      default = params.get_default_value(key)
+      if default is not None and params.get(key) is None:
+        params.put(key, default, block=True)
+    page = LaneChangeSettingsLayout(lambda: None)
+    a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+    a._startup_configured = True
+    a.ambient = None
+    for key in ('TeslaLanePermissionCheck', *a.lane_obstacle_checks):
+      assert params.get(key, return_default=True)
+      page._feature_toggles[key].action_item.toggle._handle_mouse_release(MousePos(0, 0))
+      deadline = time.monotonic() + 1
+      while params.get(key, return_default=True) and time.monotonic() < deadline:
+        time.sleep(.01)
+      a.nav_param_ns = 0
+      a.service_params(params)
+      assert not (a.lane_permission_check if key == 'TeslaLanePermissionCheck' else a.lane_obstacle_checks[key])

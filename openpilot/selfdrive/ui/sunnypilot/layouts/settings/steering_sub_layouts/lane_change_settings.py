@@ -66,6 +66,10 @@ class LaneChangeSettingsLayout(Widget):
     self._feature_toggles = {"NavLaneChange": self._nav_lane_change}
     for key, title, description in (
       ("TeslaLanePermissionCheck", "原车左右变道可用检查", "开启：启动变道前读取 CH 0x247，8 允许左侧、9 允许右侧、10 允许双侧。其他状态或数据过期不允许启动；关闭：跳过此项。"),
+      ("TeslaLaneRequestCheck", "0x247 目标车过慢检查", "左20/右21。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"),
+      ("TeslaLaneSideCheck", "0x399 侧方障碍检查", "左11/右12。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"),
+      ("TeslaLaneFrontCheck", "0x399 前方障碍检查", "左13/右14。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"),
+      ("TeslaLaneTtcCheck", "0x399 碰撞时间限制检查", "左22/右24。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"),
       ("LaneChangeRecheck", "变道开始后障碍物复查", "开启：变道开始后，目标侧盲区或所选 CH 障碍物原因出现时撤回变道意图；关闭：只在开始前检查。"),
       ("SmartCruiseControlVision", "视觉转弯减速", "按模型预测曲率提前减速，无最低车速门槛。需要 SP 纵向控制生效。"),
     ):

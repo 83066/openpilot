@@ -485,6 +485,9 @@ struct CarStateSP @0xb86e6369214c01c8 {
   laneChangeRightObstacle @7 :Bool;
   laneChangeLeftBlockReasons @8 :List(Text);
   laneChangeRightBlockReasons @9 :List(Text);
+  laneChangeLeftIgnoredReasons @10 :List(Text);
+  laneChangeRightIgnoredReasons @11 :List(Text);
+  laneChangeDisabledChecks @12 :List(Text);
 }
 
 struct TeslaRoadContext {

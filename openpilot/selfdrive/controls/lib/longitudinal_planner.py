@@ -106,8 +106,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    curve_decel = self.scc.vision.output_a_target if self.scc.vision.is_active else A_CRUISE_MIN
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt, min(A_CRUISE_MIN, curve_decel))
+    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt, self.scc.cruise_decel_limit(A_CRUISE_MIN))
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)

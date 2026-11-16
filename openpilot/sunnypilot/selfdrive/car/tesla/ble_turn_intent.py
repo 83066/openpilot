@@ -13,11 +13,16 @@ TX_UUID = "6e400003-b5a3-f393-e0a9-e50e54dccaec"
 
 
 def decode_notification(packet: bytes) -> dict:
-  if len(packet) != 20:
-    raise ValueError("Expected a 20-byte CH CAN record")
+  if len(packet) not in (16, 20):
+    raise ValueError("Expected a 16-byte or 20-byte CH CAN record")
   address, dlc, flags = struct.unpack_from("<IBB", packet)
   maximum_id = 0x1FFFFFFF if flags & 1 else 0x7FF
-  record_type, status, source_ms = struct.unpack_from("<BBI", packet, 14)
+  if len(packet) == 16:
+    if packet[14:16] != b"\0\0":
+      raise ValueError("Invalid legacy CH CAN reserved bytes")
+    record_type, status, source_ms = 0, 0, None
+  else:
+    record_type, status, source_ms = struct.unpack_from("<BBI", packet, 14)
   if dlc > 8 or flags > 3 or address > maximum_id or record_type > 3 or (record_type == 0 and status != 0):
     raise ValueError("Invalid CH CAN ID, DLC, flags or record type/status")
   payload = packet[6:6 + dlc]
@@ -32,22 +37,34 @@ def receive(address: str, seconds: float | None = None):
   from openpilot.system.ui.lib.bluetooth_manager import BluetoothManager
 
   previous_ms = None
+  previous_ns = None
   elapsed_ms = 0
   offset_ns = None
+  clock_running = False
+  last_received_ns = 0
   for packet in BluetoothManager().notifications(address, SERVICE_UUID, TX_UUID, seconds):
     frame = decode_notification(packet)
     now_ns = time.monotonic_ns()
-    if frame["record_type"] == 2:
+    source_ms = frame["source_ms"]
+    if frame["record_type"] == 2 or source_ms is None:
       previous_ms, elapsed_ms, offset_ns = None, 0, None
+      clock_running = False
     if previous_ms is not None:
-      delta = (frame["source_ms"] - previous_ms) & 0xFFFFFFFF
+      delta = (source_ms - previous_ms) & 0xFFFFFFFF
       if delta >= 0x80000000:
         raise ValueError("CH CAN source time moved backwards")
       elapsed_ms += delta
-    previous_ms = frame["source_ms"]
+      clock_running |= delta > 0
     candidate_ns = now_ns - elapsed_ms * 1_000_000
-    offset_ns = candidate_ns if offset_ns is None else min(offset_ns, candidate_ns)
-    yield {"received_ns": offset_ns + elapsed_ms * 1_000_000, **frame}
+    if not clock_running:
+      # Legacy/untimed simulators cannot supply transport-age evidence.
+      offset_ns = candidate_ns
+    else:
+      # Allow at most 2% clock skew; do not erase a sudden transport delay.
+      offset_ns = min(candidate_ns, offset_ns + (now_ns - previous_ns) // 50)
+    received_ns = max(last_received_ns + 1, offset_ns + elapsed_ms * 1_000_000)
+    previous_ms, previous_ns, last_received_ns = source_ms, now_ns, received_ns
+    yield {"received_ns": received_ns, **frame}
 
 
 if __name__ == "__main__":

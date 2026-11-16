@@ -27,7 +27,7 @@ def main():
       message.bleTurnIntent.chData = bytes.fromhex(frame["data"])
       message.bleTurnIntent.chFlags = frame["flags"]
       message.bleTurnIntent.chReceivedNanos = frame["received_ns"]
-      message.bleTurnIntent.sourceMillis = frame["source_ms"]
+      message.bleTurnIntent.sourceMillis = frame["source_ms"] if frame["source_ms"] is not None else 0
     pm.send("bleTurnIntent", message)
 
   publish()

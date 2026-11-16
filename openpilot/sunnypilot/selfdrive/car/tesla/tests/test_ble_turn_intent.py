@@ -27,7 +27,7 @@ class TestBleTurnIntent(TestCase):
 
   def test_malformed_records(self):
     good=packet()
-    bad=[good[:16],good[:-1],good+b"\0",b"",packet(record=4),packet(flags=4),packet(address=0x800),packet(status=1)]
+    bad=[good[:-1],good+b"\0",b"",packet(record=4),packet(flags=4),packet(address=0x800),packet(status=1)]
     dlc=bytearray(good);dlc[4]=9;bad.append(dlc)
     bad.append(packet(address=0x20000000,flags=1))
     for value in bad:
@@ -39,4 +39,4 @@ class TestBleTurnIntent(TestCase):
          patch("openpilot.sunnypilot.selfdrive.car.tesla.ble_turn_intent.time.monotonic_ns",side_effect=[1_000_000_000,1_020_000_000,1_500_000_000]):
       manager.return_value.notifications.return_value=iter(frames)
       decoded=list(receive("11:22:33:44:55:66"))
-    self.assertEqual([v["received_ns"] for v in decoded],[1_000_000_000,1_020_000_000,1_030_000_000])
+    self.assertEqual([v["received_ns"] for v in decoded],[1_000_000_000,1_020_000_000,1_039_600_000])

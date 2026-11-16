@@ -4,7 +4,16 @@
 
 蓝牙设置中先连接一台 ESP32，再开启 `CH CAN turn signals`。仅有一台已连接设备时才能新选地址；开关显示已选地址。改动后重启生效，导航转向灯路径由 `NavLaneChange` 开关控制。接收端校验所选地址、Nordic UART 服务 6e400001-b5a3-f393-e0a9-e50e54dccaec 和通知特征 6e400003-b5a3-f393-e0a9-e50e54dccaec。Kimi 固件的通知特征不要求配对认证，不强制 BlueZ Paired=true。
 
-通知长度为 20：ID uint32 little-endian、DLC、flags（bit0 扩展帧，bit1 RTR）、8 字节数据、recordType、status、源 millis uint32 little-endian。仅标准数据帧 0x24A / DLC8 的 data[7]&3 产生意图：2 左、3 右、0/1 无。格式异常让接收进程退出并发布无效状态。接收端按源 millis 的相对进度估计 receivedNanos，并处理 uint32 回绕，排队传输不会刷新旧帧年龄。ESP32 未订阅时清空转发队列，避免新连接重放旧意图。
+接收端按长度识别两种格式，均先校验 ID、DLC 和 flags：
+
+- 16 字节旧格式：ID uint32 little-endian、DLC、flags、8 字节数据、2 字节零保留位。没有源时钟或 BOOT/BUS_OFF 记录。
+- 20 字节新格式：前14字节相同；原保留位改为 recordType/status，追加源 millis uint32 little-endian。35da4c4c2 当时只接受新格式，现恢复旧格式兼容；旧格式非零保留位仍拒绝。
+
+仅标准数据帧 0x24A / DLC8 的 data[7]&3 产生意图：2 左、3 右、0/1 无。格式异常让接收进程退出并发布无效状态。
+
+16字节以及从连接开始始终不递增的20字节源时钟，使用本地接收时间；解码时旧格式 source_ms=None，发布 schema 的 sourceMillis=0。首次观察到源时钟前进后，按 uint32 相对进度处理回绕；映射偏移每次最多向本地时钟修正经过时间的2%，避免慢1%等漂移无限累积，同时保留突发传输延迟。已经运行的源时钟随后停顿，不退回本地到达时间，也不恢复旧帧的新鲜度；倒退仍报错，BOOT 重置映射。每条新通知的映射时间严格递增，同毫秒的新意图不被当成重复摘要；其他 CH 帧复用的意图时间戳仍不续期。
+
+这是相对年龄估计，不是端到端时钟同步：无源时钟无法识别发送前积压；有源时钟也无法完全区分缓慢增长的传输延迟与时钟漂移。2%是补偿边界，不是对 ESP32 实际误差的测量。ESP32 未订阅时仍需清空转发队列，避免新连接重放旧意图。
 
 bleTurnIntent 使用 Event 槽 138、原 CustomReserved12 类型 ID；保持 bigModelReply 槽 137 和全部 NPU 字段不变。仅 card 负责 CAN 输出，接收进程只发布意图。
 

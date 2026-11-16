@@ -201,3 +201,26 @@ def test_tesla_turn_signal_pulse():
   sm.logMonoTime['navStateSP'] = now + 1_050_000_000
   a.observe_can([(now + 1_050_000_000, [(0x249, idle, 1)])])
   assert len(a.control_sends(cs, cc, now + 1_050_000_000)) == 1  # engaging inside the zone still signals
+
+
+def test_desire_outputs_signal():
+  import numpy as np
+  from openpilot.sunnypilot.modeld_v2.big_model import BIG_OUTPUT_LEN, parse_big_outputs
+  from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import intent_probs
+
+  def taps(**hot):
+    raw = np.zeros(BIG_OUTPUT_LEN, dtype=np.float32)
+    raw[800:855] = -8.  # no blinker
+    for index in hot.values():
+      raw[index] = 8.
+    d = Decider()
+    left, right = intent_probs(parse_big_outputs(raw))
+    return [d.update(i * 50_000_000, True, True, left, right, True) for i in range(21)][-1]
+
+  desire_state, desire_pred = 2054, 855  # 8 classes; desire_pred is 4 rows x 8 classes
+  for cls, direction in ((1, LEFT), (3, LEFT), (5, LEFT), (2, RIGHT), (4, RIGHT), (6, RIGHT)):
+    assert taps(state=desire_state + cls) == direction, cls
+    assert taps(pred=desire_pred + 8 + cls) == direction, cls  # second row
+  assert taps(pred=desire_pred + 3 * 8 + 3) == 0  # fourth row is outside the horizon
+  assert taps() == 0
+  assert taps(blinker=833) == LEFT

@@ -1,8 +1,10 @@
 # Navigation signalling and lane-change availability
 
 `NavLaneChange` enables phone-model signalling. It defaults off. The current
-adopted big-model output must have active navigation and a left/right blinker
-probability above 0.6 (maximum of now and +2 s). Confirmation takes 1 s;
+adopted big-model output must have active navigation and a left/right intent
+above 0.6: the driver-blinker probability (now or +2 s), or the summed
+turn/lane-change/keep desire classes of that side in `desire_state` or in the
+first two `desire_pred` rows. Confirmation takes 1 s;
 requests are at least 8 s apart. A fallback gap of at most 200 ms preserves
 confirmation, but only a newly adopted navigation-active big frame may emit a
 request. Longer gaps or a fresh navigation-inactive frame clear confirmation.

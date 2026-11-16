@@ -1,4 +1,5 @@
-"""Phone-model blinker intent; ready supplies vehicle/control gates. No phone road attributes are available."""
+"""Phone-model blinker/desire intent; ready supplies vehicle/control gates. No phone road attributes are available."""
+from openpilot.sunnypilot.modeld_v2.constants import Meta
 
 LEFT, RIGHT = -1, 1
 INTENT_HOLD_NS = 1_000_000_000
@@ -7,6 +8,16 @@ MIN_SPEED = 30 / 3.6  # model lane-change requests only from 30 km/h (xpilot nav
 TURN_MAX_SPEED = 20 * 0.44704 - 3 / 3.6  # below SP's 20 mph lane-change floor with margin: the blinker only signals the turn
 TURN_DISTANCE_M = 80  # ponytail: fixed xpilot default (XpNavTurnSignalDistance); add a param if it needs tuning
 TURN_RIGHT, TURN_LEFT = (10, 11, 12), (13, 14, 15)  # Valhalla: right/sharp right/U-turn right, U-turn/sharp left/left
+
+LEFT_DESIRES, RIGHT_DESIRES = [1, 3, 5], [2, 4, 6]  # log.Desire turnLeft/laneChangeLeft/keepLeft and the right ones
+
+
+def intent_probs(output):
+  """Candidate probabilities per side: driver blinker now/+2 s (meta), summed left/right desire classes of
+  desire_state and of the first two desire_pred rows. Any one above the threshold is an intent."""
+  meta, state, pred = output['meta'][0], output['desire_state'][0], output['desire_pred'][0][:2]
+  return tuple([*meta[blinker][:2], state[desires].sum(), *pred[:, desires].sum(axis=1)]
+               for blinker, desires in ((Meta.LEFT_BLINKER, LEFT_DESIRES), (Meta.RIGHT_BLINKER, RIGHT_DESIRES)))
 
 
 class Decider:
@@ -23,7 +34,7 @@ class Decider:
     if not big_frame:
       return 0  # A short fallback may preserve confirmation, but cannot request a signal.
     self.last_big_ns = now_ns
-    left, right = (max(left_probs[:2]), max(right_probs[:2])) if big_frame and navigation_active else (0., 0.)
+    left, right = (max(left_probs), max(right_probs)) if big_frame and navigation_active else (0., 0.)
     want = LEFT if left > 0.6 and left >= right else RIGHT if right > 0.6 else 0
     if want != self.direction:
       self.direction, self.since = want, now_ns

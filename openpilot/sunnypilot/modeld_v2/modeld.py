@@ -43,8 +43,8 @@ from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.modeld_v2.big_model import (SourceBlender, BigReplyLatch, FrameDelayEstimator,
                                                       ms_since_eof, nanos_since_boot, select_frame)
-from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan, Meta
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import Decider, MIN_SPEED as NAV_MIN_SPEED
+from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import Decider, MIN_SPEED as NAV_MIN_SPEED, intent_probs
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
@@ -572,7 +572,7 @@ def main(demo=False):
       signal_output = frame.big_output if frame.big_output is not None else model_output
       sp.navLaneChange = nav_decider.update(
         now_ns, nav_enabled and sp.navigationModel and sp.navigationActive, frame.big_output is not None,
-        signal_output['meta'][0, Meta.LEFT_BLINKER], signal_output['meta'][0, Meta.RIGHT_BLINKER], ready,
+        *intent_probs(signal_output), ready,
         cs.leftBlindspot, cs.rightBlindspot)
       if (stages := latch.take_stages()) is not None:
         for k, v in stages.items():

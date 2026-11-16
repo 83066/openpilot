@@ -83,11 +83,11 @@ class TestObstaclePath(OpenpilotTestCase):
           dh.lane_change_state = LaneChangeState.laneChangeStarting
           dh.update(cs, True, 1., left_obstacle=left_blocked, right_obstacle=right_blocked)
           assert dh.lane_change_state == LaneChangeState.laneChangeStarting
-      # Disconnection revokes cached reasons and availability.
+      # Disconnection revokes cached reasons; without explicit CH data nothing blocks.
       sm['bleTurnIntent'] = frames[-1].bleTurnIntent
       adapter.update_context()
       adapter.publish_state(state, STAMP + 2)
-      assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
+      assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
       assert not state.laneChangeLeftObstacle and not state.laneChangeRightObstacle
       assert '0x247 未收到有效数据' in '\n'.join(lane_change_lines(cs, state, True))
 
@@ -110,7 +110,8 @@ class TestObstaclePath(OpenpilotTestCase):
     assert state.laneChangeRightAllowed and not state.laneChangeRightObstacle
     adapter.lane_permission_check = True
     adapter.publish_state(state, STAMP + 750_000_001)
-    assert list(state.laneChangeRightBlockReasons) == ['0x247 数据过期']
+    assert state.laneChangeRightAllowed and not state.laneChangeRightBlockReasons
+    assert list(state.laneChangeRightIgnoredReasons) == ['0x247 数据过期']
     cs = SimpleNamespace(leftBlindspot=True, rightBlindspot=True)
     lines = '\n'.join(lane_change_lines(cs, state, True))
     assert 'DAS_blindSpotRearLeft' in lines and 'DAS_blindSpotRearRight' in lines
@@ -118,7 +119,7 @@ class TestObstaclePath(OpenpilotTestCase):
     sm['bleTurnIntent'].sourceAddress = 'wrong-peer'
     adapter.update_context()
     adapter.publish_state(state, STAMP + 1)
-    assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
+    assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     assert not state.laneChangeLeftObstacle and not state.laneChangeRightObstacle
 
   def test_invalid_frames_and_no_false_obstacles(self):

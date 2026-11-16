@@ -31,27 +31,38 @@ class TestLanePermission(OpenpilotTestCase):
       intent.laneChangeReceivedNanos = STAMP + status
       adapter.update_context()
       adapter.publish_state(state, STAMP + 100)
-      assert state.laneChangeLeftAllowed == (status in (8, 10)), status
-      assert state.laneChangeRightAllowed == (status in (9, 10)), status
-    intent.laneChangeState = 10
+      # 0 (feature disabled) and 4 (stock AP inactive) are normal while openpilot steers: not a blocker.
+      assert state.laneChangeLeftAllowed == (status in (0, 4, 8, 10)), status
+      assert state.laneChangeRightAllowed == (status in (0, 4, 9, 10)), status
+    # Only an explicit, fresh CH status may block: no/expired/foreign/invalid data leaves lane changes allowed.
+    intent.laneChangeState = 1
     intent.laneChangeReceivedNanos = STAMP + 100
     adapter.update_context()
+    adapter.publish_state(state, STAMP + 101)
+    assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
     adapter.publish_state(state, STAMP + 750_000_101)
-    assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
+    assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+    assert not state.laneChangeLeftBlockReasons and '0x247 数据过期' in state.laneChangeLeftIgnoredReasons[0]
     adapter.publish_state(state, STAMP - 1)
-    assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
+    assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     intent.sourceAddress = 'wrong-peer'
     adapter.update_context()
     adapter.publish_state(state, STAMP + 101)
-    assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
+    assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     intent.sourceAddress = PEER
-    sm.valid['bleTurnIntent'] = False
     adapter.update_context()
     adapter.publish_state(state, STAMP + 101)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
+    sm.valid['bleTurnIntent'] = False
+    adapter.update_context()
+    adapter.publish_state(state, STAMP + 101)
+    assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+    sm.valid['bleTurnIntent'] = True
+    adapter.update_context()
     adapter.lane_permission_check = False
     adapter.publish_state(state, STAMP + 101)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+    assert '0x247 可用状态=1' in state.laneChangeLeftIgnoredReasons[0]
 
   def test_permission_only_starts_maneuver_and_bsm_still_rechecks(self):
     for left in (True, False):
@@ -76,11 +87,14 @@ class TestLanePermission(OpenpilotTestCase):
       assert dh.lane_change_state == LaneChangeState.preLaneChange
       assert dh.desire == 0
 
-  def test_old_party_status_does_not_grant_permission(self):
+  def test_old_party_status_is_not_a_blocker(self):
     adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
     adapter.ambient = Mock()
     adapter.lighting_parser = None
     adapter.observe_can([(STAMP, [(0x39b, bytes(8), 2)])])
     state = messaging.new_message('carStateSP').carStateSP
     adapter.publish_state(state, STAMP + 1)
-    assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
+    # Without CH data nothing explicit blocks; party-bus 0x39B is never used as the 0x247 source.
+    assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+    assert not state.laneChangeLeftBlockReasons and not state.laneChangeRightBlockReasons
+    assert state.laneChangeLeftIgnoredReasons[0] == '0x247 未收到有效数据'

@@ -23,11 +23,15 @@ bits 50–55, received from the selected ESP32 CH source:
 | 8 AVAILABLE_LEFT_ONLY | Left |
 | 9 AVAILABLE_RIGHT_ONLY | Right |
 | 10 AVAILABLE_BOTH | Both |
-| All other values, missing/invalid or older than 750 ms | Neither |
+| 0 feature disabled, 4 stock AP inactive | Both (normal while openpilot steers) |
+| Missing/invalid, mismatched source or older than 750 ms | Both (no explicit CH data) |
+| All other fresh values | Neither |
 
 The receiver caches the state and its source-adjusted timestamp separately
 from raw CH frames. Other notifications do not renew this timestamp. BOOT,
-BUS_OFF, disconnect, invalid input and a mismatched source revoke permission.
+BUS_OFF, disconnect, invalid input and a mismatched source drop the cached state;
+only an explicit fresh CH value can block, so they never block by themselves.
+Skipped availability reasons stay visible on the HUD as “已跳过”.
 Turning the availability switch off skips only this OEM gate.
 
 This gate applies at maneuver initiation. A later OEM state transition to
@@ -46,8 +50,8 @@ The following additional obstacles block initiation independently of the availab
 
 These fields are not `0x247.DAS_laneChangeState`. Both frames have independent
 750 ms freshness, selected-source validation and BOOT/BUS_OFF/disconnect reset.
-Stale/missing obstacle data does not assert an obstacle; the existing 0x247
-availability gate still denies initiation when enabled and unavailable.
+Stale/missing obstacle data does not assert an obstacle; the 0x247 availability
+gate denies initiation only for a fresh explicit unavailable value other than 0/4.
 Other request/ALC reason values, including 23/25, are not new obstacle gates.
 No `0x39B` ALC gate or separate OEM lane-type gate is used. The old `TeslaLaneLineCheck` and `TeslaLaneObstacleCheck`
 switches and parameter definitions are removed. Their old stored values are
@@ -72,7 +76,7 @@ require validation; source changes alone do not establish deployment.
 
 The C3 standard SP HUD shows left/right initiation restrictions continuously,
 including every simultaneous CH reason with address, field category and numeric value,
-0x247 availability/missing/expired data and existing 0x39B rear blindspot blockers.
+0x247 availability (missing/expired shown as skipped) and existing 0x39B rear blindspot blockers.
 The panel consumes card's published reasons rather than re-decoding raw BLE frames.
 “报文检查通过” describes only these checks; SP mode, delay, road-edge and other
 conditions may still prevent a lane change. The panel does not imply permission

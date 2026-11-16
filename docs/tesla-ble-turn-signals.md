@@ -38,6 +38,6 @@ python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ble_turn_signals_e2e
 
 ## CH 变道可用状态
 
-仅按 `0x247.DAS_laneChangeState`（小端 bit 50–55）判定启动许可：8 左、9 右、10 双侧，其他值不允许。状态及原始时间戳单独缓存在 `bleTurnIntent.laneChangeState/laneChangeReceivedNanos`，其他 CH 报文不会续期；超过 750ms、断连、BOOT/BUS_OFF 或来源不符即失效。不接入 `0x39B`、线型和障碍原因。
+仅按 `0x247.DAS_laneChangeState`（小端 bit 50–55）判定启动许可：8 左、9 右、10 双侧；0（功能禁用）、4（原车未激活）不阻止；其他新鲜值阻止。无数据、过期或来源不符时不阻止（只显示为已跳过）。状态及原始时间戳单独缓存在 `bleTurnIntent.laneChangeState/laneChangeReceivedNanos`，其他 CH 报文不会续期；超过 750ms、断连、BOOT/BUS_OFF 或来源不符即失效（失效后不阻止）。不接入 `0x39B`、线型和障碍原因。
 
 重复转向摘要的相同时间戳不续期、不撤销请求；倒退时间戳、无效消息及错误来源仍撤销。实际变道继续保留 SP 原有盲区、路沿和驾驶员接管约束。原车许可只控制启动，变道开始后的复查只检查目标侧盲区。

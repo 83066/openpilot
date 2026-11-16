@@ -26,7 +26,7 @@ def test_each_obstacle_switch_both_sides():
       assert (key in state.laneChangeDisabledChecks) == (not enabled)
     # A second independent blocker still wins when this one is disabled.
     a.lane_obstacle_checks[key] = False
-    a.lane_status = 0
+    a.lane_status = 1  # explicit "road not suitable"; 0/4 no longer block
     a.publish_state(state, 1_000_000_001)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
 

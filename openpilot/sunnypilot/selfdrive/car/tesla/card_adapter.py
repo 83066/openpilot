@@ -35,6 +35,7 @@ LANE_STATE_REASONS = {
   38: "无后方目标", 39: "源/目标车道合并", 40: "暂缓中止", 41: "转向灯锁存限制",
   42: "Autopilot 正在中止", 43: "目标车道不稳定", 63: "未知状态",
 }
+LANE_STATE_NOT_BLOCKING = (0, 4)
 OBSTACLE_REASONS = {11: "等待左侧障碍物通过", 12: "等待右侧障碍物通过",
                     13: "等待左前方障碍物通过", 14: "等待右前方障碍物通过",
                     22: "左侧车辆碰撞时间受限", 24: "右侧车辆碰撞时间受限"}
@@ -261,12 +262,14 @@ class TeslaCardAdapter:
         key = "TeslaLaneSideCheck" if self.auto_lane_status in (11, 12) else "TeslaLaneFrontCheck" if self.auto_lane_status in (13, 14) else "TeslaLaneTtcCheck"
         (reasons if self.lane_obstacle_checks[key] else ignored).append(f"0x399 变道状态={self.auto_lane_status}：{OBSTACLE_REASONS[self.auto_lane_status]}")
       setattr(state_sp, f"laneChange{side}Obstacle", bool(reasons))
-      availability_reasons = reasons if self.lane_permission_check else ignored
+      # Only an explicit, fresh CH 0x247 status blocks. Missing/expired data and states 0/4 (feature off /
+      # stock AP inactive, normal while openpilot steers) stay visible as skipped but never block.
       if not fresh:
-        availability_reasons.insert(0, "0x247 数据过期" if self.lane_status_ns else "0x247 未收到有效数据")
+        ignored.insert(0, "0x247 数据过期" if self.lane_status_ns else "0x247 未收到有效数据")
       elif self.lane_status not in available:
-        reason = LANE_STATE_REASONS.get(self.lane_status, "未定义状态")
-        availability_reasons.insert(0, f"0x247 可用状态={self.lane_status}：{reason}")
+        reason = f"0x247 可用状态={self.lane_status}：{LANE_STATE_REASONS.get(self.lane_status, '未定义状态')}"
+        explicit_block = self.lane_status not in LANE_STATE_NOT_BLOCKING
+        (reasons if self.lane_permission_check and explicit_block else ignored).insert(0, reason)
       setattr(state_sp, f"laneChange{side}Allowed", not reasons)
       setattr(state_sp, f"laneChange{side}BlockReasons", reasons)
       setattr(state_sp, f"laneChange{side}IgnoredReasons", ignored)

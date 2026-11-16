@@ -56,7 +56,7 @@ def test_tesla_stalk_pulse():
 
   class SM(dict):
     updated = {'modelDataV2SP': True}
-    valid = {'modelDataV2SP': True}
+    valid = {'modelDataV2SP': True, 'navStateSP': False}
     logMonoTime = {'modelDataV2SP': 1_000_000_000}
 
   a = TeslaCardAdapter.__new__(TeslaCardAdapter)
@@ -72,11 +72,12 @@ def test_tesla_stalk_pulse():
   a.nav_template_ns = a.nav_sent_ns = a.nav_pulse_until = 0
   a.nav_last_tap = -8_000_000_000
   a.nav_turn = 0
+  a.nav_turn_signal_pulse = False
   a.turn_signals = None
   a.traffic_control_observer = a.lighting_parser = None
   cs = SimpleNamespace(canValid=True, vEgo=2., steeringPressed=False, gasPressed=False, brakePressed=False,
                        leftBlinker=False, rightBlinker=False, leftBlindspot=True, rightBlindspot=True)
-  cc = SimpleNamespace(latActive=True)
+  cc = SimpleNamespace(enabled=True, latActive=True)
   # Reference plugin's CRC/counter format: idle counter 15 -> left counter 0.
   idle = bytes.fromhex("3baf0012")
   a.observe_can([(1_000_000_000, [(0x249, idle, 1)])])
@@ -121,3 +122,82 @@ def test_raw_big_model_blinker_output():
       assert decider.update(i * 50_000_000, True, True, left, right, True) == 0
     assert decider.update(1_000_000_000, True, True, left, right, True) == direction
     assert decider.update(10_000_000_000, True, False, left, right, True) == 0
+
+
+def test_blindspot_holds_model_tap():
+  d = Decider()
+  left, right = (.9, .9), (.1, .1)
+  for i in range(21):
+    assert d.update(i * 50_000_000, True, True, left, right, True, blindspot_left=True) == 0
+  assert d.update(1_050_000_000, True, True, left, right, True, blindspot_right=True) == LEFT
+
+
+def nav_state(maneuver=15, distance=50, location=True, route=True, rerouting=False, has_state=True):
+  from types import SimpleNamespace
+  return SimpleNamespace(phoneLocationOk=location, routeOk=route, rerouting=rerouting, hasNavState=has_state,
+                         navState=SimpleNamespace(maneuverType=maneuver, distanceToManeuverM=distance))
+
+
+def test_turn_signal():
+  from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import TurnSignal
+  t = TurnSignal()
+  assert t.update(nav_state(distance=81), 5., False) == 0
+  assert t.update(nav_state(), 5., False) == LEFT
+  assert t.update(nav_state(), 5., False) == 0  # once per approach
+  assert t.update(nav_state(distance=0xFFFFFFFF), 5., False) == 0  # re-arms
+  assert t.update(nav_state(maneuver=10), 5., True) == 0  # blinker already on
+  assert t.update(nav_state(maneuver=10), 0., False) == RIGHT
+  for gate in ({'maneuver': 9}, {'location': False}, {'route': False}, {'rerouting': True}, {'has_state': False},
+               {'distance': 0}):
+    t = TurnSignal()
+    assert t.update(nav_state(**gate), 5., False) == 0, gate
+  assert TurnSignal().update(nav_state(), 8.2, False) == 0  # at or above 20 mph - 3 km/h SP lane change could start
+
+
+def test_tesla_turn_signal_pulse():
+  from types import SimpleNamespace
+  from unittest.mock import Mock
+  from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
+
+  class SM(dict):
+    pass
+
+  now = 1_000_000_000
+  sm = SM(modelDataV2SP=SimpleNamespace(navLaneChange=0, navigationActive=True, navigationModel=True),
+          modelV2=SimpleNamespace(meta=SimpleNamespace(laneChangeState='off')), navStateSP=nav_state())
+  sm.valid = {'modelDataV2SP': True, 'navStateSP': True}
+  sm.updated = {'modelDataV2SP': True}
+  sm.logMonoTime = {'modelDataV2SP': now, 'navStateSP': now}
+  a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)
+  a.ambient = Mock()
+  a.ambient.take_can_sends.side_effect = lambda _: []
+  a.nav_enabled = True
+  idle = bytes.fromhex("3baf0012")
+  cs = SimpleNamespace(canValid=True, vEgo=5., steeringPressed=True, gasPressed=False, brakePressed=False,
+                       leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False)
+  cc = SimpleNamespace(enabled=True, latActive=False)  # turning at low speed: driver steers, lateral may be off
+  a.observe_can([(now, [(0x249, idle, 1)])])
+  sends = a.control_sends(cs, cc, now)
+  assert len(sends) == 1 and sends[0].dat[2] & 15 == 6
+  a.observe_can([(now + 100_000_000, [(0x249, idle, 1)])])
+  assert len(a.control_sends(cs, cc, now + 100_000_000)) == 1  # pulse continues
+  a.observe_can([(now + 700_000_000, [(0x249, idle, 1)])])
+  assert a.control_sends(cs, cc, now + 700_000_000) == []  # 600 ms pulse over, no second tap this approach
+  sm.logMonoTime['navStateSP'] = 0
+  sm['navStateSP'] = nav_state(distance=0xFFFFFFFF)
+  a.observe_can([(now + 800_000_000, [(0x249, idle, 1)])])
+  assert a.control_sends(cs, cc, now + 800_000_000) == []  # stale nav: no tap, latch kept
+  sm.logMonoTime['navStateSP'] = now + 900_000_000
+  sm['navStateSP'] = nav_state()
+  a.observe_can([(now + 900_000_000, [(0x249, idle, 1)])])
+  assert a.control_sends(cs, cc, now + 900_000_000) == []
+  sm['navStateSP'] = nav_state(distance=0xFFFFFFFF)
+  assert a.control_sends(cs, cc, now + 950_000_000) == []  # re-arms
+  cc.enabled = False
+  sm['navStateSP'] = nav_state()
+  a.observe_can([(now + 1_000_000_000, [(0x249, idle, 1)])])
+  assert a.control_sends(cs, cc, now + 1_000_000_000) == []  # not engaged: panda would reject the clone
+  cc.enabled = True
+  sm.logMonoTime['navStateSP'] = now + 1_050_000_000
+  a.observe_can([(now + 1_050_000_000, [(0x249, idle, 1)])])
+  assert len(a.control_sends(cs, cc, now + 1_050_000_000)) == 1  # engaging inside the zone still signals

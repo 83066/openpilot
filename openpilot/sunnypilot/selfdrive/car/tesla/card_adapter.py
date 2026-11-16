@@ -11,7 +11,7 @@ from typing import Any
 from opendbc.car.can_definitions import CanData
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, MIN_GAP_NS, PEER_PARAM, TeslaBleTurnSignals
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import SPACING_NS
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import SPACING_NS, TurnSignal
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ambient_lighting import AmbientLightingController
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import snapshot_as_dict
@@ -44,7 +44,7 @@ CONTEXT_STALE_S = 0.2
 LIGHTING_STALE_NS = 2_000_000_000
 LIGHTING_MESSAGE = "ID3F5VCFRONT_lighting"
 DISPLAY_MESSAGE = "UI_status2"
-CONTEXT_SERVICES = ("selfdriveStateSP", "modelV2", "modelDataV2SP", "bleTurnIntent")
+CONTEXT_SERVICES = ("selfdriveStateSP", "modelV2", "modelDataV2SP", "bleTurnIntent", "navStateSP")
 
 
 def longitudinal_context(sm, now: float) -> tuple[int, bool, bool, float, bool, bool, bool, float, bool, float, bool]:
@@ -109,6 +109,8 @@ class TeslaCardAdapter:
     self.nav_template_ns = self.nav_sent_ns = self.nav_pulse_until = 0
     self.nav_last_tap = -SPACING_NS
     self.nav_turn = 0
+    self.nav_turn_signal = TurnSignal()
+    self.nav_turn_signal_pulse = False
     self.turn_signals = None
     self._startup_configured = False
     if params is not None:
@@ -204,9 +206,23 @@ class TeslaCardAdapter:
       self.nav_turn = 6 if direction == -1 else 2
       self.nav_pulse_until = now_nanos + 600_000_000
       self.nav_last_tap = now_nanos
+      self.nav_turn_signal_pulse = False
       if self.turn_signals is not None:
         self.turn_signals.last_started_ns = now_nanos
-    if (not safe or not fresh or not model.navigationActive or not model.navigationModel or now_nanos >= self.nav_pulse_until):
+    elif (not self.nav_turn and self.nav_enabled and cs.canValid and car_control.enabled and self.sm.valid['navStateSP'] and
+          0 <= now_nanos - self.sm.logMonoTime['navStateSP'] <= 500_000_000):
+      # Navigation turn signal (xpilot): below lane-change speed, no lateral/model gates; panda still needs engagement.
+      turn = self.nav_turn_signal.update(self.sm['navStateSP'], cs.vEgo, cs.leftBlinker or cs.rightBlinker)
+      if turn:
+        self.nav_turn = 6 if turn == -1 else 2
+        self.nav_pulse_until = now_nanos + 600_000_000
+        self.nav_turn_signal_pulse = True
+        if self.turn_signals is not None:
+          self.turn_signals.last_started_ns = now_nanos
+    if self.nav_turn_signal_pulse:
+      if not self.nav_enabled or not car_control.enabled or now_nanos >= self.nav_pulse_until:
+        self.nav_turn = 0
+    elif (not safe or not fresh or not model.navigationActive or not model.navigationModel or now_nanos >= self.nav_pulse_until):
       self.nav_turn = 0
     if (self.nav_turn and self.nav_template is not None and self.nav_template_ns > self.nav_sent_ns and
         0 <= now_nanos - self.nav_template_ns <= 300_000_000):

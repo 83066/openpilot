@@ -19,7 +19,7 @@ class TestTurnSignalPriority(TestCase):
                     bleTurnIntent=messaging.new_message("bleTurnIntent").bleTurnIntent)
     self.sm["bleTurnIntent"].receivedNanos = BASE
     self.sm["bleTurnIntent"].sourceAddress = PEER
-    self.sm.valid = {"modelDataV2SP": True, "bleTurnIntent": True}
+    self.sm.valid = {"modelDataV2SP": True, "bleTurnIntent": True, "navStateSP": False}
     self.sm.updated = {"modelDataV2SP": True}
     self.sm.logMonoTime = {"modelDataV2SP": BASE}
     self.adapter = TeslaCardAdapter("tesla", SimpleNamespace(CS=None), self.sm)

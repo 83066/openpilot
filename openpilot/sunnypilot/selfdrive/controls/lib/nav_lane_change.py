@@ -3,6 +3,10 @@
 LEFT, RIGHT = -1, 1
 INTENT_HOLD_NS = 1_000_000_000
 SPACING_NS = 8_000_000_000
+MIN_SPEED = 30 / 3.6  # model lane-change requests only from 30 km/h (xpilot nav_lane_change)
+TURN_MAX_SPEED = 20 * 0.44704 - 3 / 3.6  # below SP's 20 mph lane-change floor with margin: the blinker only signals the turn
+TURN_DISTANCE_M = 80  # ponytail: fixed xpilot default (XpNavTurnSignalDistance); add a param if it needs tuning
+TURN_RIGHT, TURN_LEFT = (10, 11, 12), (13, 14, 15)  # Valhalla: right/sharp right/U-turn right, U-turn/sharp left/left
 
 
 class Decider:
@@ -12,7 +16,8 @@ class Decider:
     self.last_tap = -SPACING_NS
     self.last_big_ns = None
 
-  def update(self, now_ns, navigation_active, big_frame, left_probs, right_probs, ready):
+  def update(self, now_ns, navigation_active, big_frame, left_probs, right_probs, ready,
+             blindspot_left=False, blindspot_right=False):
     if self.last_big_ns is not None and now_ns - self.last_big_ns > 200_000_000:
       self.direction = 0
     if not big_frame:
@@ -22,7 +27,31 @@ class Decider:
     want = LEFT if left > 0.6 and left >= right else RIGHT if right > 0.6 else 0
     if want != self.direction:
       self.direction, self.since = want, now_ns
-    if (not want or now_ns - self.since < INTENT_HOLD_NS or not ready or now_ns - self.last_tap < SPACING_NS):
+    if (not want or now_ns - self.since < INTENT_HOLD_NS or not ready or now_ns - self.last_tap < SPACING_NS or
+        (blindspot_left if want == LEFT else blindspot_right)):
       return 0
     self.last_tap = now_ns
+    return want
+
+
+class TurnSignal:
+  """Navigation turn signal (xpilot nav_lane_change TurnSignal): one stalk tap when the route's next maneuver is a turn
+  within TURN_DISTANCE_M and the car is below TURN_MAX_SPEED. Once per approach: re-arms after the condition is false."""
+
+  def __init__(self):
+    self.fired = False
+
+  def update(self, nav, v_ego, blinker_on):
+    """nav: navStateSP."""
+    want = 0
+    if (nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and
+        0 < nav.navState.distanceToManeuverM <= TURN_DISTANCE_M and 0 <= v_ego < TURN_MAX_SPEED):
+      maneuver = nav.navState.maneuverType
+      want = LEFT if maneuver in TURN_LEFT else RIGHT if maneuver in TURN_RIGHT else 0
+    if not want:
+      self.fired = False
+      return 0
+    if self.fired or blinker_on:
+      return 0
+    self.fired = True
     return want

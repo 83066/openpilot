@@ -6,6 +6,17 @@ probability above 0.6 (maximum of now and +2 s). Confirmation takes 1 s;
 requests are at least 8 s apart. A fallback gap of at most 200 ms preserves
 confirmation, but only a newly adopted navigation-active big frame may emit a
 request. Longer gaps or a fresh navigation-inactive frame clear confirmation.
+Like xpilot's `nav_lane_change`, a model request also needs at least 30 km/h and
+no blindspot on the requested side; the confirmed intent is kept (no tap is
+spent) until the blindspot clears.
+
+Navigation turn signal (xpilot `TurnSignal`): with `NavLaneChange` on, when the
+phone's `navStateSP` (fresh within 500 ms, location and route valid, not
+rerouting) has a turn (Valhalla 10–15) within 80 m and the car is below
+20 mph − 3 km/h, the adapter taps the stalk once per approach. It does not use
+the model, lateral control or driver-input gates; it needs openpilot engaged
+(Panda only accepts the clone while controls are allowed) and is skipped when a
+blinker is already on.
 
 The Tesla adapter requires lateral control, valid CAN, no steering/gas/brake
 intervention, fresh model intent (200 ms), no existing blinker or lane change,

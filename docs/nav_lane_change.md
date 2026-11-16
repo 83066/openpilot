@@ -23,7 +23,9 @@ blinker is already on.
 The Tesla adapter requires lateral control, valid CAN, no steering/gas/brake
 intervention, fresh model intent (200 ms), no existing blinker or lane change,
 and a fresh neutral vehicle-bus stalk template (300 ms). The pulse lasts at
-most 600 ms. BLE arbitration remains separate. Actual vehicle blinker feedback
+most 600 ms. BLE wins while it is signalling; a fresh (2 s) BLE request that is
+blocked only blocks navigation signalling in the opposite direction (and ends
+such a pulse), never the same direction. Actual vehicle blinker feedback
 starts the existing SP lane-change state machine.
 
 ## CH availability gate

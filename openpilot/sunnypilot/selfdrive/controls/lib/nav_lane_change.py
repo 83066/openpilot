@@ -52,8 +52,8 @@ class TurnSignal:
   def __init__(self):
     self.fired = False
 
-  def update(self, nav, v_ego, blinker_on):
-    """nav: navStateSP."""
+  def update(self, nav, v_ego, blinker_on, blocked=0):
+    """nav: navStateSP. blocked: direction held back (a BLE request for the other side); it is not spent."""
     want = 0
     if (nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and
         0 < nav.navState.distanceToManeuverM <= TURN_DISTANCE_M and 0 <= v_ego < TURN_MAX_SPEED):
@@ -62,7 +62,7 @@ class TurnSignal:
     if not want:
       self.fired = False
       return 0
-    if self.fired or blinker_on:
+    if self.fired or blinker_on or want == blocked:
       return 0
     self.fired = True
     return want

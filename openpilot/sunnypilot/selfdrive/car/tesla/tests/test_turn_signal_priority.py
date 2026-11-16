@@ -101,6 +101,19 @@ class TestTurnSignalPriority(TestCase):
         else:
           self.assertEqual(self.send(), [])
 
+  def test_blocked_ble_only_blocks_opposite_navigation(self):
+    # The controller saw a neutral intent, so the fresh BLE request below is blocked (it sends nothing).
+    self.sm["bleTurnIntent"].direction = "right"
+    self.assertEqual(self.send()[0].dat[2] & 15, 2)  # same direction: navigation still signals
+    self.setUp()
+    self.sm["bleTurnIntent"].direction = "left"
+    self.assertEqual(self.send(), [])  # opposite direction: blocked
+    self.assertEqual(self.adapter.nav_turn, 0)
+
+  def test_recent_ble_pulse_does_not_delay_navigation(self):
+    self.adapter.turn_signals.last_started_ns = BASE - 1_000_000_000
+    self.assertEqual(self.send()[0].dat[2] & 15, 2)
+
   def test_ble_signals_before_blindspot_clears(self):
     self.adapter.turn_signals = controller()
     self.sm["bleTurnIntent"].direction = "left"

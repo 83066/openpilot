@@ -152,6 +152,9 @@ def test_turn_signal():
     t = TurnSignal()
     assert t.update(nav_state(**gate), 5., False) == 0, gate
   assert TurnSignal().update(nav_state(), 8.2, False) == 0  # at or above 20 mph - 3 km/h SP lane change could start
+  t = TurnSignal()
+  assert t.update(nav_state(), 5., False, blocked=LEFT) == 0  # a BLE request for the other side holds it
+  assert t.update(nav_state(), 5., False) == LEFT  # not spent while held
 
 
 def test_tesla_turn_signal_pulse():

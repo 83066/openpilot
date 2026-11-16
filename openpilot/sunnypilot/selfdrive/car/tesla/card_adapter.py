@@ -10,7 +10,7 @@ from typing import Any
 
 from opendbc.car.can_definitions import CanData
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
-from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, MIN_GAP_NS, PEER_PARAM, TeslaBleTurnSignals
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, PEER_PARAM, TeslaBleTurnSignals
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import SPACING_NS, TurnSignal
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ambient_lighting import AmbientLightingController
@@ -177,6 +177,7 @@ class TeslaCardAdapter:
     right_level = int(getattr(state, "tesla_blindspot_right_level", 2 if getattr(car_state, "rightBlindspot", False) else 0))
     self.ambient.update_blindspot(left_level, right_level, self._night_mode(now_nanos), now_nanos)
     sends = self.ambient.take_can_sends(now_nanos)
+    ble_conflict = 0  # navigation direction (-1 left, 1 right) that a fresh BLE request for the other side forbids
     if self.turn_signals is not None:
       allowed = (car_control.enabled and car_control.latActive and
                  not (car_state.steeringPressed or car_state.gasPressed or car_state.brakePressed))
@@ -185,14 +186,14 @@ class TeslaCardAdapter:
       ble_requested = (self.sm.valid['bleTurnIntent'] and intent.sourceAddress == self.turn_signals.peer and
                        0 < intent.receivedNanos <= now_nanos and now_nanos - intent.receivedNanos <= INTENT_FRESH_NS and
                        str(intent.direction) in ('left', 'right'))
-      # A blocked BLE request must not be bypassed by a conflicting navigation request.
-      if ble_requested or ble_sends or self.turn_signals.pulse != "none" or not self.turn_signals.enabled:
+      # BLE wins while it signals. A fresh but blocked BLE request only blocks navigation in the opposite direction.
+      if ble_sends or self.turn_signals.pulse != "none":
         self.nav_turn = 0
         if ble_sends:
           self.nav_last_tap = now_nanos
         return sends + ble_sends
-      if not self.nav_turn and now_nanos - self.turn_signals.last_started_ns < MIN_GAP_NS:
-        return sends
+      if ble_requested:
+        ble_conflict = 1 if str(intent.direction) == 'left' else -1
     model = self.sm['modelDataV2SP']
     cs = car_state
     safe = (self.nav_enabled and cs.canValid and car_control.latActive and
@@ -200,7 +201,7 @@ class TeslaCardAdapter:
     fresh = (self.sm.valid['modelDataV2SP'] and
              0 <= now_nanos - self.sm.logMonoTime['modelDataV2SP'] <= 200_000_000)
     direction = model.navLaneChange if self.sm.updated['modelDataV2SP'] and fresh else 0
-    if (safe and direction in (-1, 1) and not self.nav_turn and
+    if (safe and direction in (-1, 1) and direction != ble_conflict and not self.nav_turn and
         now_nanos - self.nav_last_tap >= SPACING_NS and model.navigationActive and model.navigationModel and
         not (cs.leftBlinker or cs.rightBlinker) and str(self.sm['modelV2'].meta.laneChangeState) == 'off'):
       self.nav_turn = 6 if direction == -1 else 2
@@ -212,14 +213,16 @@ class TeslaCardAdapter:
     elif (not self.nav_turn and self.nav_enabled and cs.canValid and car_control.enabled and self.sm.valid['navStateSP'] and
           0 <= now_nanos - self.sm.logMonoTime['navStateSP'] <= 500_000_000):
       # Navigation turn signal (xpilot): below lane-change speed, no lateral/model gates; panda still needs engagement.
-      turn = self.nav_turn_signal.update(self.sm['navStateSP'], cs.vEgo, cs.leftBlinker or cs.rightBlinker)
+      turn = self.nav_turn_signal.update(self.sm['navStateSP'], cs.vEgo, cs.leftBlinker or cs.rightBlinker, ble_conflict)
       if turn:
         self.nav_turn = 6 if turn == -1 else 2
         self.nav_pulse_until = now_nanos + 600_000_000
         self.nav_turn_signal_pulse = True
         if self.turn_signals is not None:
           self.turn_signals.last_started_ns = now_nanos
-    if self.nav_turn_signal_pulse:
+    if ble_conflict and self.nav_turn == (6 if ble_conflict == -1 else 2):
+      self.nav_turn = 0
+    elif self.nav_turn_signal_pulse:
       if not self.nav_enabled or not car_control.enabled or now_nanos >= self.nav_pulse_until:
         self.nav_turn = 0
     elif (not safe or not fresh or not model.navigationActive or not model.navigationModel or now_nanos >= self.nav_pulse_until):

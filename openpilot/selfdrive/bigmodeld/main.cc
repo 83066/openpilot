@@ -55,6 +55,7 @@
 #include "frame_scheduler.h"
 #include "frame_stages.h"
 #include "meta_cache.h"
+#include "msg_framer.h"
 #include "nav_outputs.h"
 #include "pair_matcher.h"
 #include "server_locator.h"
@@ -372,20 +373,25 @@ class Bigmodeld {
   // ===== REPLY 接收线程（(e)）=====
   void reply_thread() {
     setup_realtime("bgm_reply");
-    std::vector<uint8_t> buf;
+    MsgFramer framer;
     // 坏流/EOF/ERR 统一收尾：记断连 + 走重连路径 + 清半包缓冲（16 号 code-review：Duplicated Code）
-    auto fail = [&](const char* why) {
-      LOGE("bigmodeld: REPLY 流异常（%s），断连重连", why);
+    auto fail = [&](const char* why, int peer_ver = -1) {
+      if (peer_ver >= 0) {
+        LOGE("bigmodeld: REPLY 流异常（%s），断连重连 got_ver=%d want_ver=%u", why, peer_ver,
+             unsigned(bgm1::kVersion));
+      } else {
+        LOGE("bigmodeld: REPLY 流异常（%s），断连重连", why);
+      }
       sender_->notify_disconnect();
       link_session_.on_disconnect(nav_link_tick());
       publish_map_targets();
       link_mark_connecting();
-      buf.clear();
+      framer.clear();
     };
 
     while (!do_exit) {
       if (link_session_.on_epoch(u32(sender_->conn_epoch()), [&] { return nav_link_tick(); })) {
-        buf.clear();
+        framer.clear();
         publish_map_targets();
       }
       if (!sender_->connected()) {
@@ -409,34 +415,35 @@ class Bigmodeld {
       }
       link_session_.on_idle(sender_->connected(), nav_link_tick());
       publish_map_targets();
-      buf.insert(buf.end(), tmp, tmp + n);
+      framer.append(tmp, n);
 
       // MsgHdr 分流：HELLO/REPLY/ERR 定长整条解析，坏流即断连重来
-      while (buf.size() >= bgm1::kMsgHdrSize) {
-        const uint8_t type = buf[5];
-        const uint32_t len = bgm1::read_u32_le(buf.data() + 12);
-        size_t need = 0;
-        if (type == bgm1::kTypeHello && len == bgm1::kHelloPayloadSize) {
-          need = bgm1::kHelloWireSize;
-
-        } else if (type == bgm1::kTypeReply && len == bgm1::kReplyPayloadSize) {
-          need = bgm1::kReplyWireSize;
-        } else if (type == bgm1::kTypeErr && len == bgm1::kErrPayloadSize) {
-          need = bgm1::kErrWireSize;
-        } else {
-          LOGE("bigmodeld: REPLY 流协议错 type=0x%02x len=%u", type, len);
-          fail("协议头非法");
+      // 版本先于 type/len 校验（MsgFramer，同 lean-master）：错版保持 version_mismatch 并断连
+      while (true) {
+        MsgFramer::Message framed;
+        const MsgFramer::Result fr = framer.next(&framed);
+        if (fr == MsgFramer::Result::kNeedMore) break;
+        const uint8_t got_ver = framer.peer_version();
+        const uint8_t* data = framer.data();
+        const size_t need = framed.size;
+        if (fr == MsgFramer::Result::kBadVersion) {
+          link_mark_version_mismatch();
+          fail("协议版本不符", got_ver);
           break;
         }
-        if (buf.size() < need) break;
+        if (fr == MsgFramer::Result::kBadHeader) {
+          LOGE("bigmodeld: REPLY 流协议错 type=0x%02x len=%u", data[5], bgm1::read_u32_le(data + 12));
+          fail("协议头非法", got_ver);
+          break;
+        }
 
-        if (type == bgm1::kTypeHello) {
+        if (framed.type == bgm1::kTypeHello) {
           // 06 号：HELLO 必须是连接首条消息且每连接仅一条（ver/instance_id/max_frame）
           bgm1::Hello h;
-          bgm1::Err pe = link_session_.hello_seen() ? bgm1::Err::kBadType : bgm1::parse_hello(buf.data(), need, &h);
+          bgm1::Err pe = link_session_.hello_seen() ? bgm1::Err::kBadType : bgm1::parse_hello(data, need, &h);
           if (pe != bgm1::Err::kOk) {
             LOGE("bigmodeld: HELLO 解析失败 err=%d", int(pe));
-            fail("HELLO 非法/重复");
+            fail("HELLO 非法/重复", got_ver);
             break;
           }
           link_session_.on_hello_ok();
@@ -448,11 +455,13 @@ class Bigmodeld {
         } else if (!link_session_.hello_seen()) {
           fail("首条消息不是 HELLO");
           break;
-        } else if (type == bgm1::kTypeReply) {
+        } else if (framed.type == bgm1::kTypeReply) {
           const uint64_t reply_ns = nanos_since_boot();
           bgm1::Reply r;
-          if (bgm1::parse_reply(buf.data(), need, &r) != bgm1::Err::kOk) {
-            fail("REPLY 解析失败");
+          const bgm1::Err re = bgm1::parse_reply(data, need, &r);
+          if (re != bgm1::Err::kOk) {
+            LOGE("bigmodeld: REPLY 解析失败 err=%d", int(re));
+            fail("REPLY 解析失败", got_ver);
             break;
           }
           // 04 号 C：REPLY 经 msgq 转交 modeld（outputs[0:2066) 与 flags 原样镜像，
@@ -487,17 +496,17 @@ class Bigmodeld {
           publish_map_targets();
         } else {
           bgm1::ErrMsg e;
-          if (bgm1::parse_err(buf.data(), need, &e) == bgm1::Err::kOk) {
+          if (bgm1::parse_err(data, need, &e) == bgm1::Err::kOk) {
             LOGE("bigmodeld: 服务端 ERR code=%u detail=%u frame_idx=%u", e.code, e.detail, e.frame_idx);
           }
           sender_->notify_disconnect();
           link_session_.on_disconnect(nav_link_tick());
           publish_map_targets();
           link_mark_connecting();
-          buf.clear();
+          framer.clear();
           break;
         }
-        buf.erase(buf.begin(), buf.begin() + need);
+        framer.consume(need);
       }
     }
   }
@@ -722,6 +731,11 @@ class Bigmodeld {
   // 断连/重连中（等 HELLO 判 blip/restart）
   void link_mark_connecting() {
     link_.on_connecting();
+    link_state_write();
+  }
+
+  void link_mark_version_mismatch() {
+    link_.on_version_mismatch();
     link_state_write();
   }
 

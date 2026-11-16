@@ -17,6 +17,7 @@
 #include "frame_scheduler.h"
 #include "frame_stages.h"
 #include "meta_cache.h"
+#include "msg_framer.h"
 #include "pair_matcher.h"
 #include "server_locator.h"
 #include "uplink_sender.h"
@@ -693,6 +694,16 @@ static void test_link_state() {
   t.on_connecting();
   t.on_hello(0xC);
   CHECK(t.value() == "restart");     // lost 后换 instance = 重启
+
+  t.on_version_mismatch();
+  CHECK(t.value() == "version_mismatch");  // HELLO kBadVersion（锁步升级，不做兼容）
+  t.on_connecting();
+  CHECK(t.value() == "version_mismatch");  // 重连中不能被 connecting 覆盖
+  t.on_version_mismatch();
+  t.on_lost();
+  CHECK(t.value() == "version_mismatch");  // kLinkLost 也不能覆盖
+  t.on_hello(0xC);
+  CHECK(t.value() == "blip");              // 下一次 on_hello 成功才解除
 }
 
 // =====================================================================
@@ -1789,7 +1800,90 @@ static void test_frame_stages_ring_no_mismatch() {
   CHECK(!log.on_reply(FrameIdx{1 + FrameStageLog::kSlots}, 50, &s));  // 新帧还没编码/写完
 }
 
+// =====================================================================
+// 下行分帧：REPLY 8480 B 分两次到达（切点在 NavExt 中间）→ 拼成整条
+// =====================================================================
+
+static void test_msg_framer_reply_split_inside_nav_ext() {
+  bgm1::Reply r;
+  r.frame_idx = 7;
+  r.t_eof = 123456789ULL;
+  r.nav_ext.present_flags = bgm1::kNavPresentCurveAhead;
+  r.nav_ext.nav_health_flags = bgm1::kNavHealthNavOk;
+  r.nav_ext.curve_ahead.point_count = 8;
+  for (int i = 0; i < 8; i++) {
+    r.nav_ext.curve_ahead.points[i] = {374220000 + i, -1220840000 - i, uint16_t(10 * i),
+                                       uint8_t(40 + i), uint8_t(200 + i)};
+  }
+  std::vector<uint8_t> wire(bgm1::kReplyWireSize);
+  CHECK(bgm1::pack_reply(r, wire.data(), wire.size()) == wire.size());
+
+  // 切点：NavExt 内、CURVE_AHEAD 第 2 个点中间（REPLY 8304 + 44 + 8 + 12 + 6）
+  const size_t cut = 8304 + 44 + 8 + 12 + 6;
+  CHECK(cut > bgm1::kReplyHdrSize && cut < wire.size());
+
+  MsgFramer f;
+  MsgFramer::Message m;
+  f.append(wire.data(), cut);
+  CHECK(f.next(&m) == MsgFramer::Result::kNeedMore);
+  // 再少 1 字节仍须等（挡住「差一字节也交出整条」的 off-by-one）
+  f.append(wire.data() + cut, wire.size() - cut - 1);
+  CHECK(f.next(&m) == MsgFramer::Result::kNeedMore);
+  f.append(wire.data() + wire.size() - 1, 1);
+  CHECK(f.next(&m) == MsgFramer::Result::kMessage);
+  CHECK(m.type == bgm1::kTypeReply && m.size == bgm1::kReplyWireSize);
+  bgm1::Reply out;
+  CHECK(bgm1::parse_reply(f.data(), f.size(), &out) == bgm1::Err::kOk);
+  CHECK(out.frame_idx == 7 && out.nav_ext.curve_ahead.point_count == 8 &&
+        out.nav_ext.curve_ahead.points[7].curvature_per_m_x1e4 == 207);
+  f.consume(m.size);
+  CHECK(f.next(&m) == MsgFramer::Result::kNeedMore);
+
+  // 同一批字节里两条消息（REPLY + ERR）按序各取一条
+  bgm1::ErrMsg e;
+  e.code = bgm1::kErrBadFrame;
+  e.frame_idx = 7;
+  std::vector<uint8_t> two(wire.size() + bgm1::kErrWireSize);
+  std::memcpy(two.data(), wire.data(), wire.size());
+  CHECK(bgm1::pack_err(e, two.data() + wire.size(), bgm1::kErrWireSize) == bgm1::kErrWireSize);
+  MsgFramer g;
+  g.append(two.data(), two.size());
+  CHECK(g.next(&m) == MsgFramer::Result::kMessage && m.type == bgm1::kTypeReply);
+  g.consume(m.size);
+  CHECK(g.next(&m) == MsgFramer::Result::kMessage && m.type == bgm1::kTypeErr &&
+        m.size == bgm1::kErrWireSize);
+  g.consume(m.size);
+  CHECK(g.next(&m) == MsgFramer::Result::kNeedMore);
+}
+
+// 旧 v2 REPLY（len 8280）在分帧处就判协议头非法（到不了 parse_reply）
+static void test_msg_framer_rejects_v2_reply_header() {
+  uint8_t hdr[bgm1::kMsgHdrSize] = {};
+  hdr[0] = 'B'; hdr[1] = 'G'; hdr[2] = 'M'; hdr[3] = '1';
+  hdr[4] = 2;
+  hdr[5] = bgm1::kTypeReply;
+  hdr[12] = 0x88; hdr[13] = 0x20;  // 8280
+  MsgFramer f;
+  f.append(hdr, sizeof hdr);
+  MsgFramer::Message m;
+  CHECK(f.next(&m) == MsgFramer::Result::kBadVersion);
+  CHECK(f.peer_version() == 2);
+}
+
+static void test_msg_framer_rejects_old_version_before_payload() {
+  for (const uint8_t type : {bgm1::kTypeHello, bgm1::kTypeReply, bgm1::kTypeErr}) {
+    uint8_t header[16] = {'B', 'G', 'M', '1', 3, type};
+    MsgFramer framer;
+    framer.append(header, sizeof header);
+    MsgFramer::Message message;
+    CHECK(framer.next(&message) == MsgFramer::Result::kBadVersion);
+  }
+}
+
 int main() {
+  test_msg_framer_reply_split_inside_nav_ext();
+  test_msg_framer_rejects_v2_reply_header();
+  test_msg_framer_rejects_old_version_before_payload();
   test_default_gateway();
   test_frame_stages_telescope();
   test_frame_stages_ring_no_mismatch();

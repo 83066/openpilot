@@ -169,6 +169,34 @@ def test_big_reply_latch_reader_thread_consumes_real_capnp_reply():
   assert latch.take_stages()['phoneTotalMs'] == 24.
 
 
+class _DelayedReplySM(_OneReplySM):
+  """Reader thread wakes 100 ms after bigmodeld published (e.g. modeld main thread holding the GIL)."""
+  def __init__(self, reply, published_ns):
+    super().__init__(reply)
+    self.logMonoTime = {'bigModelReply': published_ns}
+  def update(self, timeout=0.0):
+    if self._reply is not None:
+      time.sleep(0.1)
+    super().update(timeout)
+
+
+def test_big_reply_latch_uses_publish_time_not_reader_wakeup():
+  # A REPLY bigmodeld published before the deadline is on time even if the Python reader stamps it late.
+  import openpilot.cereal.messaging as messaging
+  published_ns = nanos_since_boot()
+  t_eof = published_ns - 30_000_000
+  msg = messaging.new_message('bigModelReply')
+  msg.bigModelReply.tEof = t_eof
+  msg.bigModelReply.outputs = [0.5] * 2066
+  latch = BigReplyLatch(_DelayedReplySM(messaging.log_from_bytes(msg.to_bytes()).bigModelReply, published_ns))
+  deadline = time.monotonic() + 2.
+  while not latch.link_alive() and time.monotonic() < deadline:
+    time.sleep(0.01)
+  got, eof_to_reply_ms, source = latch.wait_for(t_eof, t_eof + 60_000_000)
+  assert source == 'big' and got[0] == 0.5
+  assert abs(eof_to_reply_ms - 30.) < 1e-3
+
+
 def test_big_reply_latch():
   # C-3：读线程收帧即盖真实到达时刻（不被 model.run() 遮挡）、按 tEof 匹配、
   # 已到且按时零等待取、超时/迟到兜底、迟到 Condition 唤醒、链路存活门。

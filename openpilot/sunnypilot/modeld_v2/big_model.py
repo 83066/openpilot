@@ -158,7 +158,11 @@ class BigReplyLatch:
       r = self._sm['bigModelReply']
       if len(r.outputs) < BIG_OUTPUT_LEN:  # 畸形帧别让 modeld 崩在路上
         continue
-      arrival_ns = nanos_since_boot()
+      # Arrival = bigmodeld publish time (logMonoTime, same BOOTTIME as tEof). This thread can wake late
+      # while modeld's main thread holds the GIL; stamping here would turn on-time REPLYs into 'late'.
+      now_ns = nanos_since_boot()
+      published_ns = getattr(self._sm, 'logMonoTime', {}).get('bigModelReply', 0)
+      arrival_ns = published_ns if 0 < published_ns <= now_ns else now_ns
       s = r.stages
       stages = {k: getattr(s, k) for k in BIGMODELD_STAGE_FIELDS}
       self._on_reply(r.tEof, np.array(r.outputs, dtype=np.float32)[:BIG_OUTPUT_LEN], arrival_ns, stages, r.flags)

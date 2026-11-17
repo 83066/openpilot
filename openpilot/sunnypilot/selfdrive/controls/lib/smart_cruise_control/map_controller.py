@@ -214,9 +214,7 @@ class SmartCruiseControlMap:
         tlat = target_velocity["latitude"]
         tlon = target_velocity["longitude"]
         tv = target_velocity["velocity"]
-        if tv > self.v_ego:
-          continue
-
+        # Undershooting the speed is not passing the curve; retain it until the phone removes/updates it.
         if tlat == self.target_lat and tlon == self.target_lon and tv == self.v_target:
           return
 

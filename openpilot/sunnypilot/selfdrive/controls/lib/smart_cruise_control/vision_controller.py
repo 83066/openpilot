@@ -127,8 +127,8 @@ class SmartCruiseControlVision:
           # Transition to Turning if current lateral acceleration is over the threshold.
           if self.current_lat_acc >= _TURNING_LAT_ACC_TH:
             self.state = VisionState.turning
-          # Abort if the predicted lateral acceleration drops
-          elif self.max_pred_lat_acc < _ABORT_ENTERING_PRED_LAT_ACC_TH:
+          # Slowing down also lowers lateral acceleration; release only when the curve no longer limits cruise.
+          elif self.max_pred_lat_acc < _ABORT_ENTERING_PRED_LAT_ACC_TH and self.v_target >= self.v_cruise_setpoint:
             self.state = VisionState.enabled
 
         # TURNING
@@ -143,7 +143,7 @@ class SmartCruiseControlVision:
           if self.current_lat_acc >= _TURNING_LAT_ACC_TH:
             self.state = VisionState.turning
           # Finish if current lateral acceleration goes below a threshold.
-          elif self.current_lat_acc < _FINISH_LAT_ACC_TH:
+          elif self.current_lat_acc < _FINISH_LAT_ACC_TH and self.v_target >= self.v_cruise_setpoint:
             self.state = VisionState.enabled
 
     # DISABLED

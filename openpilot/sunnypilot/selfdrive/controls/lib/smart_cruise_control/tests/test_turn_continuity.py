@@ -24,6 +24,19 @@ class TestTurnContinuity(TestCase):
     c.update_calculations()
     self.assertEqual(c.v_target, 0.)
 
+  def test_map_releases_reached_target_refreshed_by_phone(self):
+    t = [10_000_000_000]
+    c = SmartCruiseControlMap(clock=lambda: t[0])
+    c.v_ego, c.a_ego = 10.9 / 3.6, 0.
+    c.v_target, c.target_lat, c.target_lon = 13 / 3.6, 31.2, 121.5
+    for _ in range(150):  # 15 s of fresh snapshots repeating the already reached point
+      snapshot = dict(sample_time_ns=t[0], valid_until_ns=t[0] + 2_000_000_000,
+                      points=[dict(latitude=31.2, longitude=121.5, distance_m=0, velocity=13 / 3.6)])
+      c.read_targets = lambda now, s=snapshot: s
+      c.update_calculations()
+      t[0] += 100_000_000
+    self.assertEqual(c.v_target, 100.)
+
   def test_vision_speed_drop_does_not_mean_curve_ended(self):
     c = SmartCruiseControlVision()
     c.long_enabled = c.enabled = True

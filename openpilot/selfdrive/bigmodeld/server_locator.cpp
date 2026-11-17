@@ -109,7 +109,7 @@ bool detect_wifi_scope(SubnetScope* out) {
   return ok;
 }
 
-bool browse_avahi(ServerEndpoint* out, const SubnetScope& scope) {
+bool browse_avahi(ServerEndpoint* out, const SubnetScope& scope, const std::string& pin) {
   if (scope.iface.empty()) return false;  // Wi-Fi 没起：发现范围为空
   // 不带 -t（-t 会在解析完前退出）；stdbuf -oL 保行缓冲，timeout 截杀不丢输出
   std::string cmd = "timeout 3 stdbuf -oL avahi-browse -rp _bigmodel._tcp 2>/dev/null";
@@ -123,7 +123,7 @@ bool browse_avahi(ServerEndpoint* out, const SubnetScope& scope) {
     std::string line(buf);
     while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
     ServerEndpoint cand;
-    if (parse_avahi_browse_line(line, &cand) && in_scope(cand, scope)) {
+    if (parse_avahi_browse_line(line, &cand) && in_scope(cand, scope) && (pin.empty() || cand.name == pin)) {
       ep = cand;
       ok = true;
       break;  // 取第一条范围内记录（多台手机并存时 v1 不挑，手动 IP 兜底）

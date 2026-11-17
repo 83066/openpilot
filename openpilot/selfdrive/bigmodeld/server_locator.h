@@ -93,4 +93,5 @@ bool detect_wifi_scope(SubnetScope* out);
 
 // 真发现：`timeout 3 stdbuf -oL avahi-browse -rp _bigmodel._tcp`（不带 -t：-t 会在解析完前
 // 退出；stdbuf 保行缓冲，SIGTERM 截杀不丢输出），取第一条范围内的 IPv4 记录。
-bool browse_avahi(ServerEndpoint* out, const SubnetScope& scope);
+// pin non-empty: only the mDNS instance with that name (xpilot lean_mici first-use pin).
+bool browse_avahi(ServerEndpoint* out, const SubnetScope& scope, const std::string& pin = "");

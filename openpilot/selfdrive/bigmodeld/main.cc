@@ -62,6 +62,16 @@
 #include "uplink_sender.h"
 #include "warp_pack.h"
 
+#ifdef BIGMODELD_MAILBOX
+// xpilot lean_mici build: replies go to the plugin's ModelSource mailbox, inputs come from its META, and no
+// dev-sp-npu cereal service or Param is touched. Without the macro the process is unchanged.
+#include <cstdio>
+#include "mailbox_io.h"
+#define BEAT(i) alive_[i].store(nanos_since_boot(), std::memory_order_relaxed)
+#else
+#define BEAT(i)
+#endif
+
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
@@ -96,6 +106,7 @@ const std::vector<int> kCaptureCore[2] = {{2}, {6}};
 
 enum StreamId { kRoad = 0, kWide = 1 };
 
+#ifndef BIGMODELD_MAILBOX
 cereal::NavStateSP::NavState::Status nav_status_from_wire(uint8_t status) {
   using Status = cereal::NavStateSP::NavState::Status;
   switch (status) {
@@ -109,6 +120,7 @@ cereal::NavStateSP::NavState::Status nav_status_from_wire(uint8_t status) {
     default: return Status::FAULT;
   }
 }
+#endif
 
 void setup_realtime(const char* who, int prio = kSchedFifoPrio, const std::vector<int>& cores = kCpuAffinity) {
   if (util::set_realtime_priority(prio) != 0) {
@@ -137,6 +149,7 @@ class TcpSocket : public UplinkSocket {
       loc_->on_connect_failure();  // 没找到服务也算一次失败（持续重试）
       return false;
     }
+    name_ = ep.name;
 
     struct addrinfo hints = {}, *res = nullptr;
     hints.ai_family = AF_INET;
@@ -209,6 +222,11 @@ class TcpSocket : public UplinkSocket {
     close_locked();
   }
 
+  std::string peer_name() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return name_;
+  }
+
   // 可读即返回（REPLY 到达即醒，不睡满轮询周期）；poll 在锁外，免得挡住发送线程。
   // shutdown 会唤醒另一个线程中等待的 poll；close 单独调用不能保证立即返回。
   void wait_readable(int timeout_ms) {
@@ -233,6 +251,7 @@ class TcpSocket : public UplinkSocket {
 
   std::mutex mtx_;
   int fd_ = -1;
+  std::string name_;
   ServerLocator* loc_;
 };
 
@@ -317,6 +336,7 @@ class Bigmodeld {
     bool inited = false;
 
     while (!do_exit) {
+      BEAT(sid);
       if (!vipc.connect(false)) {
         util::sleep_for(100);
         continue;
@@ -326,6 +346,7 @@ class Bigmodeld {
         inited = true;
       }
       while (!do_exit) {
+        BEAT(sid);
         VisionIpcBufExtra extra;
         VisionBuf* buf = vipc.recv(&extra, 100);
         if (buf == nullptr) continue;
@@ -450,6 +471,12 @@ class Bigmodeld {
           max_segment_.store(h.max_frame, std::memory_order_relaxed);  // 段长上限以 HELLO 为准（spec）
           link_.on_hello(h.instance_id);
           link_state_write();
+#ifdef BIGMODELD_MAILBOX
+          {
+            std::lock_guard<std::mutex> lk(files_mtx_);
+            peer_pending_ = sock_.peer_name();
+          }
+#endif
           LOGW("bigmodeld: HELLO instance_id=0x%llx max_frame=%u（%s）",
                (unsigned long long)h.instance_id, h.max_frame, link_.value().c_str());
         } else if (!link_session_.hello_seen()) {
@@ -464,6 +491,9 @@ class Bigmodeld {
             fail("REPLY 解析失败", got_ver);
             break;
           }
+#ifdef BIGMODELD_MAILBOX
+          mailbox_reply(r, data, need, reply_ns);
+#else
           // 04 号 C：REPLY 经 msgq 转交 modeld（outputs[0:2066) 与 flags 原样镜像，
           // 逐帧都发——App 侧解码跳帧的全零 outputs 也发，落回小模型由 modeld 判）
           MessageBuilder msg;
@@ -492,6 +522,7 @@ class Bigmodeld {
           }
           pm_.send("bigModelReply", msg);
           publish_nav_state(r);
+#endif
           link_session_.on_reply(reply_ns, r.t_eof, r.nav_ext, nav_link_tick());
           publish_map_targets();
         } else {
@@ -514,13 +545,22 @@ class Bigmodeld {
   // ===== 标定/输入元数据线程：extrinsicsCalibration.rpyCalib + modelDataV2SP → 帧头 =====
   void calib_thread() {
     // deviceMotion 只读最新一条、不参与唤醒（20 Hz，随 modelDataV2SP 节拍），同 lean-master。
+#ifdef BIGMODELD_MAILBOX
+    SubMaster sm({"extrinsicsCalibration", "deviceMotion"}, {"extrinsicsCalibration"});
+#else
     SubMaster sm({"extrinsicsCalibration", "modelDataV2SP", "deviceMotion"},
                  {"extrinsicsCalibration", "modelDataV2SP"});
+#endif
     Params params;
     float calib_rpy[3] = {0.f, 0.f, 0.f};
     ExtrinsicsCalibStatus calib_status = ExtrinsicsCalibStatus::kUncalibrated;
     while (!do_exit) {
+#ifdef BIGMODELD_MAILBOX
+      sm.update(10);  // META is polled: modeld writes it every frame
+      mailbox_tick();
+#else
       sm.update(1000);
+#endif
       write_pending_map_targets();
       if (sm.updated("extrinsicsCalibration")) {
         auto c = sm["extrinsicsCalibration"].getExtrinsicsCalibration();
@@ -555,6 +595,7 @@ class Bigmodeld {
         f.message_time_ns = sm["deviceMotion"].getLogMonoTime();
         meta_.set_vehicle(vehicle_sample_from_device_motion(calib_rpy, v, w, f));
       }
+#ifndef BIGMODELD_MAILBOX
       // 04 号 C-2：modeld 权威元数据（电平采样，迟到 ≤2 帧按 04 号口径接受）
       if (sm.updated("modelDataV2SP")) {
         auto sp = sm["modelDataV2SP"].getModelDataV2SP();
@@ -564,14 +605,26 @@ class Bigmodeld {
           meta_.set_model_inputs(a, sp.getDesireClass());
         }
       }
+#endif
     }
   }
 
   void cleanup_map_params() {
+#ifndef BIGMODELD_MAILBOX
     // 所有线程已 join，无并发读者/写者
     clear_map_targets(MapParamsOps{
         [this](const char* key, const std::string& value) { mem_params_.put(key, value); }});
+#endif
   }
+
+#ifdef BIGMODELD_MAILBOX
+  bool open_mailbox(const std::string& path) {
+    dir_ = path.substr(0, path.find_last_of('/') + 1);
+    const uint64_t now = nanos_since_boot();
+    for (auto& a : alive_) a.store(now);
+    return mailbox_.open(path.c_str());
+  }
+#endif
 
  private:
   // 帧负载：配对状态机槽内携带（配对键/序号在 PairMatcher::Frame 上）
@@ -708,6 +761,8 @@ class Bigmodeld {
 
   // Params "BigmodelEncoderBitrate" 每帧读（仿 encoderd.cc:54-60）；--bitrate 为初值
   void update_bitrate_locked() {
+    // BIGMODELD_MAILBOX: --bitrate only, xpilot has no BigmodelEncoderBitrate
+#ifndef BIGMODELD_MAILBOX
     static Params params;
     int b = bitrate_;
     std::string val = params.get("BigmodelEncoderBitrate");
@@ -720,13 +775,17 @@ class Bigmodeld {
     ctx_[kWide].enc->set_bitrate(b);
     cur_bitrate_ = b;
     LOGW("bigmodeld: 码率切换 %d bps", b);
+#endif
   }
 
   // 链路状态串写 Param（06 号；putNonBlocking 异步，future 竞态用锁串行化）
   void link_state_write() {
+    // BIGMODELD_MAILBOX: xpilot has no BigmodelLinkState; the plugin derives link status from the mailbox
+#ifndef BIGMODELD_MAILBOX
     std::lock_guard<std::mutex> lk(link_param_mtx_);
     static Params params;
     params.putNonBlocking("BigmodelLinkState", link_.value());
+#endif
   }
   // 断连/重连中（等 HELLO 判 blip/restart）
   void link_mark_connecting() {
@@ -739,6 +798,7 @@ class Bigmodeld {
     link_state_write();
   }
 
+#ifndef BIGMODELD_MAILBOX
   void publish_nav_state(const bgm1::Reply& r) {
     const NavStateSnapshot s = nav_state_snapshot_from_reply(r);
     MessageBuilder msg;
@@ -818,6 +878,7 @@ class Bigmodeld {
     }
     pm_.send("navStateSP", msg);
   }
+#endif
 
   NavLinkTick nav_link_tick() {
     return NavLinkTick{nanos_since_boot()};
@@ -850,13 +911,100 @@ class Bigmodeld {
   // Params::put 自身线程安全，且这里没有并发写者，故不持锁做 I/O（避免 reply 线程等锁）。
   // AU-9：put 失败要留痕（SCC-map 读不到新目标）；按 key 限流 1 Hz，1 s 刷新会自愈。
   void write_mem_param(const char* key, const std::string& value) {
+#ifdef BIGMODELD_MAILBOX
+    (void)key, (void)value;  // the plugin's CurveTarget reads navigation from nav.bin, not SCC-map mem Params
+#else
     if (mem_params_.put(key, value) == 0) return;  // Params::put 成功返回 0
     const uint64_t now_ns = nanos_since_boot();
     uint64_t& last_log_ns = mem_param_error_log_ns_[key];
     if (now_ns - last_log_ns < 1'000'000'000ULL) return;
     last_log_ns = now_ns;
     LOGE("bigmodeld: 写 mem Params %s 失败", key);
+#endif
   }
+
+#ifdef BIGMODELD_MAILBOX
+  // reply thread: one REPLY into the host mailbox. Replies the host would lock on (unknown frame, zero or
+  // non-finite outputs) are dropped here; the host then falls back to its local model for that frame.
+  void mailbox_reply(const bgm1::Reply& r, const uint8_t* raw, size_t size, uint64_t reply_ns) {
+    StageMs st;
+    if (stages_.on_reply(FrameIdx{r.frame_idx}, reply_ns, &st)) {
+      const float eof_to_reply = reply_ns > r.t_eof ? float(double(reply_ns - r.t_eof) / 1e6) : 0.f;
+      stage_log(st, r.telemetry[3] / 1e3f, eof_to_reply, reply_ns);
+    }
+    {
+      std::lock_guard<std::mutex> lk(files_mtx_);
+      if (reply_ns - nav_ns_ >= 500'000'000ULL && size == sizeof nav_raw_) {
+        std::memcpy(nav_raw_, raw, size);
+        nav_pending_ = true;
+        nav_ns_ = reply_ns;
+      }
+    }
+    // Every reply advances the epoch state, even one dropped below, so a later reply cannot miss a SEQ_RESET.
+    const uint64_t epoch = reply_epoch_.next(u32(sender_->conn_epoch()), r.flags & bgm1::kFlagSeqReset);
+    const uint64_t session = session_.load(std::memory_order_relaxed);
+    uint32_t frame_id = 0;
+    if (!session || !sent_.find(r.frame_idx, r.t_eof, &frame_id)) return;
+    if (!bgm_mailbox::build_body(raw, size, frame_id, body_)) return;
+    mailbox_.publish(session, epoch, reply_ns, body_);
+  }
+
+  // 1 Hz p50/p95 of the uplink stages (dev-sp-npu publishes them per frame in modelDataV2SP.bigStages).
+  void stage_log(const StageMs& s, float phone_ms, float eof_to_reply_ms, uint64_t now) {
+    const float row[8] = {s.capture, s.warp, s.pair_wait, s.encode, s.send, s.reply_wait, phone_ms, eof_to_reply_ms};
+    if (stage_n_ < kStageRows) {
+      for (int k = 0; k < 8; k++) stage_rows_[k][stage_n_] = row[k];
+      stage_n_++;
+    }
+    if (now - stage_log_ns_ < 1'000'000'000ULL) return;
+    stage_log_ns_ = now;
+    float p[8][2];
+    for (int k = 0; k < 8; k++) {
+      float* v = stage_rows_[k];
+      std::sort(v, v + stage_n_);
+      p[k][0] = stage_n_ ? v[stage_n_ / 2] : 0.f;
+      p[k][1] = stage_n_ ? v[std::min(stage_n_ - 1, stage_n_ * 95 / 100)] : 0.f;
+    }
+    LOGW("bigmodeld.stages n=%d capture=%.2f/%.2f warp=%.2f/%.2f pair=%.2f/%.2f encode=%.2f/%.2f send=%.2f/%.2f "
+         "reply_wait=%.2f/%.2f phone=%.2f/%.2f eof_to_reply=%.2f/%.2f", stage_n_,
+         p[0][0], p[0][1], p[1][0], p[1][1], p[2][0], p[2][1], p[3][0], p[3][1], p[4][0], p[4][1],
+         p[5][0], p[5][1], p[6][0], p[6][1], p[7][0], p[7][1]);
+    stage_n_ = 0;
+  }
+
+  // calib thread (not realtime): META -> desire/action_t/session, heartbeat, and the plugin's side files.
+  void mailbox_tick() {
+    bgm_mailbox::Meta m;
+    if (mailbox_.read_meta(&m)) {
+      session_.store(m.session, std::memory_order_relaxed);
+      meta_.set_model_inputs(m.action_t, m.desire_class);
+    }
+    uint64_t oldest = UINT64_MAX;
+    for (auto& a : alive_) oldest = std::min(oldest, a.load(std::memory_order_relaxed));
+    mailbox_.heartbeat(oldest);  // a capture thread stuck on the encoder stops the heartbeat
+
+    bool nav = false;
+    std::string peer;
+    {
+      std::lock_guard<std::mutex> lk(files_mtx_);
+      if (nav_pending_) std::memcpy(nav_copy_, nav_raw_, sizeof nav_copy_);
+      nav = nav_pending_;
+      nav_pending_ = false;
+      peer.swap(peer_pending_);
+    }
+    if (nav) write_file("nav.bin", nav_copy_, sizeof nav_copy_);
+    if (!peer.empty()) write_file("peer", peer.data(), peer.size());
+  }
+
+  // tmp + rename: the plugin never reads half a file
+  void write_file(const char* name, const void* data, size_t size) {
+    const std::string path = dir_ + name, tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const bool ok = fwrite(data, 1, size, f) == size;
+    if (fclose(f) == 0 && ok) rename(tmp.c_str(), path.c_str());
+  }
+#endif
 
   // ---- sender 事件（sender.mtx 锁内回调：只记账 + 推队列 + 日志，不取 state_mtx）----
   void on_uplink_event(const UplinkEventInfo& e) {
@@ -988,6 +1136,9 @@ class Bigmodeld {
     }
 
     if (sid == kRoad) {
+#ifdef BIGMODELD_MAILBOX
+      sent_.on_road_encoded(u32(om.frame_idx), u32(om.frame_id), om.hdr.t_eof);
+#endif
       // bit0 = road 实际 keyframe 位（精确）、bit1 = wide IDR 策略预测
       sender_->submit_road(om.conn_epoch, om.frame_idx, om.hdr, data, len,
                            keyframe, om.road_idr_pred, om.wide_idr_pred);
@@ -1000,9 +1151,31 @@ class Bigmodeld {
   MetaProvider meta_;
   TcpSocket sock_;
   std::unique_ptr<UplinkSender> sender_;
+#ifndef BIGMODELD_MAILBOX
   PubMaster pm_{{"bigModelReply", "navStateSP"}};  // 04 号 C：REPLY 经 msgq 转交 modeld
-  std::optional<std::string> pending_map_target_velocities_;
   Params mem_params_{"/dev/shm/params"};  // SCC-map 读的 mem Params（与 Python Params 同一路径）
+#endif
+  std::optional<std::string> pending_map_target_velocities_;
+#ifdef BIGMODELD_MAILBOX
+  bgm_mailbox::Mailbox mailbox_;
+  bgm_mailbox::SentFrames sent_;
+  bgm_mailbox::ReplyEpoch reply_epoch_{nanos_since_boot()};  // reply thread only
+  std::atomic<uint64_t> session_{0};
+  // Road/wide capture loop times (BOOTTIME ns). Only these can block forever (Venus keeping the encode buffers:
+  // pool.acquire). Writer and reply block at most for discovery + connect (~4 s), which a 5 s heartbeat must not see.
+  std::atomic<uint64_t> alive_[2];
+  std::string dir_;
+  uint8_t body_[bgm_mailbox::kBodyLen];  // reply thread only
+  std::mutex files_mtx_;                 // leaf lock: nav/peer hand-off to the calib thread
+  uint8_t nav_raw_[bgm1::kReplyWireSize], nav_copy_[bgm1::kReplyWireSize];
+  bool nav_pending_ = false;
+  uint64_t nav_ns_ = 0;
+  std::string peer_pending_;
+  static constexpr int kStageRows = 64;
+  float stage_rows_[8][kStageRows];
+  int stage_n_ = 0;
+  uint64_t stage_log_ns_ = 0;
+#endif
   std::mutex map_params_mtx_;             // 只保护 pending_map_target_velocities_（不包 I/O）
   std::map<std::string, uint64_t> mem_param_error_log_ns_;  // write_mem_param 失败日志限流（calib 线程独占）
   FrameStageLog stages_;  // C4 本机分段计时（随 REPLY 上报）
@@ -1034,7 +1207,11 @@ class Bigmodeld {
 
 void usage() {
   fprintf(stderr,
-          "usage: bigmodeld [--host HOST|auto] [--port PORT] [--bitrate BPS]\n"
+          "usage: bigmodeld [--host HOST|auto] [--port PORT] [--bitrate BPS]"
+#ifdef BIGMODELD_MAILBOX
+          " --mailbox PATH [--pin NAME]"
+#endif
+          "\n"
           "  --host 缺省读 Params \"BigmodelServerHost\"（空 = mDNS 自动发现，限 wlan0 子网）\n");
 }
 
@@ -1044,6 +1221,7 @@ int main(int argc, char* argv[]) {
   std::string host;  // --host：手动 IP / "auto"；缺省走 Params 与自动发现（06 号）
   int port = 7070;
   int bitrate = kDefaultBitrate;
+  std::string mailbox, pin;  // BIGMODELD_MAILBOX only
 
   for (int i = 1; i < argc; i++) {
     std::string arg = argv[i];
@@ -1061,12 +1239,24 @@ int main(int argc, char* argv[]) {
       port = std::atoi(need_val("--port"));
     } else if (arg == "--bitrate") {
       bitrate = std::atoi(need_val("--bitrate"));
+#ifdef BIGMODELD_MAILBOX
+    } else if (arg == "--mailbox") {
+      mailbox = need_val("--mailbox");
+    } else if (arg == "--pin") {
+      pin = need_val("--pin");
+#endif
     } else {
       fprintf(stderr, "bigmodeld: 未知参数 %s\n", arg.c_str());
       usage();
       return 2;
     }
   }
+#ifdef BIGMODELD_MAILBOX
+  if (mailbox.empty()) {
+    usage();
+    return 2;
+  }
+#endif
   if (port <= 0 || port > 65535 || bitrate <= 0) {
     usage();
     return 2;
@@ -1075,11 +1265,13 @@ int main(int argc, char* argv[]) {
   // 06 号连接目标：--host 显式给定优先（adb reverse/联调用）；否则读 Params
   // "BigmodelServerHost"（07 号设置页写）：非空 = 手动 IP，空 = 自动发现（限 wlan0 子网）。
   std::string fixed = host;
+#ifndef BIGMODELD_MAILBOX
   if (fixed.empty()) {
     Params params;
     fixed = params.get("BigmodelServerHost");
     while (!fixed.empty() && fixed.back() == '\n') fixed.pop_back();
   }
+#endif
   if (fixed == "auto") fixed.clear();
 
   std::unique_ptr<ServerLocator> loc;
@@ -1092,9 +1284,9 @@ int main(int argc, char* argv[]) {
   } else {
     // 发现范围每次现探测（Wi-Fi 断开/换网后范围跟着变）
     // mDNS first (phone on the same Wi-Fi LAN), then the default gateway (phone hotspot or USB tether)
-    loc = std::make_unique<AvahiLocator>([port](ServerEndpoint* out) {
+    loc = std::make_unique<AvahiLocator>([port, pin](ServerEndpoint* out) {
       SubnetScope s;
-      if (detect_wifi_scope(&s) && browse_avahi(out, s)) return true;
+      if (detect_wifi_scope(&s) && browse_avahi(out, s, pin)) return true;
       if (!read_default_gateway(out)) return false;
       out->port = uint16_t(port);
       return true;
@@ -1103,6 +1295,12 @@ int main(int argc, char* argv[]) {
   }
 
   Bigmodeld bg(loc.get(), bitrate);
+#ifdef BIGMODELD_MAILBOX
+  if (!bg.open_mailbox(mailbox)) {
+    LOGE("bigmodeld: cannot open mailbox %s", mailbox.c_str());
+    return 1;
+  }
+#endif
   bg.cleanup_map_params();
   std::vector<std::thread> ts;
   ts.emplace_back(&Bigmodeld::capture_thread, &bg, kRoad);

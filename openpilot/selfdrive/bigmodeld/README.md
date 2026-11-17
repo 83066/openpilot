@@ -102,6 +102,22 @@ VisionIPC 取 road（`VISION_STREAM_NARROW_ROAD`）/wide（`VISION_STREAM_WIDE_R
   Params `BigmodelServerHost`（空 = mDNS 自动发现，限 wlan0 子网）。联调用
   `--host 127.0.0.1`（`adb reverse`）、2'000'000 bps/路。
 
+## xpilot mailbox 构建（`-DBIGMODELD_MAILBOX`）
+
+xpilot 的 lean_mici 插件把本目录原样作为上行进程（xpilot `docs/design/xpilot-native-uplink-plan.md`）。
+不定义该宏时进程行为不变；定义后只换输入输出边界，取帧/warp/编码/发送/重连全是同一份代码：
+
+- 必须带 `--mailbox <ModelSource 邮箱文件>`，可选 `--pin <mDNS 实例名>`（只连这台手机，没找到仍走默认网关）。
+- desire 电平/action_t/session 来自邮箱 META（ABI 2），不读 `modelDataV2SP`。
+- REPLY 写进邮箱回复槽（`mailbox_io.{h,cpp}`，布局见 `test_mailbox.cc` 头注）；不发 `bigModelReply`/`navStateSP`，
+  不写 `NavMapTargetVelocities`、`BigmodelLinkState`，不读 `BigmodelServerHost`/`BigmodelEncoderBitrate`（码率只认 `--bitrate`）。
+  宿主会锁死的回复（找不到对应帧、全零或非有限输出）直接丢弃。
+- 邮箱 META 偏移 160 写心跳 = 两路取帧循环较旧的一次存活时间（Venus 不还编码缓冲时它们卡在 `pool.acquire`）；writer/reply 只会被发现 + 建连阻塞约 4 s，不计入。插件监督进程据此杀掉卡死的进程。
+- 信封 epoch 跟随手机：回复带 SEQ_RESET 或换了连接就加一（宿主规则：SEQ_RESET 必须新 epoch，epoch 不能为 0）。
+- 邮箱目录旁写 `nav.bin`（原始 8480 B REPLY，≤2 Hz）和 `peer`（HELLO 成功的实例名），都是 tmp + rename。
+- 每秒一行 `bigmodeld.stages`：各段 p50/p95（ms）。
+- 构建要同时带上本仓库的 `system/loggerd/encoder/{encoder,v4l_encoder}.{h,cc}`（`output_callback` 接缝 xpilot 没有）。
+
 ## 宿主测试（Mac/Linux，无设备依赖）
 
 ```sh
@@ -109,6 +125,8 @@ cd openpilot/selfdrive/bigmodeld
 clang++ -std=c++17 -O1 test_bigmodeld.cc frame_codec.cpp frame_meta.cpp \
         frame_scheduler.cpp uplink_sender.cpp server_locator.cpp \
         -o /tmp/test_bigmodeld && /tmp/test_bigmodeld
+# xpilot mailbox（邮箱布局、跨进程锁、REPLY→v2 正文、帧号/epoch 映射）
+clang++ -std=c++17 -O1 test_mailbox.cc mailbox_io.cpp frame_codec.cpp -o /tmp/test_mailbox && /tmp/test_mailbox
 # warp 查找表（需 arm64/NEON，Apple Silicon 可直接编）
 clang++ -std=c++17 -O1 test_warp_lut.cc warp_pack.cpp frame_meta.cpp frame_codec.cpp \
         -o /tmp/test_warp_lut && /tmp/test_warp_lut

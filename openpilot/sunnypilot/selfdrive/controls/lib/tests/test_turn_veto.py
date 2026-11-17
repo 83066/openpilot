@@ -53,9 +53,8 @@ class TestTurnVeto(TestCase):
     self.dh.update(self.cs, True, 1.)
     self.assertEqual(self.dh.desire, log.Desire.none)
     self.cs.steeringPressed = False
+    # A lane-change road edge (near curb) is not a junction-turn obstruction.
     self.dh.update(self.cs, True, 1., right_edge_detected=True)
-    self.assertEqual(self.dh.desire, log.Desire.none)
-    self.dh.update(self.cs, True, 1.)
     self.assertEqual(self.dh.desire, log.Desire.turnRight)
 
   def test_ch_turn_semantics_freshness_and_navigation_cancel(self):

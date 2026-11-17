@@ -46,8 +46,7 @@ class DesireHelper:
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego,
                                                active=lateral_active and not carstate.steeringPressed,
-                                               left_blocked=left_turn_blocked or left_edge_detected,
-                                               right_blocked=right_turn_blocked or right_edge_detected)
+                                               left_blocked=left_turn_blocked, right_blocked=right_turn_blocked)
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF:

@@ -41,6 +41,8 @@ OBSTACLE_REASONS = {11: "等待左侧障碍物通过", 12: "等待右侧障碍�
                     22: "左侧车辆碰撞时间受限", 24: "右侧车辆碰撞时间受限"}
 
 CONTEXT_STALE_S = 0.2
+CH_FRESH_NS = 750_000_000
+NAV_OWN_HOLD_NS = 1_000_000_000  # a navigation tap owns the blinker until it has been off this long
 LIGHTING_STALE_NS = 2_000_000_000
 LIGHTING_MESSAGE = "ID3F5VCFRONT_lighting"
 DISPLAY_MESSAGE = "UI_status2"
@@ -111,6 +113,8 @@ class TeslaCardAdapter:
     self.nav_turn = 0
     self.nav_turn_signal = TurnSignal()
     self.nav_turn_signal_pulse = False
+    self.nav_own_until = 0
+    self.nav_owned = False
     self.turn_signals = None
     self._startup_configured = False
     if params is not None:
@@ -189,6 +193,7 @@ class TeslaCardAdapter:
       # BLE wins while it signals. A fresh but blocked BLE request only blocks navigation in the opposite direction.
       if ble_sends or self.turn_signals.pulse != "none":
         self.nav_turn = 0
+        self.nav_own_until, self.nav_owned = 0, False
         if ble_sends:
           self.nav_last_tap = now_nanos
         return sends + ble_sends
@@ -203,8 +208,10 @@ class TeslaCardAdapter:
     direction = model.navLaneChange if self.sm.updated['modelDataV2SP'] and fresh else 0
     if (safe and direction in (-1, 1) and direction != ble_conflict and not self.nav_turn and
         now_nanos - self.nav_last_tap >= SPACING_NS and model.navigationActive and model.navigationModel and
-        not (cs.leftBlinker or cs.rightBlinker) and str(self.sm['modelV2'].meta.laneChangeState) == 'off'):
+        not (cs.leftBlinker or cs.rightBlinker) and str(self.sm['modelV2'].meta.laneChangeState) == 'off' and
+        self.ch_available(direction, now_nanos)):
       self.nav_turn = 6 if direction == -1 else 2
+      self.nav_own_until = now_nanos + NAV_OWN_HOLD_NS
       self.nav_pulse_until = now_nanos + 600_000_000
       self.nav_last_tap = now_nanos
       self.nav_turn_signal_pulse = False
@@ -218,8 +225,12 @@ class TeslaCardAdapter:
         self.nav_turn = 6 if turn == -1 else 2
         self.nav_pulse_until = now_nanos + 600_000_000
         self.nav_turn_signal_pulse = True
+        self.nav_own_until = now_nanos + NAV_OWN_HOLD_NS
         if self.turn_signals is not None:
           self.turn_signals.last_started_ns = now_nanos
+    if self.nav_own_until and (cs.leftBlinker or cs.rightBlinker):
+      self.nav_own_until = max(self.nav_own_until, now_nanos + NAV_OWN_HOLD_NS)
+    self.nav_owned = now_nanos < self.nav_own_until
     if ble_conflict and self.nav_turn == (6 if ble_conflict == -1 else 2):
       self.nav_turn = 0
     elif self.nav_turn_signal_pulse:
@@ -242,6 +253,11 @@ class TeslaCardAdapter:
       sends.append(CanData(0x249, bytes(data), self.VEHICLE_BUS))
       self.nav_sent_ns = self.nav_template_ns
     return sends
+
+  def ch_available(self, direction: int, now_ns: int) -> bool:
+    """Fresh CH 0x247 explicitly allows initiation on this side (-1 left, 1 right)."""
+    return (0 < self.lane_status_ns <= now_ns and now_ns - self.lane_status_ns <= CH_FRESH_NS and
+            self.lane_status in ((8, 10) if direction == -1 else (9, 10)))
 
   def service_params(self, params) -> None:
     now_ns = time.monotonic_ns()
@@ -267,7 +283,7 @@ class TeslaCardAdapter:
     if self.traffic_control_observer is None:
       return
     now = time.monotonic_ns() if now_ns is None else now_ns
-    fresh = 0 < self.lane_status_ns <= now and now - self.lane_status_ns <= 750_000_000
+    fresh = 0 < self.lane_status_ns <= now and now - self.lane_status_ns <= CH_FRESH_NS
     auto_fresh = 0 < self.auto_lane_status_ns <= now and now - self.auto_lane_status_ns <= 750_000_000
     state_sp.laneChangeDisabledChecks = (["TeslaLanePermissionCheck"] if not self.lane_permission_check else []) + [
       key for key, enabled in self.lane_obstacle_checks.items() if not enabled]
@@ -289,6 +305,9 @@ class TeslaCardAdapter:
         reason = f"0x247 可用状态={self.lane_status}：{LANE_STATE_REASONS.get(self.lane_status, '未定义状态')}"
         explicit_block = self.lane_status not in LANE_STATE_NOT_BLOCKING
         (reasons if self.lane_permission_check and explicit_block else ignored).insert(0, reason)
+      # A navigation-triggered signal never relies on missing CH data: it needs an explicit, fresh availability.
+      if self.nav_owned and not self.ch_available(-1 if side == "Left" else 1, now):
+        reasons.append("导航变道：0x247 未确认该侧可用")
       setattr(state_sp, f"laneChange{side}Allowed", not reasons)
       setattr(state_sp, f"laneChange{side}BlockReasons", reasons)
       setattr(state_sp, f"laneChange{side}IgnoredReasons", ignored)

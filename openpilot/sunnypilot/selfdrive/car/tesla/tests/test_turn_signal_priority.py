@@ -29,6 +29,7 @@ class TestTurnSignalPriority(TestCase):
     self.adapter.nav_template, self.adapter.nav_template_ns = stock(), BASE
     self.adapter.turn_signals = controller()
     self.adapter.turn_signals.observe_intent("none", BASE, PEER, True)
+    self.adapter.lane_status, self.adapter.lane_status_ns = 10, BASE  # fresh CH 0x247: both sides available
     self.cs = SimpleNamespace(canValid=True, vEgo=25., leftBlinker=False, rightBlinker=False,
                               leftBlindspot=False, rightBlindspot=False, steeringPressed=False,
                               gasPressed=False, brakePressed=False)
@@ -130,3 +131,35 @@ class TestTurnSignalPriority(TestCase):
     self.sm.valid["bleTurnIntent"] = False
     self.adapter.update_context()
     self.assertFalse(self.adapter.turn_signals.armed)
+
+  def test_navigation_tap_needs_fresh_explicit_ch_availability(self):
+    for status, stamp in ((10, 0), (10, BASE - 800_000_000), (8, BASE), (0, BASE), (4, BASE), (1, BASE)):
+      with self.subTest(status=status, stamp=stamp):
+        self.setUp()
+        self.adapter.lane_status, self.adapter.lane_status_ns = status, stamp
+        self.assertEqual(self.send(), [])
+    self.setUp()
+    self.adapter.lane_status = 9  # right only
+    self.assertEqual(self.send()[0].dat[2] & 15, 2)
+
+  def test_navigation_signal_lane_change_needs_fresh_ble_ch(self):
+    state = messaging.new_message("carStateSP").carStateSP
+    self.assertEqual(len(self.send()), 1)
+    self.adapter.lane_status_ns = 0  # BLE CH data lost after the tap
+    self.adapter.publish_state(state, BASE + 10_000_000)
+    self.assertFalse(state.laneChangeRightAllowed)
+    self.assertFalse(state.laneChangeLeftAllowed)
+    self.assertTrue(state.laneChangeRightBlockReasons)
+    self.cs.rightBlinker = True  # navigation blinker flashing: still a navigation lane change
+    self.send(BASE + 2_000_000_000)
+    self.adapter.publish_state(state, BASE + 2_000_000_000)
+    self.assertFalse(state.laneChangeRightAllowed)
+    self.adapter.lane_status, self.adapter.lane_status_ns = 10, BASE + 2_000_000_000
+    self.adapter.publish_state(state, BASE + 2_100_000_000)
+    self.assertTrue(state.laneChangeRightAllowed)
+    self.cs.rightBlinker = False
+    self.send(BASE + 3_000_000_000)
+    self.send(BASE + 4_100_000_000)  # blinker off for > 1 s: navigation no longer owns it
+    self.adapter.lane_status_ns = 0
+    self.adapter.publish_state(state, BASE + 4_100_000_000)
+    self.assertTrue(state.laneChangeRightAllowed)  # driver-initiated rule: missing CH data does not block

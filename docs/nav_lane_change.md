@@ -15,18 +15,24 @@ spent) until the blindspot clears.
 Navigation turn signal (xpilot `TurnSignal`): with `NavLaneChange` on, when the
 phone's `navStateSP` (fresh within 500 ms, location and route valid, not
 rerouting) has a turn (Valhalla 10–15) within 80 m and the car is below
-20 mph − 3 km/h, the adapter taps the stalk once per approach. It does not use
+20 mph − 3 km/h, the adapter taps the stalk once per approach. It never taps
+while stopped (below 1 km/h); a stop holds the tap without spending or re-arming it. It does not use
 the model, lateral control or driver-input gates; it needs openpilot engaged
 (Panda only accepts the clone while controls are allowed) and is skipped when a
 blinker is already on.
 
 The Tesla adapter requires lateral control, valid CAN, no steering/gas/brake
 intervention, fresh model intent (200 ms), no existing blinker or lane change,
-and a fresh neutral vehicle-bus stalk template (300 ms). The pulse lasts at
+a fresh neutral vehicle-bus stalk template (300 ms), and a fresh (750 ms) CH
+`0x247.DAS_laneChangeState` that explicitly allows the requested side (8/9/10). The pulse lasts at
 most 600 ms. BLE wins while it is signalling; a fresh (2 s) BLE request that is
 blocked only blocks navigation signalling in the opposite direction (and ends
 such a pulse), never the same direction. Actual vehicle blinker feedback
-starts the existing SP lane-change state machine.
+starts the existing SP lane-change state machine. While a navigation tap (model
+or turn signal) owns the blinker — from the tap until the blinker has been off
+for 1 s; a BLE signal ends ownership — the lane change also needs that explicit
+fresh CH availability: missing/expired data or states 0/4 block it (“导航变道：0x247
+未确认该侧可用”), regardless of the `TeslaLanePermissionCheck` switch.
 
 ## CH availability gate
 

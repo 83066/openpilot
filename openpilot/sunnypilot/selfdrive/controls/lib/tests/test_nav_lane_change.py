@@ -73,6 +73,8 @@ def test_tesla_stalk_pulse():
   a.nav_last_tap = -8_000_000_000
   a.nav_turn = 0
   a.nav_turn_signal_pulse = False
+  a.nav_own_until, a.nav_owned = 0, False
+  a.lane_status, a.lane_status_ns = 10, 1_000_000_000
   a.turn_signals = None
   a.traffic_control_observer = a.lighting_parser = None
   cs = SimpleNamespace(canValid=True, vEgo=2., steeringPressed=False, gasPressed=False, brakePressed=False,
@@ -96,6 +98,7 @@ def test_tesla_stalk_pulse():
   assert a.control_sends(cs, cc, 1_700_000_000) == []
   a.sm.updated['modelDataV2SP'] = True
   a.sm.logMonoTime['modelDataV2SP'] = 10_000_000_000
+  a.lane_status_ns = 10_000_000_000
   a.observe_can([(10_000_000_000, [(0x249, idle, 1)])])
   assert len(a.control_sends(cs, cc, 10_000_000_000)) == 1
   a.sm.updated['modelDataV2SP'] = False
@@ -146,7 +149,11 @@ def test_turn_signal():
   assert t.update(nav_state(), 5., False) == 0  # once per approach
   assert t.update(nav_state(distance=0xFFFFFFFF), 5., False) == 0  # re-arms
   assert t.update(nav_state(maneuver=10), 5., True) == 0  # blinker already on
-  assert t.update(nav_state(maneuver=10), 0., False) == RIGHT
+  assert t.update(nav_state(maneuver=10), 0., False) == 0  # stopped: never signal
+  assert t.update(nav_state(maneuver=10), 0.1, False) == 0  # standstill noise
+  assert t.update(nav_state(maneuver=10), 1., False) == RIGHT  # not spent while stopped
+  assert t.update(nav_state(maneuver=10), 0., False) == 0  # stop-and-go inside the zone: no second tap
+  assert t.update(nav_state(maneuver=10), 1., False) == 0
   for gate in ({'maneuver': 9}, {'location': False}, {'route': False}, {'rerouting': True}, {'has_state': False},
                {'distance': 0}):
     t = TurnSignal()

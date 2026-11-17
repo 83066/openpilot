@@ -6,6 +6,7 @@ INTENT_HOLD_NS = 1_000_000_000
 SPACING_NS = 8_000_000_000
 MIN_SPEED = 30 / 3.6  # model lane-change requests only from 30 km/h (xpilot nav_lane_change)
 TURN_MAX_SPEED = 20 * 0.44704 - 3 / 3.6  # below SP's 20 mph lane-change floor with margin: the blinker only signals the turn
+TURN_MIN_SPEED = 1 / 3.6  # stopped (vEgo filter noise included): never signal
 TURN_DISTANCE_M = 80  # ponytail: fixed xpilot default (XpNavTurnSignalDistance); add a param if it needs tuning
 TURN_RIGHT, TURN_LEFT = (10, 11, 12), (13, 14, 15)  # Valhalla: right/sharp right/U-turn right, U-turn/sharp left/left
 
@@ -56,13 +57,13 @@ class TurnSignal:
     """nav: navStateSP. blocked: direction held back (a BLE request for the other side); it is not spent."""
     want = 0
     if (nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and
-        0 < nav.navState.distanceToManeuverM <= TURN_DISTANCE_M and 0 <= v_ego < TURN_MAX_SPEED):
+        0 < nav.navState.distanceToManeuverM <= TURN_DISTANCE_M and v_ego < TURN_MAX_SPEED):
       maneuver = nav.navState.maneuverType
       want = LEFT if maneuver in TURN_LEFT else RIGHT if maneuver in TURN_RIGHT else 0
     if not want:
       self.fired = False
       return 0
-    if self.fired or blinker_on or want == blocked:
+    if self.fired or blinker_on or want == blocked or v_ego < TURN_MIN_SPEED:  # stopped: held, not spent or re-armed
       return 0
     self.fired = True
     return want

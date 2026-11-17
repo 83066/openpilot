@@ -11,7 +11,7 @@ from typing import Any
 from opendbc.car.can_definitions import CanData
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, PEER_PARAM, TeslaBleTurnSignals
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import SPACING_NS, TurnSignal
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import SPACING_NS, TURN_LEFT, TURN_RIGHT, TurnSignal
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ambient_lighting import AmbientLightingController
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import snapshot_as_dict
@@ -297,6 +297,16 @@ class TeslaCardAdapter:
         key = "TeslaLaneSideCheck" if self.auto_lane_status in (11, 12) else "TeslaLaneFrontCheck" if self.auto_lane_status in (13, 14) else "TeslaLaneTtcCheck"
         (reasons if self.lane_obstacle_checks[key] else ignored).append(f"0x399 变道状态={self.auto_lane_status}：{OBSTACLE_REASONS[self.auto_lane_status]}")
       setattr(state_sp, f"laneChange{side}Obstacle", bool(reasons))
+      # Junction turns use physical obstruction states, not lane-change speed/line/AP requirements.
+      turn_blocked = ((fresh and self.lane_status in (14, 36, 29 if side == "Left" else 30)) or
+                      (auto_fresh and self.auto_lane_status in obstacles))
+      if self.nav_owned and self.nav_turn_signal_pulse:
+        nav = self.sm["navStateSP"]
+        turn_blocked |= not (self.sm.valid["navStateSP"] and
+                             0 <= now - self.sm.logMonoTime["navStateSP"] <= 500_000_000 and
+                             nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and
+                             nav.navState.maneuverType in (TURN_LEFT if side == "Left" else TURN_RIGHT))
+      setattr(state_sp, f"laneTurn{side}Blocked", turn_blocked)
       # Only an explicit, fresh CH 0x247 status blocks. Missing/expired data and states 0/4 (feature off /
       # stock AP inactive, normal while openpilot steers) stay visible as skipped but never block.
       if not fresh:

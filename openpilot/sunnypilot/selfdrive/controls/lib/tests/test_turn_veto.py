@@ -1,0 +1,100 @@
+from types import SimpleNamespace as S
+from unittest import TestCase
+from unittest.mock import patch
+
+from openpilot.cereal import messaging, log
+from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
+
+
+class TestTurnVeto(TestCase):
+  def setUp(self):
+    with patch("openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change.Params") as params:
+      params.return_value.get.return_value = 0
+      params.return_value.get_bool.return_value = False
+      self.dh = DesireHelper()
+    self.dh.alc.update_params = lambda: None
+    self.dh.lane_turn_controller.update_params = lambda: None
+    self.dh.lane_turn_controller.enabled = True
+    self.dh.lane_turn_controller.lane_turn_value = 8.5
+    self.cs = S(vEgo=5., leftBlinker=True, rightBlinker=False, leftBlindspot=False,
+                rightBlindspot=False, steeringPressed=False, steeringTorque=0., brakePressed=False)
+
+  def test_veto_delays_current_signal_without_changing_it(self):
+    self.dh.update(self.cs, True, 1., left_turn_blocked=True)
+    self.assertEqual(self.dh.desire, log.Desire.none)
+    self.assertTrue(self.cs.leftBlinker)
+    self.dh.update(self.cs, True, 1., right_turn_blocked=True)
+    self.assertEqual(self.dh.desire, log.Desire.turnLeft)
+    self.dh.lane_turn_controller.enabled = False
+    self.dh.update(self.cs, True, 1.)
+    self.dh.lane_turn_controller.enabled = True
+    self.dh.update(self.cs, True, 1., left_turn_blocked=True)
+    self.assertEqual(self.dh.desire, log.Desire.none)
+    self.dh.update(self.cs, True, 1.)
+    # A later CH veto cannot withdraw an already issued turn; real BSM still can.
+    self.dh.update(self.cs, True, 1., left_turn_blocked=True)
+    self.assertEqual(self.dh.desire, log.Desire.turnLeft)
+    self.cs.leftBlindspot = True
+    self.dh.update(self.cs, True, 1.)
+    self.assertEqual(self.dh.desire, log.Desire.none)
+
+  def test_no_cached_request_after_cancel_direction_change_or_takeover(self):
+    self.dh.update(self.cs, True, 1., left_turn_blocked=True)
+    self.cs.leftBlinker = False
+    self.dh.update(self.cs, True, 1.)
+    self.assertEqual(self.dh.desire, log.Desire.none)
+    self.cs.rightBlinker = True
+    self.dh.update(self.cs, True, 1., right_turn_blocked=True)
+    self.assertEqual(self.dh.desire, log.Desire.none)
+    self.dh.update(self.cs, False, 1.)
+    self.assertEqual(self.dh.desire, log.Desire.none)
+    self.cs.steeringPressed = True
+    self.dh.update(self.cs, True, 1.)
+    self.assertEqual(self.dh.desire, log.Desire.none)
+    self.cs.steeringPressed = False
+    self.dh.update(self.cs, True, 1., right_edge_detected=True)
+    self.assertEqual(self.dh.desire, log.Desire.none)
+    self.dh.update(self.cs, True, 1.)
+    self.assertEqual(self.dh.desire, log.Desire.turnRight)
+
+  def test_ch_turn_semantics_freshness_and_navigation_cancel(self):
+    adapter = TeslaCardAdapter('tesla', S(CS=None), {})
+    state = messaging.new_message('carStateSP').carStateSP
+    adapter.lane_status_ns = 1_000_000_000
+    for status in range(64):
+      adapter.lane_status = status
+      adapter.publish_state(state, 1_000_000_001)
+      self.assertEqual(state.laneTurnLeftBlocked, status in (14, 29, 36), status)
+      self.assertEqual(state.laneTurnRightBlocked, status in (14, 30, 36), status)
+    adapter.lane_status = 2
+    adapter.request_status = 20  # Slow adjacent-lane target is a lane-change condition.
+    adapter.auto_lane_status_ns = 1_000_000_000
+    for status in (0, 11, 12, 13, 14, 22, 24):
+      adapter.auto_lane_status = status
+      adapter.publish_state(state, 1_000_000_001)
+      self.assertEqual(state.laneTurnLeftBlocked, status in (11, 13, 22))
+      self.assertEqual(state.laneTurnRightBlocked, status in (12, 14, 24))
+    adapter.auto_lane_status_ns = 0
+    adapter.lane_status = 29
+    adapter.publish_state(state, 1_750_000_001)
+    self.assertFalse(state.laneTurnLeftBlocked)
+    adapter.publish_state(state, 999_999_999)
+    self.assertFalse(state.laneTurnLeftBlocked)
+    nav = messaging.new_message('navStateSP').navStateSP
+    sm = S(valid={'navStateSP': True}, logMonoTime={'navStateSP': 1_000_000_000})
+    class SM(dict):
+      valid = sm.valid
+      logMonoTime = sm.logMonoTime
+    adapter.sm = SM(navStateSP=nav)
+    adapter.nav_owned = True
+    adapter.nav_turn_signal_pulse = True
+    adapter.publish_state(state, 1_000_000_001)
+    self.assertTrue(state.laneTurnLeftBlocked)
+    self.assertTrue(state.laneTurnRightBlocked)
+    nav.phoneLocationOk = nav.routeOk = nav.hasNavState = True
+    nav.navState.maneuverType = 15
+    adapter.lane_status = 2  # Low speed / missing lanes / inactive stock AP are normal at junctions.
+    adapter.publish_state(state, 1_000_000_001)
+    self.assertFalse(state.laneTurnLeftBlocked)
+    self.assertTrue(state.laneTurnRightBlocked)

@@ -102,3 +102,15 @@ The panel consumes card's published reasons rather than re-decoding raw BLE fram
 “报文检查通过” describes only these checks; SP mode, delay, road-edge and other
 conditions may still prevent a lane change. The panel does not imply permission
 to drive or that these reverse-engineered states have been validated on-road.
+
+### 低速转弯意图
+
+自动打灯仍保留。`carStateSP.laneTurnLeftBlocked/RightBlocked` 只用于延后新的同侧转弯意图：
+新鲜 CH 0x247 的 29/30（对应侧受阻）、14/36（盲区禁止），以及 0x399 的
+11/12、13/14、22/24（对应侧/前方障碍、碰撞时间限制）。仅用于变道的速度、车道线、
+原车 AP 状态、相邻车道目标车过慢和单侧变道可用状态不直接禁止路口转弯。
+CH 超过 750 ms 后不保留旧 veto；carStateSP 本身无效时不启动 Tesla 转弯意图。
+导航拥有的低速信号灯还要求当前导航新鲜、路线有效且方向一致，取消或改向不会缓存待发转弯。
+实际道路边缘阻止启动，盲区持续检查；灯灭、双闪、速度不满足、横向退出或驾驶员转向接管会清除意图。
+同侧意图一旦发给模型，后来的 CH/边缘 veto 不突然撤回它，避免轨迹跳变；这不构成不压线保证。
+新增 cereal 字段后，安装时须重新生成/构建相关消息绑定，不能只替换 Python 文件。

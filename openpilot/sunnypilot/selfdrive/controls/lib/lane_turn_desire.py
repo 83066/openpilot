@@ -33,12 +33,21 @@ class LaneTurnController:
       self.read_params()
     self.param_read_counter += 1
 
-  def update_lane_turn(self, blindspot_left: bool, blindspot_right: bool, left_blinker: bool, right_blinker: bool, v_ego: float) -> None:
-    if left_blinker and not right_blinker and v_ego < self.lane_turn_value and not blindspot_left:
+  def update_lane_turn(self, blindspot_left: bool, blindspot_right: bool, left_blinker: bool, right_blinker: bool, v_ego: float,
+                       *, active=True, left_blocked=False, right_blocked=False) -> None:
+    previous = self.turn_direction
+    if not active or not self.enabled:
+      self.turn_direction = TurnDirection.none
+    elif left_blinker and not right_blinker and v_ego < self.lane_turn_value and not blindspot_left:
       self.turn_direction = TurnDirection.turnLeft
     elif right_blinker and not left_blinker and v_ego < self.lane_turn_value and not blindspot_right:
       self.turn_direction = TurnDirection.turnRight
     else:
+      self.turn_direction = TurnDirection.none
+
+    # Veto initiation only: withdrawing a turn already sent to the model creates a path discontinuity.
+    if ((self.turn_direction == TurnDirection.turnLeft and left_blocked) or
+        (self.turn_direction == TurnDirection.turnRight and right_blocked)) and self.turn_direction != previous:
       self.turn_direction = TurnDirection.none
 
   def get_turn_direction(self):

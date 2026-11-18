@@ -518,14 +518,16 @@ def main(demo=False):
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
-      small_blendful = partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled)
+      # Blendful (SP #2073) is stateful: one update per frame, on the source that drives the action (phone once w >= 0.5)
+      def blendful_for(output):
+        return partial(blendful.update, output, v_ego, blendful_active, enabled=blendful_enabled) if (blender.w >= .5) != (output is model_output) else None
       frame = select_frame(
         model_output, latch=latch, enabled=phone_enabled, run_count=run_count,
         timestamp_eof=meta_main.timestamp_eof, deadline_after_eof_ms=BIG_REPLY_DEADLINE_MS,
         warmup_frames=BIG_WARMUP_FRAMES, current_time_ns=nanos_since_boot, blender=blender,
         action_for=lambda output, lat_t, long_t: (
-          model.get_action_from_model(output, prev_action, lat_t, long_t, v_ego, small_blendful) if output is model_output else
-          stock_action_from_model(output, prev_action, *phone_action_t, v_ego)),
+          model.get_action_from_model(output, prev_action, lat_t, long_t, v_ego, blendful_for(output)) if output is model_output else
+          stock_action_from_model(output, prev_action, *phone_action_t, v_ego, blendful_for(output))),
         action_t=(lat_action_t, long_action_t))
       model_output = frame.model_output
       action = log.ModelDataV2.Action(desiredCurvature=float(frame.desired_curvature),

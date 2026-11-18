@@ -353,7 +353,7 @@ def test_modeld_c3_wiring_source():
   assert "select_frame(" in src
   assert "BigReplyLatch(SubMaster([\"bigModelReply\"]), warmup_replies=BIG_WARMUP_FRAMES)" in src
   assert "frame_delay = DT_MDL #" in src
-  assert "stock_action_from_model(output, prev_action, *phone_action_t, v_ego)" in src
+  assert "stock_action_from_model(output, prev_action, *phone_action_t, v_ego, blendful_for(output))" in src
   assert "sp.bigActionT = list(phone_action_t)" in src
   assert "camera_to_model_ms = ms_since_eof(meta_main.timestamp_eof)" in src
   assert "sp.bigSource = frame.source" in src and "sp.bigDeadlineMs = frame.deadline_ms" in src

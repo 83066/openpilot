@@ -4,9 +4,7 @@
 # slices = MODEL_ABI §5 原始输出布局，裁掉 hidden_state/pad（状态在推理服务器，见 research 02）。
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
-from statistics import median
 from typing import NamedTuple
 
 import numpy as np
@@ -54,23 +52,6 @@ def parse_big_outputs(raw: np.ndarray) -> dict[str, np.ndarray]:
   assert raw.shape == (BIG_OUTPUT_LEN,), f"bad big outputs shape {raw.shape}"
   outs = {k: raw[v][np.newaxis] for k, v in BIG_OUTPUT_SLICES.items()}
   return Parser().parse_outputs(outs)
-
-
-class FrameDelayEstimator:
-  """frame_delay：最近约 100 帧「timestamp_eof → modelV2 发布」的滑动中位（ms），限幅 [10, 100]，初值 50。
-
-  上游 action_t = lat_delay + frame_delay + action_delay 里 frame_delay 是常量 DT_MDL（"50 ms on average"）；
-  我们逐帧等 REPLY、兜底帧发布更晚，改按实测自适应。与 cameraToModelMs（收帧延迟）、bigLatencyMs（REPLY 往返）是不同量。
-  """
-  def __init__(self, window: int = 100, lo: float = 10., hi: float = 100., init: float = 50.):
-    self._samples: deque[float] = deque(maxlen=window)
-    self._lo, self._hi = lo, hi
-    self.value = init
-
-  def update(self, eof_to_publish_ms: float) -> float:
-    self._samples.append(eof_to_publish_ms)
-    self.value = float(min(max(median(self._samples), self._lo), self._hi))
-    return self.value
 
 
 class SourceBlender:

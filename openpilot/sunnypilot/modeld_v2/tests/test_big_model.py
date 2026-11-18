@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from openpilot.sunnypilot.modeld_v2.big_model import (BIG_OUTPUT_SLICES, parse_big_outputs, FrameDelayEstimator,
+from openpilot.sunnypilot.modeld_v2.big_model import (BIG_OUTPUT_SLICES, parse_big_outputs,
                                                   SourceBlender, BigReplyLatch, nanos_since_boot, select_frame)
 
 
@@ -76,22 +76,6 @@ def test_parse_big_outputs():
   np.testing.assert_allclose(outs['action_stds'][0], [1.0, 2.0], rtol=1e-6)
   np.testing.assert_allclose(outs['desire_state'], 1. / 8.)   # softmax(0)
   np.testing.assert_allclose(outs['meta'], 0.5)                # sigmoid(0)
-
-
-def test_frame_delay_estimator():
-  # eof→发布的滑动中位（ms）：初值一帧 50 ms（上游 frame_delay = DT_MDL 的常量假设），限幅 [10, 100]
-  est = FrameDelayEstimator()
-  assert est.value == 50.                 # 初值
-  assert est.update(150.) == 100.         # 中位 150 → 限幅上
-  est2 = FrameDelayEstimator()
-  assert est2.update(1.) == 10.           # 中位 1 → 限幅下
-  est3 = FrameDelayEstimator()
-  for v in (20., 21., 22.):
-    got = est3.update(v)
-  assert got == 21.                       # 滑动中位
-  for v in (30.,) * 100:
-    est3.update(v)                        # 窗口 100 帧滑出旧样本
-  assert est3.value == 30.
 
 
 def test_source_blender_passthrough():
@@ -368,8 +352,9 @@ def test_modeld_c3_wiring_source():
   assert "deadline_after_eof_ms=BIG_REPLY_DEADLINE_MS" in src
   assert "select_frame(" in src
   assert "BigReplyLatch(SubMaster([\"bigModelReply\"]), warmup_replies=BIG_WARMUP_FRAMES)" in src
-  assert "frame_delay = frame_delay_estimator.value / 1e3 if phone_enabled else DT_MDL" in src
-  assert "if frame.deadline_ms > 0:" in src
+  assert "frame_delay = DT_MDL #" in src
+  assert "stock_action_from_model(output, prev_action, *phone_action_t, v_ego)" in src
+  assert "sp.bigActionT = list(phone_action_t)" in src
   assert "camera_to_model_ms = ms_since_eof(meta_main.timestamp_eof)" in src
   assert "sp.bigSource = frame.source" in src and "sp.bigDeadlineMs = frame.deadline_ms" in src
   assert "modelV2.big = model.chestnut or frame.big_output is not None" in src

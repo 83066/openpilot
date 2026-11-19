@@ -45,7 +45,7 @@ class DesireHelper:
     # Lane turn controller update
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego,
-                                               active=lateral_active and not carstate.steeringPressed,
+                                               active=lateral_active, steering_pressed=carstate.steeringPressed,
                                                left_blocked=left_turn_blocked, right_blocked=right_turn_blocked)
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 

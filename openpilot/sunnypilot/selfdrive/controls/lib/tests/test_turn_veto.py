@@ -57,6 +57,22 @@ class TestTurnVeto(TestCase):
     self.dh.update(self.cs, True, 1., right_edge_detected=True)
     self.assertEqual(self.dh.desire, log.Desire.turnRight)
 
+  def test_cancelled_turn_does_not_reissue_on_steering_release(self):
+    self.dh.update(self.cs, True, 1.)
+    self.assertEqual(self.dh.desire, log.Desire.turnLeft)
+
+    for steering_pressed in (True, False, True, False):
+      self.cs.steeringPressed = steering_pressed
+      self.dh.update(self.cs, True, 1.)
+      self.assertEqual(self.dh.desire, log.Desire.none)
+      self.assertTrue(self.cs.leftBlinker)
+
+    self.cs.leftBlinker = False
+    self.dh.update(self.cs, True, 1.)
+    self.cs.leftBlinker = True
+    self.dh.update(self.cs, True, 1.)
+    self.assertEqual(self.dh.desire, log.Desire.turnLeft)
+
   def test_ch_turn_semantics_freshness_and_navigation_cancel(self):
     adapter = TeslaCardAdapter('tesla', S(CS=None), {})
     state = messaging.new_message('carStateSP').carStateSP

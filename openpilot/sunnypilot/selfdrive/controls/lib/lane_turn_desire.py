@@ -18,6 +18,7 @@ class LaneTurnController:
   def __init__(self, desire_helper):
     self.DH = desire_helper
     self.turn_direction = TurnDirection.none
+    self.overridden_turn = TurnDirection.none
     self.params = Params()
     self.lane_turn_value = float(self.params.get("LaneTurnValue", return_default=True)) * CV.MPH_TO_MS
     self.param_read_counter = 0
@@ -34,13 +35,20 @@ class LaneTurnController:
     self.param_read_counter += 1
 
   def update_lane_turn(self, blindspot_left: bool, blindspot_right: bool, left_blinker: bool, right_blinker: bool, v_ego: float,
-                       *, active=True, left_blocked=False, right_blocked=False) -> None:
+                       *, active=True, steering_pressed=False, left_blocked=False, right_blocked=False) -> None:
     previous = self.turn_direction
-    if not active or not self.enabled:
+    signal = TurnDirection.none if left_blinker == right_blinker else (TurnDirection.turnLeft if left_blinker else TurnDirection.turnRight)
+    # Releasing the wheel must not send a new turn pulse for an already cancelled signal.
+    if steering_pressed and previous == signal:
+      self.overridden_turn = signal
+    elif signal != self.overridden_turn:
+      self.overridden_turn = TurnDirection.none
+
+    if not active or steering_pressed or not self.enabled or signal == self.overridden_turn:
       self.turn_direction = TurnDirection.none
-    elif left_blinker and not right_blinker and v_ego < self.lane_turn_value and not blindspot_left:
+    elif signal == TurnDirection.turnLeft and v_ego < self.lane_turn_value and not blindspot_left:
       self.turn_direction = TurnDirection.turnLeft
-    elif right_blinker and not left_blinker and v_ego < self.lane_turn_value and not blindspot_right:
+    elif signal == TurnDirection.turnRight and v_ego < self.lane_turn_value and not blindspot_right:
       self.turn_direction = TurnDirection.turnRight
     else:
       self.turn_direction = TurnDirection.none

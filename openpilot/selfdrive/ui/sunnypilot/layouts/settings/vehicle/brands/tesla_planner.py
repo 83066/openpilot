@@ -128,14 +128,14 @@ class TeslaPlannerSettingsLayout(Widget):
     custom = not self.tuning_error and int(ui_state.params.get("MpcTuningProfile", return_default=True)) == 2
     self.profile.action_item.set_enabled(not self.tuning_error)
     self.status_description = self.tuning_error or tuning_notice(self._backend())
-    self.status.set_title(tr("配置无效，原值已保留") if self.tuning_error else tr("Official部分参数为近似调节"))
+    self.status.set_title(tr("Invalid Configuration. Previous Values Kept.") if self.tuning_error else tr("Some Official Planner Settings Are Approximate"))
     self.status.set_description(self.status_description)
     self.status.show_description(True)
     self.status.set_visible(bool(self.status_description))
     self.tn_accel_enabled.set_visible(tn)
     self.tn_accel_profile.set_visible(tn and ui_state.params.get_bool("AccelPersonalityEnabled"))
     for (field, _, title, _), option in zip(TUNING_ITEMS, self.options, strict=True):
-      option.set_title(tr(title) + (tr("（近似）") if field in self._backend().approximate_tuning_fields else ""))
+      option.set_title(tr(title) + (tr(" (approximate)") if field in self._backend().approximate_tuning_fields else ""))
       option.set_visible(not self.tuning_error)
       option.action_item.set_enabled(custom)
 

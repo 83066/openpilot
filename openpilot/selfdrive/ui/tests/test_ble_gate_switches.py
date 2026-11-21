@@ -33,9 +33,9 @@ def test_each_obstacle_switch_both_sides():
 
 def test_ignored_reason_is_visible_and_font_does_not_shrink():
   state = messaging.new_message('carStateSP').carStateSP
-  state.laneChangeLeftIgnoredReasons = ['0x399 变道状态=13：等待左前方障碍物通过']
+  state.laneChangeLeftIgnoredReasons = ['0x399 lane change status=13: Waiting for left-front obstacle to clear']
   cs = SimpleNamespace(leftBlindspot=False, rightBlindspot=False)
-  assert '已跳过' in '\n'.join(hud.lane_change_lines(cs, state, True))
+  assert 'Left: Skipped' in '\n'.join(hud.lane_change_lines(cs, state, True))
   sm = {'carState': cs, 'carStateSP': state}
   class SM(dict):
     recv_frame = {'carStateSP': 1}

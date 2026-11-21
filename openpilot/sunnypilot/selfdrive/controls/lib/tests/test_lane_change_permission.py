@@ -42,7 +42,7 @@ class TestLanePermission(OpenpilotTestCase):
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
     adapter.publish_state(state, STAMP + 750_000_101)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-    assert not state.laneChangeLeftBlockReasons and '0x247 数据过期' in state.laneChangeLeftIgnoredReasons[0]
+    assert not state.laneChangeLeftBlockReasons and '0x247 data is stale' in state.laneChangeLeftIgnoredReasons[0]
     adapter.publish_state(state, STAMP - 1)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     intent.sourceAddress = 'wrong-peer'
@@ -62,7 +62,7 @@ class TestLanePermission(OpenpilotTestCase):
     adapter.lane_permission_check = False
     adapter.publish_state(state, STAMP + 101)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-    assert '0x247 可用状态=1' in state.laneChangeLeftIgnoredReasons[0]
+    assert '0x247 availability=1' in state.laneChangeLeftIgnoredReasons[0]
 
   def test_permission_only_starts_maneuver_and_bsm_still_rechecks(self):
     for left in (True, False):
@@ -97,4 +97,4 @@ class TestLanePermission(OpenpilotTestCase):
     # Without CH data nothing explicit blocks; party-bus 0x39B is never used as the 0x247 source.
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     assert not state.laneChangeLeftBlockReasons and not state.laneChangeRightBlockReasons
-    assert state.laneChangeLeftIgnoredReasons[0] == '0x247 未收到有效数据'
+    assert state.laneChangeLeftIgnoredReasons[0] == '0x247 no valid data received'

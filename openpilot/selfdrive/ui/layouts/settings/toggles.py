@@ -56,8 +56,8 @@ class TogglesLayout(Widget):
         False,
       ),
       "DriverMonitoringEnabled": (
-        lambda: tr("DM 驾驶员监控"),
-        tr_noop("开启驾驶员监控。关闭后不启动 DM 进程。只能停车时修改，下次驾驶生效。"),
+        lambda: tr("Driver Monitoring"),
+        tr_noop("Monitor the driver. When disabled, the driver monitoring process does not run. Change while parked. Takes effect on the next drive."),
         "monitoring.png",
         False,
       ),

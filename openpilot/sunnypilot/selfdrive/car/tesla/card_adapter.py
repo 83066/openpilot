@@ -23,22 +23,22 @@ from openpilot.sunnypilot.selfdrive.traffic_control.tesla_observer import (
 
 
 LANE_STATE_REASONS = {
-  0: "功能禁用", 1: "道路不适用", 2: "车速不满足", 3: "无车道线", 4: "原车未激活",
-  5: "岔路模式", 6: "超声波未就绪", 7: "模式无效", 8: "仅左侧可用", 9: "仅右侧可用",
-  10: "双侧可用", 11: "原车失活中止", 12: "转向灯原因中止", 13: "超时中止",
-  14: "盲区占用中止", 15: "模式无效中止", 16: "车道线类型中止", 17: "岔路可用中止",
-  18: "视觉定位丢失", 19: "ACC/自动转向激活中止", 20: "转向灯确认超时",
-  21: "行为无效中止", 22: "低于最低速度中止", 23: "行为变化中止", 24: "变道进度误差过大",
-  25: "变道确认超时", 26: "确认前请求变道", 27: "正在左变道", 28: "正在右变道",
-  29: "左侧受阻", 30: "右侧受阻", 31: "导流区中止", 32: "施工中止", 33: "收费站中止",
-  34: "急弯中止", 35: "天气原因中止", 36: "盲区限制", 37: "未握方向盘中止",
-  38: "无后方目标", 39: "源/目标车道合并", 40: "暂缓中止", 41: "转向灯锁存限制",
-  42: "Autopilot 正在中止", 43: "目标车道不稳定", 63: "未知状态",
+  0: "Feature disabled", 1: "Road not suitable", 2: "Vehicle speed out of range", 3: "No lane markings", 4: "Stock Autopilot inactive",
+  5: "Fork mode", 6: "Ultrasonic sensors not ready", 7: "Invalid mode", 8: "Only left lane change available", 9: "Only right lane change available",
+  10: "Both lane changes available", 11: "Canceled: stock Autopilot inactive", 12: "Canceled: turn signal", 13: "Canceled: timeout",
+  14: "Canceled: blind spot occupied", 15: "Canceled: invalid mode", 16: "Canceled: lane marking type", 17: "Canceled: fork available",
+  18: "Visual localization lost", 19: "Canceled: ACC or Autosteer activation", 20: "Turn signal confirmation timed out",
+  21: "Canceled: invalid behavior", 22: "Canceled: below minimum speed", 23: "Canceled: behavior changed", 24: "Lane change progress error too large",
+  25: "Lane change confirmation timed out", 26: "Lane change requested before confirmation", 27: "Changing lanes left", 28: "Changing lanes right",
+  29: "Left side blocked", 30: "Right side blocked", 31: "Canceled: gore area", 32: "Canceled: roadworks", 33: "Canceled: toll booth",
+  34: "Canceled: sharp bend", 35: "Canceled: weather", 36: "Blind spot restriction", 37: "Canceled: hands off wheel",
+  38: "No rear target", 39: "Source and target lanes merge", 40: "Canceled: deferred", 41: "Turn signal latch restriction",
+  42: "Autopilot is canceling", 43: "Target lane is unstable", 63: "Unknown state",
 }
 LANE_STATE_NOT_BLOCKING = (0, 4)
-OBSTACLE_REASONS = {11: "等待左侧障碍物通过", 12: "等待右侧障碍物通过",
-                    13: "等待左前方障碍物通过", 14: "等待右前方障碍物通过",
-                    22: "左侧车辆碰撞时间受限", 24: "右侧车辆碰撞时间受限"}
+OBSTACLE_REASONS = {11: "Waiting for left-side obstacle to clear", 12: "Waiting for right-side obstacle to clear",
+                    13: "Waiting for left-front obstacle to clear", 14: "Waiting for right-front obstacle to clear",
+                    22: "Left-side time-to-collision restriction", 24: "Right-side time-to-collision restriction"}
 
 CONTEXT_STALE_S = 0.2
 CH_FRESH_NS = 750_000_000
@@ -292,10 +292,11 @@ class TeslaCardAdapter:
       reasons = []
       ignored = []
       if fresh and self.request_status == request:
-        (reasons if self.lane_obstacle_checks["TeslaLaneRequestCheck"] else ignored).append(f"0x247 请求状态={request}：{'左' if side == 'Left' else '右'}侧目标车过慢")
+        (reasons if self.lane_obstacle_checks["TeslaLaneRequestCheck"] else ignored).append(f"0x247 request status={request}: {side} target vehicle too slow")
       if auto_fresh and self.auto_lane_status in obstacles:
         key = "TeslaLaneSideCheck" if self.auto_lane_status in (11, 12) else "TeslaLaneFrontCheck" if self.auto_lane_status in (13, 14) else "TeslaLaneTtcCheck"
-        (reasons if self.lane_obstacle_checks[key] else ignored).append(f"0x399 变道状态={self.auto_lane_status}：{OBSTACLE_REASONS[self.auto_lane_status]}")
+        reason = f"0x399 lane change status={self.auto_lane_status}: {OBSTACLE_REASONS[self.auto_lane_status]}"
+        (reasons if self.lane_obstacle_checks[key] else ignored).append(reason)
       setattr(state_sp, f"laneChange{side}Obstacle", bool(reasons))
       # Junction turns use physical obstruction states, not lane-change speed/line/AP requirements.
       turn_blocked = ((fresh and self.lane_status in (14, 36, 29 if side == "Left" else 30)) or
@@ -310,14 +311,14 @@ class TeslaCardAdapter:
       # Only an explicit, fresh CH 0x247 status blocks. Missing/expired data and states 0/4 (feature off /
       # stock AP inactive, normal while openpilot steers) stay visible as skipped but never block.
       if not fresh:
-        ignored.insert(0, "0x247 数据过期" if self.lane_status_ns else "0x247 未收到有效数据")
+        ignored.insert(0, "0x247 data is stale" if self.lane_status_ns else "0x247 no valid data received")
       elif self.lane_status not in available:
-        reason = f"0x247 可用状态={self.lane_status}：{LANE_STATE_REASONS.get(self.lane_status, '未定义状态')}"
+        reason = f"0x247 availability={self.lane_status}: {LANE_STATE_REASONS.get(self.lane_status, 'Undefined state')}"
         explicit_block = self.lane_status not in LANE_STATE_NOT_BLOCKING
         (reasons if self.lane_permission_check and explicit_block else ignored).insert(0, reason)
       # A navigation-triggered signal never relies on missing CH data: it needs an explicit, fresh availability.
       if self.nav_owned and not self.ch_available(-1 if side == "Left" else 1, now):
-        reasons.append("导航变道：0x247 未确认该侧可用")
+        reasons.append("Navigation lane change: 0x247 has not confirmed availability")
       setattr(state_sp, f"laneChange{side}Allowed", not reasons)
       setattr(state_sp, f"laneChange{side}BlockReasons", reasons)
       setattr(state_sp, f"laneChange{side}IgnoredReasons", ignored)

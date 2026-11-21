@@ -6,6 +6,7 @@ from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigToggle, BigParamControl, BigMultiParamToggle, GreyBigButton
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationCircleButton
 from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.multilang import tr
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.hardware.profile import has_driver_camera
@@ -56,10 +57,10 @@ class TogglesLayoutMici(NavScroller):
                                                    "Set speed is a maximum, not a target.\n" +
                                                    "These are alpha features. Expect mistakes.\n" +
                                                    "The path colors show acceleration and braking.")
-    self._dm_toggle = BigToggle("DM 驾驶员监控",
+    self._dm_toggle = BigToggle(tr("Driver Monitoring"),
       initial_state=driver_monitoring_configured(ui_state.params),
       toggle_callback=self._on_driver_monitoring,
-      description="关闭后不启动 DM 进程。只能停车时修改，下次驾驶生效。")
+      description=tr("When disabled, the driver monitoring process does not run. Change while parked. Takes effect on the next drive."))
     self._dm_toggle.set_enabled(lambda: ui_state.is_offroad() and has_driver_camera())
     self._initial_cruise_speed = InitialCruiseSpeedButton()
     self._initial_cruise_speed.set_visible(lambda: ui_state.CP is not None and ui_state.has_longitudinal_control and not ui_state.CP.pcmCruise

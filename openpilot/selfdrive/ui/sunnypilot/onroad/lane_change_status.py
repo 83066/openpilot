@@ -3,21 +3,31 @@ import pyray as rl
 
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
+from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.wrap_text import wrap_text
+
+
+def _localize_reason(reason: str) -> str:
+  prefix, _, detail = reason.partition(": ")
+  field, separator, value = prefix.partition("=")
+  if not separator:
+    return tr(reason)
+  return f"{tr(field)}={value}: {tr(detail)}"
 
 
 def lane_change_lines(car_state, state, fresh):
   if not fresh:
-    return ["左右启动受限：carStateSP 数据无效或过期"]
+    return [tr("Both sides blocked: carStateSP data is invalid or stale")]
   lines = []
-  for side, label, blindspot in (("Left", "左", car_state.leftBlindspot), ("Right", "右", car_state.rightBlindspot)):
-    reasons = list(getattr(state, f"laneChange{side}BlockReasons"))
+  for side, label, blindspot in (("Left", tr("Left"), car_state.leftBlindspot), ("Right", tr("Right"), car_state.rightBlindspot)):
+    reasons = [_localize_reason(reason) for reason in getattr(state, f"laneChange{side}BlockReasons")]
     if blindspot:
-      reasons.append(f"0x39B 盲区占用：DAS_blindSpotRear{side}")
-    lines.extend(f"{label}：阻止 · {reason}" for reason in reasons)
+      reasons.append(f"0x39B {tr('Blind spot occupied')}: DAS_blindSpotRear{side}")
+    lines.extend(f"{label}: {tr('Blocked')} - {reason}" for reason in reasons)
     if not reasons:
-      lines.append(f"{label}：已启用报文检查通过")
-    lines.extend(f"{label}：已跳过 · {reason}" for reason in getattr(state, f"laneChange{side}IgnoredReasons"))
+      lines.append(f"{label}: {tr('Enabled CAN checks passed')}")
+    lines.extend(f"{label}: {tr('Skipped')} - {_localize_reason(reason)}"
+                 for reason in getattr(state, f"laneChange{side}IgnoredReasons"))
   return lines
 
 
@@ -32,14 +42,14 @@ def draw_lane_change_status(rect):
   width = rect.width - margin * 2
   column_width = (width - margin * 3) / 2
   lines = lane_change_lines(sm['carState'], sm['carStateSP'], fresh)
-  columns = [[line for line in lines if line.startswith(side + '：') or not fresh] for side in ('左', '右')]
+  columns = [[line for line in lines if line.startswith(side + ': ') or not fresh] for side in (tr("Left"), tr("Right"))]
   columns = [[part for line in column for part in wrap_text(font, line, size, int(column_width))] for column in columns]
-  labels = {'TeslaLanePermissionCheck': '可用状态', 'TeslaLaneRequestCheck': '目标车过慢',
-            'TeslaLaneSideCheck': '侧方障碍', 'TeslaLaneFrontCheck': '前方障碍', 'TeslaLaneTtcCheck': '碰撞时间'}
-  disabled = [labels[key] for key in sm['carStateSP'].laneChangeDisabledChecks if key in labels] if fresh else []
-  header = '报文检查（不包含所有变道条件）'
+  labels = {'TeslaLanePermissionCheck': 'Availability', 'TeslaLaneRequestCheck': 'Slow target vehicle',
+            'TeslaLaneSideCheck': 'Side obstacle', 'TeslaLaneFrontCheck': 'Front obstacle', 'TeslaLaneTtcCheck': 'Time to collision'}
+  disabled = [tr(labels[key]) for key in sm['carStateSP'].laneChangeDisabledChecks if key in labels] if fresh else []
+  header = tr("CAN checks (other lane change conditions also apply)")
   if disabled:
-    header += ' · 已关闭：' + '/'.join(disabled)
+    header += f" - {tr('Disabled')}: " + '/'.join(disabled)
   headers = wrap_text(font, header, size, int(width - margin * 2))
   height = (len(headers) + max(map(len, columns))) * step + margin * 2
   rl.draw_rectangle_rec(rl.Rectangle(x, y, width, height), rl.Color(0, 0, 0, 210))

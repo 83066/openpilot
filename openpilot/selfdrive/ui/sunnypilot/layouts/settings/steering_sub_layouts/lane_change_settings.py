@@ -48,8 +48,9 @@ class LaneChangeSettingsLayout(Widget):
     )
     self._nav_lane_change = toggle_item_sp(
       param="NavLaneChange",
-      title=lambda: "导航模型自动打灯",
-      description=lambda: ("按导航大模型输出自动打灯，无最低车速要求。变道是否执行由下方各检查项和自动变道延时决定。"),
+      title=lambda: tr("Nav Model Turn Signals"),
+      description=lambda: tr("Signal automatically based on the navigation model, with no minimum speed. " +
+                             "The checks below and the lane-change delay determine whether to proceed."),
     )
     self._bsm_delay = toggle_item_sp(
       param="AutoLaneChangeBsmDelay",
@@ -65,15 +66,28 @@ class LaneChangeSettingsLayout(Widget):
 
     self._feature_toggles = {"NavLaneChange": self._nav_lane_change}
     for key, title, description in (
-      ("TeslaLanePermissionCheck", "原车左右变道可用检查", "开启：启动变道前读取 CH 0x247，8 允许左侧、9 允许右侧、10 允许双侧。其他状态或数据过期不允许启动；关闭：跳过此项。"),
-      ("TeslaLaneRequestCheck", "0x247 目标车过慢检查", "左20/右21。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"),
-      ("TeslaLaneSideCheck", "0x399 侧方障碍检查", "左11/右12。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"),
-      ("TeslaLaneFrontCheck", "0x399 前方障碍检查", "左13/右14。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"),
-      ("TeslaLaneTtcCheck", "0x399 碰撞时间限制检查", "左22/右24。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"),
-      ("LaneChangeRecheck", "变道开始后障碍物复查", "开启：变道开始后，目标侧盲区或所选 CH 障碍物原因出现时撤回变道意图；关闭：只在开始前检查。"),
-      ("SmartCruiseControlVision", "视觉转弯减速", "按模型预测曲率提前减速，无最低车速门槛。需要 SP 纵向控制生效。"),
+      ("TeslaLanePermissionCheck", "Stock Lane Change Availability",
+       "Check CH 0x247 before starting a lane change. 8 allows left, 9 allows right, and 10 allows both. Other states or stale " +
+       "data block the start. Turn off to skip this check."),
+      ("TeslaLaneRequestCheck", "0x247 Slow Vehicle Check",
+       "Left 20 / right 21. On by default. When off, this check does not block the start or trigger a recheck, but the reason " +
+       "is shown as skipped. Takes about one second. Change while parked."),
+      ("TeslaLaneSideCheck", "0x399 Side Obstacle Check",
+       "Left 11 / right 12. On by default. When off, this check does not block the start or trigger a recheck, but the reason " +
+       "is shown as skipped. Takes about one second. Change while parked."),
+      ("TeslaLaneFrontCheck", "0x399 Front Obstacle Check",
+       "Left 13 / right 14. On by default. When off, this check does not block the start or trigger a recheck, but the reason " +
+       "is shown as skipped. Takes about one second. Change while parked."),
+      ("TeslaLaneTtcCheck", "0x399 Time-to-Collision Check",
+       "Left 22 / right 24. On by default. When off, this check does not block the start or trigger a recheck, but the reason " +
+       "is shown as skipped. Takes about one second. Change while parked."),
+      ("LaneChangeRecheck", "Recheck Obstacles During Lane Change",
+       "When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, " +
+       "check before starting only."),
+      ("SmartCruiseControlVision", "Vision Turn Speed Control",
+       "Slow down before bends based on predicted curvature, with no minimum speed. Requires sunnypilot longitudinal control."),
     ):
-      self._feature_toggles[key] = toggle_item_sp(param=key, title=title, description=description)
+      self._feature_toggles[key] = toggle_item_sp(param=key, title=tr(title), description=tr(description))
 
     items = [self._lane_change_timer]
     for item in (*self._feature_toggles.values(), self._bsm_delay, self._road_edge_block):

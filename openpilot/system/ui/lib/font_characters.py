@@ -8,8 +8,6 @@ from pathlib import Path
 def runtime_ui_characters() -> set[str]:
   characters: set[str] = set()
   sources = list(Path(str(files("openpilot.selfdrive.ui"))).rglob("*.py"))
-  # Card publishes Chinese lane-change diagnostics over carStateSP.
-  sources.append(Path(str(files("openpilot.sunnypilot.selfdrive.car.tesla"))) / "card_adapter.py")
   for source in sources:
     if "tests" in source.parts:
       continue

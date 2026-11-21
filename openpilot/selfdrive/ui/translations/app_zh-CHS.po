@@ -918,3 +918,575 @@ msgstr "断开"
 
 msgid "Connected"
 msgstr "已连接"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/vehicle/brands/tesla_planner.py
+msgid " (approximate)"
+msgstr "（近似）"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "0x247 Slow Vehicle Check"
+msgstr "0x247 目标车过慢检查"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "0x247 availability"
+msgstr "0x247 可用状态"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "0x247 data is stale"
+msgstr "0x247 数据过期"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "0x247 no valid data received"
+msgstr "0x247 未收到有效数据"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "0x247 request status"
+msgstr "0x247 请求状态"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "0x399 Front Obstacle Check"
+msgstr "0x399 前方障碍检查"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "0x399 Side Obstacle Check"
+msgstr "0x399 侧方障碍检查"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "0x399 Time-to-Collision Check"
+msgstr "0x399 碰撞时间限制检查"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "0x399 lane change status"
+msgstr "0x399 变道状态"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Autopilot is canceling"
+msgstr "Autopilot 正在中止"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Auxiliary Power Low"
+msgstr "辅助供电不足"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Availability"
+msgstr "可用状态"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Average Consumption"
+msgstr "平均能耗"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "BMS Full-Charge Estimate"
+msgstr "BMS 估算满充容量"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Battery Current"
+msgstr "电池电流"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Battery Power"
+msgstr "电池功率"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Battery Voltage"
+msgstr "电池电压"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Battery and Energy"
+msgstr "电池与能耗"
+
+#: openpilot/selfdrive/ui/sunnypilot/tesla_settings.py
+msgid "Blind Spot Ambient Lights"
+msgstr "盲区联动氛围灯"
+
+#: openpilot/selfdrive/ui/sunnypilot/tesla_settings.py
+msgid "Blind Spot Light: Day Brightness"
+msgstr "盲区氛围灯：白天亮度"
+
+#: openpilot/selfdrive/ui/sunnypilot/tesla_settings.py
+msgid "Blind Spot Light: Night Brightness"
+msgstr "盲区氛围灯：夜间亮度"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Blind spot occupied"
+msgstr "盲区占用"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Blind spot restriction"
+msgstr "盲区限制"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Blocked"
+msgstr "阻止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Both lane changes available"
+msgstr "双侧可用"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Both sides blocked: carStateSP data is invalid or stale"
+msgstr "左右启动受限：carStateSP 数据无效或过期"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Brake Pedal: {}"
+msgstr "制动踏板：{}"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/vehicle/brands/tesla.py
+msgid "Brightness at night, 0–100%."
+msgstr "夜间使用的百分比亮度，0–100%。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/vehicle/brands/tesla.py
+msgid "Brightness during the day, 0–100%."
+msgstr "白天使用的百分比亮度，0–100%。"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "CAN checks (other lane change conditions also apply)"
+msgstr "报文检查（不包含所有变道条件）"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: ACC or Autosteer activation"
+msgstr "ACC/自动转向激活中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: behavior changed"
+msgstr "行为变化中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: below minimum speed"
+msgstr "低于最低速度中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: blind spot occupied"
+msgstr "盲区占用中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: deferred"
+msgstr "暂缓中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: fork available"
+msgstr "岔路可用中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: gore area"
+msgstr "导流区中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: hands off wheel"
+msgstr "未握方向盘中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: invalid behavior"
+msgstr "行为无效中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: invalid mode"
+msgstr "模式无效中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: lane marking type"
+msgstr "车道线类型中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: roadworks"
+msgstr "施工中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: sharp bend"
+msgstr "急弯中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: stock Autopilot inactive"
+msgstr "原车失活中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: timeout"
+msgstr "超时中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: toll booth"
+msgstr "收费站中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: turn signal"
+msgstr "转向灯原因中止"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Canceled: weather"
+msgstr "天气原因中止"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Cell Temperature Spread"
+msgstr "电芯温差"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Cell Voltage Spread"
+msgstr "单体电压差"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Cells"
+msgstr "电芯"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Changing lanes left"
+msgstr "正在左变道"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Changing lanes right"
+msgstr "正在右变道"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Check CH 0x247 before starting a lane change. 8 allows left, 9 allows right, and 10 allows both. Other states or stale data block the start. Turn off to skip this check."
+msgstr "开启：启动变道前读取 CH 0x247，8 允许左侧、9 允许右侧、10 允许双侧。其他状态或数据过期不允许启动；关闭：跳过此项。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Diagnostics"
+msgstr "诊断"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/developer.py
+msgid "Disable to stop logging and uploading driving data, videos, and statistics. Takes effect immediately and does not affect driving features."
+msgstr "关闭后停止记录行车数据、视频与统计，并停止上传。立即生效，驾驶功能不变。"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Disabled"
+msgstr "已关闭"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Drive Power Low"
+msgstr "驱动供电不足"
+
+#: openpilot/selfdrive/ui/layouts/settings/toggles.py openpilot/selfdrive/ui/mici/layouts/settings/toggles.py
+msgid "Driver Monitoring"
+msgstr "DM 驾驶员监控"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/developer.py
+msgid "Driving Data Logging and Upload"
+msgstr "数据记录与上传"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Enabled CAN checks passed"
+msgstr "已启用报文检查通过"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Feature disabled"
+msgstr "功能禁用"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Fork mode"
+msgstr "岔路模式"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Front obstacle"
+msgstr "前方障碍"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/vehicle/brands/tesla_planner.py
+msgid "Invalid Configuration. Previous Values Kept."
+msgstr "配置无效，原值已保留"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Invalid mode"
+msgstr "模式无效"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Lane change confirmation timed out"
+msgstr "变道确认超时"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Lane change progress error too large"
+msgstr "变道进度误差过大"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Lane change requested before confirmation"
+msgstr "确认前请求变道"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Last 2 km"
+msgstr "近 2 km 滑动平均"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Left"
+msgstr "左"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Left 11 / right 12. On by default. When off, this check does not block the start or trigger a recheck, but the reason is shown as skipped. Takes about one second. Change while parked."
+msgstr "左11/右12。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Left 13 / right 14. On by default. When off, this check does not block the start or trigger a recheck, but the reason is shown as skipped. Takes about one second. Change while parked."
+msgstr "左13/右14。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Left 20 / right 21. On by default. When off, this check does not block the start or trigger a recheck, but the reason is shown as skipped. Takes about one second. Change while parked."
+msgstr "左20/右21。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Left 22 / right 24. On by default. When off, this check does not block the start or trigger a recheck, but the reason is shown as skipped. Takes about one second. Change while parked."
+msgstr "左22/右24。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Left side blocked"
+msgstr "左侧受阻"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Left target vehicle too slow"
+msgstr "左侧目标车过慢"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Left-side time-to-collision restriction"
+msgstr "左侧车辆碰撞时间受限"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/vehicle/brands/tesla.py
+msgid "Light the affected side in steady red when a vehicle is detected in the blind spot. Brightness follows the car's light or dark theme, with low beams as a fallback."
+msgstr "检测到盲区时，对应侧常亮红色。按车机深浅色模式自动切换昼夜亮度，缺失时参考近光灯状态。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Live"
+msgstr "在线"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Live Data"
+msgstr "实时数据"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Max Cell Temperature"
+msgstr "最高电芯温度"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Max Cell Voltage"
+msgstr "最高单体电压"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Min Cell Temperature"
+msgstr "最低电芯温度"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Min Cell Voltage"
+msgstr "最低单体电压"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Model 3 / Y Only"
+msgstr "仅支持 Model 3 / Y"
+
+#: openpilot/selfdrive/ui/layouts/settings/toggles.py
+msgid "Monitor the driver. When disabled, the driver monitoring process does not run. Change while parked. Takes effect on the next drive."
+msgstr "开启驾驶员监控。关闭后不启动 DM 进程。只能停车时修改，下次驾驶生效。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Nav Model Turn Signals"
+msgstr "导航模型自动打灯"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Navigation lane change: 0x247 has not confirmed availability"
+msgstr "导航变道：0x247 未确认该侧可用"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "No Data"
+msgstr "未收到"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "No lane markings"
+msgstr "无车道线"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "No rear target"
+msgstr "无后方目标"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Only left lane change available"
+msgstr "仅左侧可用"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Only right lane change available"
+msgstr "仅右侧可用"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Overview"
+msgstr "概览"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Positive is consumption. Negative is regen. Consumption averages the last 2 km."
+msgstr "正值为耗电，负值为能量回收。能耗为近 2 km 平均值。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Power Status: Waiting for Data"
+msgstr "供电状态：等待数据"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Power Warning: Clear"
+msgstr "供电告警位：未置位"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Pressed"
+msgstr "已踩下"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Read-only monitoring. No CAN commands or fault scans."
+msgstr "只读监测 · 不发送 CAN 指令，不执行故障码扫描。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Recheck Obstacles During Lane Change"
+msgstr "变道开始后障碍物复查"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Released"
+msgstr "未踩下"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Remaining Energy"
+msgstr "剩余电量"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Right"
+msgstr "右"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Right side blocked"
+msgstr "右侧受阻"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Right target vehicle too slow"
+msgstr "右侧目标车过慢"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Right-side time-to-collision restriction"
+msgstr "右侧车辆碰撞时间受限"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Road not suitable"
+msgstr "道路不适用"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Side obstacle"
+msgstr "侧方障碍"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Signal automatically based on the navigation model, with no minimum speed. The checks below and the lane-change delay determine whether to proceed."
+msgstr "按导航大模型输出自动打灯，无最低车速要求。变道是否执行由下方各检查项和自动变道延时决定。"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Skipped"
+msgstr "已跳过"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Slow down before bends based on predicted curvature, with no minimum speed. Requires sunnypilot longitudinal control."
+msgstr "按模型预测曲率提前减速，无最低车速门槛。需要 SP 纵向控制生效。"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Slow target vehicle"
+msgstr "目标车过慢"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/vehicle/brands/tesla_planner.py
+msgid "Some Official Planner Settings Are Approximate"
+msgstr "Official部分参数为近似调节"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Source and target lanes merge"
+msgstr "源/目标车道合并"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Stale"
+msgstr "已过期"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Stale or unreliable readings are hidden. Values do not assess battery health."
+msgstr "过期或不可信的数据不显示；数值不等同于电池健康结论。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "State of Charge"
+msgstr "剩余电量 · SOC"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Steering Wheel Angle"
+msgstr "方向盘转角"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Stock Autopilot inactive"
+msgstr "原车未激活"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Stock Lane Change Availability"
+msgstr "原车左右变道可用检查"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Target lane is unstable"
+msgstr "目标车道不稳定"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "Time to collision"
+msgstr "碰撞时间"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Total Energy In"
+msgstr "累计充入"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Total Energy Out"
+msgstr "累计放出"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Turn signal confirmation timed out"
+msgstr "转向灯确认超时"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Turn signal latch restriction"
+msgstr "转向灯锁存限制"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Ultrasonic sensors not ready"
+msgstr "超声波未就绪"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Undefined state"
+msgstr "未定义状态"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Unknown state"
+msgstr "未知状态"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Vehicle Speed"
+msgstr "实时车速"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Vehicle speed out of range"
+msgstr "车速不满足"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Vision Turn Speed Control"
+msgstr "视觉转弯减速"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Visual localization lost"
+msgstr "视觉定位丢失"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Waiting for Data"
+msgstr "等待数据"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
+msgid "Waiting for Vehicle Data"
+msgstr "等待车辆数据"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Waiting for left-front obstacle to clear"
+msgstr "等待左前方障碍物通过"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Waiting for left-side obstacle to clear"
+msgstr "等待左侧障碍物通过"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Waiting for right-front obstacle to clear"
+msgstr "等待右前方障碍物通过"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
+msgid "Waiting for right-side obstacle to clear"
+msgstr "等待右侧障碍物通过"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/toggles.py
+msgid "When disabled, the driver monitoring process does not run. Change while parked. Takes effect on the next drive."
+msgstr "关闭后不启动 DM 进程。只能停车时修改，下次驾驶生效。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, check before starting only."
+msgstr "开启：变道开始后，目标侧盲区或所选 CH 障碍物原因出现时撤回变道意图；关闭：只在开始前检查。"

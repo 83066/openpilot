@@ -58,9 +58,9 @@ class TestObstaclePath(OpenpilotTestCase):
                            brakePressed=False, steeringPressed=False, steeringTorque=0.)
       lines = '\n'.join(lane_change_lines(cs, state, True))
       if req:
-        assert f'0x247 请求状态={req}' in lines
+        assert f'0x247 request status={req}' in lines
       if alc:
-        assert f'0x399 变道状态={alc}' in lines
+        assert f'0x399 lane change status={alc}' in lines
       for left, blocked in ((True, left_blocked), (False, right_blocked)):
         dh = DesireHelper()
         dh.alc.update_params = lambda: None
@@ -89,7 +89,7 @@ class TestObstaclePath(OpenpilotTestCase):
       adapter.publish_state(state, STAMP + 2)
       assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
       assert not state.laneChangeLeftObstacle and not state.laneChangeRightObstacle
-      assert '0x247 未收到有效数据' in '\n'.join(lane_change_lines(cs, state, True))
+      assert '0x247 no valid data received' in '\n'.join(lane_change_lines(cs, state, True))
 
   def test_availability_reasons_and_expiry(self):
     from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import lane_change_lines
@@ -111,11 +111,11 @@ class TestObstaclePath(OpenpilotTestCase):
     adapter.lane_permission_check = True
     adapter.publish_state(state, STAMP + 750_000_001)
     assert state.laneChangeRightAllowed and not state.laneChangeRightBlockReasons
-    assert list(state.laneChangeRightIgnoredReasons) == ['0x247 数据过期']
+    assert list(state.laneChangeRightIgnoredReasons) == ['0x247 data is stale']
     cs = SimpleNamespace(leftBlindspot=True, rightBlindspot=True)
     lines = '\n'.join(lane_change_lines(cs, state, True))
     assert 'DAS_blindSpotRearLeft' in lines and 'DAS_blindSpotRearRight' in lines
-    assert 'carStateSP 数据无效或过期' in '\n'.join(lane_change_lines(cs, state, False))
+    assert 'carStateSP data is invalid or stale' in '\n'.join(lane_change_lines(cs, state, False))
     sm['bleTurnIntent'].sourceAddress = 'wrong-peer'
     adapter.update_context()
     adapter.publish_state(state, STAMP + 1)

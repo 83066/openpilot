@@ -31,13 +31,16 @@ class TeslaSettings(BrandSettings):
     )
     self.blindspot_ambient_toggle = toggle_item_sp(
       tr(TITLES["TeslaBlindspotAmbientEnabled"]),
-      tr("检测到盲区时，对应侧常亮红色。按车机深浅色模式自动切换昼夜亮度，缺失时参考近光灯状态。"), param="TeslaBlindspotAmbientEnabled")
+      tr("Light the affected side in steady red when a vehicle is detected in the blind spot. " +
+         "Brightness follows the car's light or dark theme, with low beams as a fallback."),
+      param="TeslaBlindspotAmbientEnabled",
+    )
     self.blindspot_ambient_day_brightness = option_item_sp(
       param="TeslaBlindspotAmbientDayBrightness", title=lambda: tr(TITLES["TeslaBlindspotAmbientDayBrightness"]),
-      description=tr("白天使用的百分比亮度，0–100%。"), **option_kwargs("TeslaBlindspotAmbientDayBrightness"), inline=True)
+      description=tr("Brightness during the day, 0–100%."), **option_kwargs("TeslaBlindspotAmbientDayBrightness"), inline=True)
     self.blindspot_ambient_brightness = option_item_sp(
       param="TeslaBlindspotAmbientBrightness", title=lambda: tr(TITLES["TeslaBlindspotAmbientBrightness"]),
-      description=tr("夜间使用的百分比亮度，0–100%。"), **option_kwargs("TeslaBlindspotAmbientBrightness"), inline=True)
+      description=tr("Brightness at night, 0–100%."), **option_kwargs("TeslaBlindspotAmbientBrightness"), inline=True)
     self.items = [self.control_profile.radar_backend, self.coop_steering_toggle,
                   self.mads_screen_button, self.control_profile.traffic_control_mode,
                   self.control_profile.traffic_stop_reference,

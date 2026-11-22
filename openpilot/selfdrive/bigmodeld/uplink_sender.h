@@ -1,23 +1,23 @@
 #pragma once
 
-// 发送/重连状态机（16 号 (c)）+ REPLY 接收记账（(e)）。纯逻辑 + 可注入 socket/时钟，
+// 发送/重连状态机 + REPLY 接收记账（(e)）。纯逻辑 + 可注入 socket/时钟，
 // 宿主单测用假 socket/假时钟（test_bigmodeld.cc）。
 //
 // 口径（README「实现口径」）：
 //   - TCP NODELAY；road 出包即发：submit_road 后 chunk1（头 160 B ‖ road 段）即可发，
-//     chunk2（wide_len ‖ wide ‖ MAC 16 B）等 wide 包到齐再发（10 号布局分块发送，
+//     chunk2（wide_len ‖ wide ‖ MAC 16 B）等 wide 包到齐再发（BGM1 布局分块发送，
 //     与 fake_c4_client.py 同款）。**序列头门关门期间例外**：整对扣在排队槽，
 //     双路 IDR 实测齐全才开流（见下）。
 //   - 每路一个在途槽 + 一个排队槽：在途帧（正在发送）发完不撕裂；排队槽只留最新，
 //     新包覆盖排队槽 = 丢弃旧包（kDrop 上报「丢帧」）；旧 frame_idx 的迟到包与
 //     已丢帧的残包静默丢弃（丢帧已随覆盖/屏障上报）。
-//   - **序列头门（18 号 #1/#2）**：连接建立、截断重连、码流断档（kDrop / 主线上报
+//   - **序列头门**：连接建立、截断重连、码流断档（kDrop / 主线上报
 //     notify_stream_gap）之后，第一个发出的帧必须是「预测双 IDR + 实测双 IDR」对；
 //     不合格对整对丢弃（kHeadBarrier：非断档，调用方上报新序列 + 补双路 request），
 //     直到合格对上线才开门。断档后首帧/连接首帧恒为双路 IDR 对，服务端判据可
 //     简化为「中流双路 IDR = 新序列」。kDrop 丢旧包连替代帧一起按此把关（#1：
 //     替代帧若是 P 帧不得成为断档后首帧）。
-//   - **连接代号（18 号 #2）**：submit_* 携带调用方的 conn_epoch（kNewConnection
+//   - **连接代号**：submit_* 携带调用方的 conn_epoch（kNewConnection
 //     事件里带出），与本连接代号不符的迟到提交静默丢弃——
 //     重连窗口内旧连接的编码在途输出不得混进新连接（旧 frame_idx 会污染编号）。
 //   - 假死 = 对在途帧 ≥200 ms 无任何进展（socket 写阻塞，或 wide 段迟迟不到）：
@@ -27,7 +27,7 @@
 //     （「连接丢失」），此后持续重试、成功即复位；建连/重连成功报 kNewConnection
 //     （调用方重置 frame_idx 与 I 帧状态）。重连清空在途/排队（旧帧不带进新连接）。
 //   - wide IDR 预测（FRAME 头 bit1）假设：request_keyframe 先于目标帧 encode_frame
-//     发出即落在该帧（21 号实测「下一帧立即 I 帧」），V4L 输入队列无积压时成立；
+//     发出即落在该帧（台架实测 request 后下一帧立即出 I 帧），V4L 输入队列无积压时成立；
 //     序列头帧由本门实测双 IDR 验证（误报不可能出在头帧），中流误报由
 //     bm16_check「flags ↔ 码流一致」实测兜住。
 //
@@ -104,7 +104,7 @@ class UplinkSender {
   // step() 无进展时发送线程在此等：有 submit_* / notify_disconnect 即返回 true，否则超时 false。
   // 超时按状态定、以 max_wait_ms 封顶（调用方的退出检查周期）：空闲只等事件；在途帧只等 wide
   // 时等到假死判定点；未连接 / socket 写阻塞按 poll_ms 重试。
-  // ponytail: 写阻塞仍是 poll_ms 轮询（只在网络卡住时出现）；要事件化需给 UplinkSocket 加带 fd 的 wait_writable。
+  // 已知限制：写阻塞仍是 poll_ms 轮询（只在网络卡住时出现）；要事件化需给 UplinkSocket 加带 fd 的 wait_writable。
   bool wait_for_work(int max_wait_ms);
 
   // 读侧发现断连/EOF/ERR（REPLY 接收线程）→ 走重连路径（唤醒发送线程立即重连）。
@@ -177,8 +177,8 @@ class UplinkSender {
   int dropped_pos_ = 0;
 };
 
-// ---- 链路状态记账（06 号）：对外报出连接状态与断开原因（Param "BigmodelLinkState"）----
-// 状态串（07 号 UI 文案按此映射）：
+// ---- 链路状态记账：对外报出连接状态与断开原因（Param "BigmodelLinkState"）----
+// 状态串（设置页 UI 文案按此映射）：
 //   connecting  连接中（起步/断连重连中）
 //   connected   已连接（首次见到该 instance_id）
 //   blip        网络闪断后已恢复（重连后 instance_id 相同）

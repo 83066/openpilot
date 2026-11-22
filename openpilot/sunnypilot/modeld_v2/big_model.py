@@ -1,5 +1,5 @@
-# 大模型 outputs[0:2066) 解析 + 逐帧择优纯逻辑（04 号 C+D）。
-# 择优口径（04 号票）：优先大模型、小模型兜底、运行时性能优先（结果一到就发不等截止、
+# 大模型 outputs[0:2066) 解析 + 逐帧择优纯逻辑。
+# 择优口径：优先大模型、小模型兜底、运行时性能优先（结果一到就发不等截止、
 # 不重试不补发）；无感切换 = 全头交叉淡入（SourceBlender）+ action 共用同一 smooth 平滑链。
 # slices = MODEL_ABI §5 原始输出布局，裁掉 hidden_state/pad（状态在推理服务器，见 research 02）。
 import threading
@@ -92,13 +92,13 @@ class _Reply(NamedTuple):
 
 
 class BigReplyLatch:
-  """bigModelReply 后台接收闩（04 号 C-3）。
+  """bigModelReply 后台接收闩。
 
   读线程独立于 model.run()：收帧即盖真实到达时刻并缓存最新一帧（按 tEof 匹配），
   到达 − tEof = REPLY 往返，只进 bigLatencyMs 遥测、不参与截止计算（截止 = tEof + 固定宽限）；主线程
   wait_for 要么零等待拿到已到的 REPLY，要么等 Condition 到 deadline。链路 alive_s
   内没回音就只捡不等，保 20 Hz 不塌（不 modeldLagging）；一有回音自恢复。
-  ponytail: 只缓存最新一帧（msgq 语义，不重试不补发），迟到旧帧不参与匹配。
+  只缓存最新一帧（msgq 语义，不重试不补发），迟到旧帧不参与匹配。
   """
   def __init__(self, sm, alive_s: float = 2.0, warmup_replies: int = 0):
     self._sm = sm
@@ -127,7 +127,7 @@ class BigReplyLatch:
       self._last = _Reply(t_eof, outputs, eof_to_reply_ms, arrival_ns, warming, flags)
       self._last_seen = time.monotonic()
       if stages is not None:
-        # ponytail: 一帧周期内到两个 REPLY 只留最新的分段（罕见）
+        # 已知限制：一帧周期内到两个 REPLY 只留最新的分段（罕见）
         self._stages = stages
       self._cv.notify_all()
 

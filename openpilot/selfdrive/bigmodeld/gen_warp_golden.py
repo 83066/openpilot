@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""warp golden 生成（16 号 (d)）：用 lean modeld 同源的 get_warp_matrix
+"""warp golden 生成：用 lean modeld 同源的 get_warp_matrix
 （openpilot/common/transformations/model.py:65-70）算出若干 rpyCalib 样本的
 warp_road/warp_wide，输出 C++ 表，粘进 test_bigmodeld.cc 做 ≤1e-5 对照。
 
 内参取 DEVICE_CAMERAS[('mici','os04c10')]（C4 的 os04c10 两路，1344×760），
 并与 frame_meta.cpp 的 kNarrowRoadIntrinsics/kWideRoadIntrinsics 核对。
 
-用法（1b-model-qnn 项目 venv 的 numpy；仓库根目录跑）：
-  /Users/kevin/Documents/Projects/1b-model-qnn/.venv/bin/python \
-      openpilot/selfdrive/bigmodeld/gen_warp_golden.py
+用法（任意带 numpy 的 Python；仓库根目录跑）：
+  python3 openpilot/selfdrive/bigmodeld/gen_warp_golden.py
 """
 from __future__ import annotations
 

@@ -1,6 +1,6 @@
 #pragma once
 
-// 帧头元数据（16 号 (d)）：
+// 帧头元数据：
 //   t_eof             = road 帧 timestamp_eof（ns，调用方给）
 //   warp_road/warp_wide = C++ 复刻 openpilot/common/transformations/model.py:65-70
 //                       get_warp_matrix（输入 extrinsicsCalibration.rpyCalib + 相机内参常量），
@@ -10,7 +10,7 @@
 //   traffic_convention = [1, 0]（lean modeld is_rhd=False 硬编码，modeld.py:321,336）
 //   desire[8] = modeld DesireHelper 电平（set_model_inputs 进）→ fill 转 pulse 边沿
 //     （MODEL_ABI §4.2：通道 0 恒 0、持续同 desire 只 pulse 一次）。
-//   action_t[2] = modeld chestnut 公式直通（13 号 / research/02 §4，权威在 modeld）。
+//   action_t[2] = modeld chestnut 公式直通（权威在 modeld）。
 //
 // 纯逻辑（仅 std），宿主单测直接编译。
 
@@ -29,7 +29,7 @@ void get_warp_matrix(const float rpy[3], const float intrinsics[9], bool bigmode
 
 // 相机内参常量：openpilot/common/transformations/camera.py 的 _os_config
 //（os04c10，1344×760：narrow_road fl=1522*3/4、wide_road=_os_fisheye fl=567/4*3；
-// 与 16 号两路取流分辨率 1344×760 同源）
+// 与两路取流分辨率 1344×760 同源）
 extern const float kNarrowRoadIntrinsics[9];
 extern const float kWideRoadIntrinsics[9];
 
@@ -85,7 +85,7 @@ class MetaProvider {
   // extrinsicsCalibration.rpyCalib 更新时调用（任意线程）。
   void set_rpy(const float rpy[3], float height = 1.22f, float offset = 0.f);
 
-  // modeld 上行元数据（04 号 C-2，modelDataV2SP）更新时调用（任意线程）：
+  // modeld 上行元数据（modelDataV2SP）更新时调用（任意线程）：
   // action_t = chestnut 公式（research/02 §4），desire_class = DH.desire 电平。
   void set_model_inputs(const float action_t[2], uint8_t desire_class);
 

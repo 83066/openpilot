@@ -1,6 +1,6 @@
 Import('env', 'arch', 'messaging', 'common', 'visionipc', 'ffmpeg_libs', 'logger_lib')
 
-# bigmodeld（16 号 C4 上行进程）：V4L2 硬编 + VisionIPC + cereal，只在设备构建
+# bigmodeld（C4 上行进程）：V4L2 硬编 + VisionIPC + cereal，只在设备构建
 if arch != "comma_arm64":
   Return()
 

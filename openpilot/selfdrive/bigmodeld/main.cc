@@ -1,7 +1,7 @@
-// bigmodeld：C4 上行进程（16 号）。生命周期跟随 modeld（process_config only_onroad）：
+// bigmodeld：C4 上行进程。生命周期跟随 modeld（process_config only_onroad）：
 //   camered VisionIPC 两路取帧 → warp 成 512×256 NV12 进编码缓冲（协议 v4，App 不再 warp）
 //   → 按 frame_id 配对 → V4L 双路硬编
-//   （HEVC Main、VBR、无 B 帧、GOP 20、默认 2 Mb/s/路可调）→ 10 号布局组 FRAME
+//   （HEVC Main、VBR、无 B 帧、GOP 20、默认 2 Mb/s/路可调）→ BGM1 线协议布局组 FRAME
 //   经 TCP 发出（road 出包即发）；REPLY 独立线程收下解析并转交 modeld。不落盘、不进 loggerd
 //   （设了编码输出回调 ⇒ 不建 PubMaster ⇒ loggerd 无编码数据）。
 //
@@ -75,7 +75,7 @@ namespace {
 constexpr int kFps = 20;
 constexpr int kGopSize = 20;
 constexpr int kDefaultBitrate = 2'000'000;  // 2 Mb/s/路（512×256 下约 4 KB/帧/路）
-// 编码输入 = warp 后 512×256 NV12，按 venus 对齐布局（QBUF 要求 plane.length ≥ S_FMT sizeimage，21 号 EINVAL 坑）
+// 编码输入 = warp 后 512×256 NV12，按 venus 对齐布局（QBUF 要求 plane.length ≥ S_FMT sizeimage，否则 EINVAL）
 const size_t kEncStride = VENUS_Y_STRIDE(COLOR_FMT_NV12, chipmunk::kModelW);
 const size_t kEncUvOffset = kEncStride * VENUS_Y_SCANLINES(COLOR_FMT_NV12, chipmunk::kModelH);
 const size_t kEncBufSize = VENUS_BUFFER_SIZE(COLOR_FMT_NV12, chipmunk::kModelW, chipmunk::kModelH);
@@ -118,7 +118,7 @@ void setup_realtime(const char* who, int prio = kSchedFifoPrio, const std::vecto
 
 // ---- TCP 上行 socket（可注入接缝的系统实现）----
 // 非阻塞：write_some/read_some 语义对齐 UplinkSocket（>0 进展 / 0 会阻塞 / -1 错或 EOF）。
-// 连接目标由 ServerLocator 给（06 号：手动 IP / 限当前 Wi-Fi 子网的 mDNS 发现）；
+// 连接目标由 ServerLocator 给（手动 IP / 限当前 Wi-Fi 子网的 mDNS 发现）；
 // 每次建连失败报 on_connect_failure（发现节流）。
 class TcpSocket : public UplinkSocket {
  public:
@@ -240,7 +240,7 @@ class TcpSocket : public UplinkSocket {
   ServerLocator* loc_;
 };
 
-// ---- 编码缓冲池：VisionIPC 帧拷进 plane.length ≥ sizeimage 的自有缓冲（21 号坑）----
+// ---- 编码缓冲池：VisionIPC 帧拷进 plane.length ≥ sizeimage 的自有缓冲（否则 QBUF EINVAL）----
 // encode_frame 把缓冲排队进 V4L（最多 BUF_IN_COUNT 在途），编码器 dequeue 线程经
 // input_done_callback 归还。acquire 阻塞 = 上游背压。
 class BufPool {
@@ -303,7 +303,7 @@ class Bigmodeld {
     sender_ = std::make_unique<UplinkSender>(
         &sock_, [] { return (uint64_t)millis_since_boot(); }, UplinkSenderConfig{},
         [this](const UplinkEventInfo& e) { on_uplink_event(e); });
-    // 07 号：进程启动即写 connecting——BigmodelLinkState 保留上趟旧值，
+    // 进程启动即写 connecting——BigmodelLinkState 保留上趟旧值，
     // 不写则新一趟起步会读到上趟 connected 闪绿
     link_mark_connecting();
   }
@@ -380,7 +380,7 @@ class Bigmodeld {
   void reply_thread() {
     setup_realtime("bgm_reply");
     MsgFramer framer;
-    // 坏流/EOF/ERR 统一收尾：记断连 + 走重连路径 + 清半包缓冲（16 号 code-review：Duplicated Code）
+    // 坏流/EOF/ERR 统一收尾：记断连 + 走重连路径 + 清半包缓冲
     auto fail = [&](const char* why, int peer_ver = -1) {
       if (peer_ver >= 0) {
         LOGE("bigmodeld: REPLY 流异常（%s），断连重连 got_ver=%d want_ver=%u", why, peer_ver,
@@ -444,7 +444,7 @@ class Bigmodeld {
         }
 
         if (framed.type == bgm1::kTypeHello) {
-          // 06 号：HELLO 必须是连接首条消息且每连接仅一条（ver/instance_id/max_frame）
+          // HELLO 必须是连接首条消息且每连接仅一条（ver/instance_id/max_frame）
           bgm1::Hello h;
           bgm1::Err pe = link_session_.hello_seen() ? bgm1::Err::kBadType : bgm1::parse_hello(data, need, &h);
           if (pe != bgm1::Err::kOk) {
@@ -618,7 +618,7 @@ class Bigmodeld {
     const CamFrameId frame_id{road.extra.frame_id};
     const FrameIdx frame_idx = indexer_.index(road.extra.timestamp_sof);
 
-    // I 帧事件必须先于本帧 encode_frame（21 号实测「下一帧立即 I 帧」）：
+    // I 帧事件必须先于本帧 encode_frame（台架实测 request 后下一帧立即出 I 帧）：
     // 本帧自己的预测 + 事件累积的请求都在此刻发出（落点 = 事件后第一个提交帧），
     // 且此时两路编码器必已就绪（成对即两路都已 init_encoder）
     SchedStep s = sched_.on_frame_submit(frame_idx);
@@ -813,7 +813,7 @@ class Bigmodeld {
       // 查无且非旧 = 编码输出被吞：码流断档（情形 C）——显式上报调度器
       //（新序列 + 双路 request）+ 序列头门重新关门（断档后首帧必须双路 IDR）。
       // kStreamGap 不入 frame_idx 键空间、不去重（同 frame_id 不会二次输出，
-      // 跨路同值也不再互相吞掉——18 号 review 魔法位 hack 的收编，19 号 #2）。
+      // 跨路同值也不再互相吞掉）。
       LOGE("bigmodeld: %s 编码输出无对应提交（码流断档）frame_id=%u",
            sid == kRoad ? "road" : "wide", extra.frame_id);
       sender_->notify_stream_gap();
@@ -880,7 +880,7 @@ class Bigmodeld {
   std::mutex map_params_mtx_;             // 只保护 pending_map_target_velocities_（不包 I/O）
   FrameStageLog stages_;  // C4 本机分段计时（随 REPLY 上报）
 
-  // 06 号：链路状态（HELLO instance_id 对比 → blip/restart）→ Param "BigmodelLinkState"（07 号读）
+  // 链路状态（HELLO instance_id 对比 → blip/restart）→ Param "BigmodelLinkState"（设置页读）
   LinkStateTracker link_;
   NavLinkSession link_session_;
   std::atomic<uint32_t> max_segment_{bgm1::kDefaultMaxSegment};  // 段长上限（HELLO 一到即更新）

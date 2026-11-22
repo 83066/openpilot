@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """生成 warp golden 参考：bigmodeld/fixtures/warp_ref_m{1,2,3}.bin（test_warp_golden.cc 对照）。
 
-参考 = lean-master compile_modeld.make_frame_prepare 的真 tinygrad 实现（21 号 ref_check 同法）。
-输入 NV12 与 test_warp_golden.cc 的 LCG 公式同式（两端字节一致），矩阵同 21 号 MATS（m3 为 .5
+参考 = lean-master compile_modeld.make_frame_prepare 的真 tinygrad 实现。
+输入 NV12 与 test_warp_golden.cc 的 LCG 公式同式（两端字节一致），矩阵见下方 MATS（m3 为 .5
 tie 压力矩阵）。每矩阵一帧 packed6（196608 B）。tinygrad 后端经环境变量选择（DEV=CPU 强制 CPU，
 默认走 Mac DEFAULT_DEVICE），生成一次入库；验收口径见 test_warp_golden.cc。
 
 用法：python3 openpilot/selfdrive/bigmodeld/make_warp_golden.py
-依赖：numpy + zstandard + tinygrad 源码树（见 TINYGRAD）。
+依赖：numpy + zstandard + tinygrad 源码树（环境变量 TINYGRAD，缺省为仓库同级的 tinygrad/）。
 """
 import importlib.util
 import os
@@ -15,9 +15,9 @@ import sys
 
 import numpy as np
 
-TINYGRAD = '/Users/kevin/Documents/Projects/tinygrad'
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
+TINYGRAD = os.environ.get('TINYGRAD', os.path.join(os.path.dirname(REPO), 'tinygrad'))
 LM = os.path.join(REPO, 'openpilot/selfdrive/modeld/compile_modeld.py')
 W, H, MW, MH = 1344, 760, 512, 256
 PW, PH = MW // 2, MH // 2

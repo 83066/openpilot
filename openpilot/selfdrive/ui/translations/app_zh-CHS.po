@@ -1498,3 +1498,59 @@ msgstr "CH CAN 转向灯"
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bluetooth.py
 msgid "Connect one ESP32 CH CAN device, then enable. Takes effect on the next drive."
 msgstr "先连接一个 ESP32 CH CAN 设备，再开启。下次驾驶生效。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Offroad"
+msgstr "未启动"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Connecting"
+msgstr "连接中"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Reconnected"
+msgstr "已重新连接"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Server Restarted"
+msgstr "服务端已重启"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Link Lost"
+msgstr "连接丢失"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Version Mismatch"
+msgstr "版本不匹配"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Auto (mDNS)"
+msgstr "自动 (mDNS)"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Auto (2 Mbps)"
+msgstr "自动 (2 Mbps)"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Phone NPU Status"
+msgstr "手机 NPU 状态"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Phone NPU Host"
+msgstr "手机 NPU 地址"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Phone NPU Bitrate"
+msgstr "手机 NPU 码率"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Invalid host. Use an IP address or hostname without spaces."
+msgstr "地址无效。请输入不含空格的 IP 地址或主机名。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Phone IP address or hostname. Leave empty for automatic discovery on Wi-Fi."
+msgstr "手机的 IP 地址或主机名。留空则在 Wi-Fi 上自动发现。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
+msgid "Video bitrate sent to the phone. Higher is sharper but needs a stronger Wi-Fi link."
+msgstr "发送给手机的视频码率。越高越清晰，但需要更好的 Wi-Fi 连接。"

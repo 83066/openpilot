@@ -29,23 +29,67 @@ def create_stalk_frame(template: bytes, direction: str) -> bytes:
   return bytes(data)
 
 
+class StalkFrames:
+  """Verified neutral 0x249 template, 0x311 blinker status and 0x249 TX shared by every stalk sender:
+  one template, one counter, one start cooldown."""
+
+  def __init__(self):
+    self.template = b""
+    self.template_ns = 0
+    self.warning_ns = 0
+    self.blinkers = 15
+    self.last_started_ns = -MIN_GAP_NS
+    self.last_tx_ns = -INTERVAL_NS
+    self.last_counter = -1
+
+  def observe_frame(self, now_ns: int, address: int, data: bytes, source: int) -> bool:
+    """False when a stalk or blinker-status frame fails validation."""
+    # shortcut: conventional SCCM stalk only; add other models after captured-frame validation.
+    if (address, source) == (0x249, 1):
+      if len(data) == 4 and data[0] == stalk_checksum(data) and data[2] & 15 == 0:
+        self.template, self.template_ns = bytes(data), now_ns
+        return True
+      self.template = b""
+      return False
+    if (address, source) == (0x311, 0):
+      if len(data) == 7 and data[0] == (0x14 + sum(data[1:])) & 255:
+        self.blinkers, self.warning_ns = data[3] & 15, now_ns
+        return True
+      self.warning_ns = 0
+      return False
+    return True
+
+  def template_fresh(self, now_ns: int) -> bool:
+    return bool(self.template) and 0 <= now_ns - self.template_ns <= STOCK_FRESH_NS
+
+  def warning_fresh(self, now_ns: int) -> bool:
+    return self.warning_ns > 0 and 0 <= now_ns - self.warning_ns <= WARNING_FRESH_NS
+
+  def blinker_status(self, direction: str) -> tuple[int, int]:
+    """0x311 (own, opposite) blinker status for a left/right pulse."""
+    left = direction == "left"
+    return (self.blinkers if left else self.blinkers >> 2) & 3, (self.blinkers >> 2 if left else self.blinkers) & 3
+
+  def send(self, direction: str, now_ns: int) -> list[CanData]:
+    """One frame per fresh stock counter, at most every INTERVAL_NS."""
+    if not self.template_fresh(now_ns) or now_ns - self.last_tx_ns < INTERVAL_NS or self.template[1] & 15 == self.last_counter:
+      return []
+    data = create_stalk_frame(self.template, direction)
+    self.last_tx_ns, self.last_counter = now_ns, self.template[1] & 15
+    return [CanData(0x249, data, 1)]
+
+
 class TeslaBleTurnSignals:
-  def __init__(self, enabled: bool, peer: str):
+  def __init__(self, enabled: bool, peer: str, stalk: StalkFrames | None = None):
     self.enabled = enabled
     self.peer = peer
+    self.stalk = stalk if stalk is not None else StalkFrames()
     self.received_ns = 0
     self.armed = False
     self.pending = "none"
     self.pending_ns = 0
     self.pulse = "none"
     self.pulse_ns = 0
-    self.last_started_ns = -MIN_GAP_NS
-    self.last_tx_ns = -INTERVAL_NS
-    self.last_counter = -1
-    self.template = b""
-    self.template_ns = 0
-    self.warning_ns = 0
-    self.blinkers = 15
 
   def _disarm(self):
     self.armed = False
@@ -71,19 +115,8 @@ class TeslaBleTurnSignals:
         self.pending, self.pending_ns = direction, received_ns
 
   def observe_frame(self, now_ns: int, address: int, data: bytes, source: int):
-    # shortcut: conventional SCCM stalk only; add other models after captured-frame validation.
-    if (address, source) == (0x249, 1):
-      if len(data) == 4 and data[0] == stalk_checksum(data) and data[2] & 15 == 0:
-        self.template, self.template_ns = bytes(data), now_ns
-      else:
-        self.template = b""
-        self._disarm()
-    elif (address, source) == (0x311, 0):
-      if len(data) == 7 and data[0] == (0x14 + sum(data[1:])) & 255:
-        self.blinkers, self.warning_ns = data[3] & 15, now_ns
-      else:
-        self.warning_ns = 0
-        self._disarm()
+    if not self.stalk.observe_frame(now_ns, address, data, source):
+      self._disarm()
 
   def update(self, car_state, controls_enabled: bool, now_ns: int) -> list[CanData]:
     if (not self.enabled or not controls_enabled or not car_state.canValid or
@@ -95,19 +128,18 @@ class TeslaBleTurnSignals:
     direction = self.pulse if self.pulse != "none" else self.pending
     if direction == "none":
       return []
-    stock_fresh = self.template and 0 <= now_ns - self.template_ns <= STOCK_FRESH_NS
-    warning_fresh = self.warning_ns > 0 and 0 <= now_ns - self.warning_ns <= WARNING_FRESH_NS
+    stock_fresh = self.stalk.template_fresh(now_ns)
+    warning_fresh = self.stalk.warning_fresh(now_ns)
     if self.pulse == "none":
-      if now_ns - self.pending_ns > STOCK_FRESH_NS or now_ns - self.last_started_ns < MIN_GAP_NS:
+      if now_ns - self.pending_ns > STOCK_FRESH_NS or now_ns - self.stalk.last_started_ns < MIN_GAP_NS:
         self._disarm()
         return []
-      if not stock_fresh or not warning_fresh or self.template_ns < self.pending_ns:
+      if not stock_fresh or not warning_fresh or self.stalk.template_ns < self.pending_ns:
         return []
     left = direction == "left"
     own_blinker = car_state.leftBlinker if left else car_state.rightBlinker
     opposite_blinker = car_state.rightBlinker if left else car_state.leftBlinker
-    own_status = (self.blinkers if left else self.blinkers >> 2) & 3
-    opposite_status = (self.blinkers >> 2 if left else self.blinkers) & 3
+    own_status, opposite_status = self.stalk.blinker_status(direction)
     if (opposite_blinker or opposite_status != 0 or own_status == 3 or
         (self.pulse == "none" and (own_blinker or own_status != 0))):
       self._disarm()
@@ -115,12 +147,8 @@ class TeslaBleTurnSignals:
     if self.pulse == "none":
       self.pulse, self.pulse_ns = self.pending, now_ns
       self.pending = "none"
-      self.last_started_ns = now_ns
+      self.stalk.last_started_ns = now_ns
     if not stock_fresh or not warning_fresh:
       self._disarm()
       return []
-    if now_ns - self.last_tx_ns < INTERVAL_NS or self.template[1] & 15 == self.last_counter:
-      return []
-    data = create_stalk_frame(self.template, self.pulse)
-    self.last_tx_ns, self.last_counter = now_ns, self.template[1] & 15
-    return [CanData(0x249, data, 1)]
+    return self.stalk.send(self.pulse, now_ns)

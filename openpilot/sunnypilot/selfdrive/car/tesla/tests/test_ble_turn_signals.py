@@ -22,8 +22,8 @@ def warning(bits=0):
   return bytes(data)
 
 
-def controller(direction="left", now=BASE):
-  obj = TeslaBleTurnSignals(True, PEER)
+def controller(direction="left", now=BASE, stalk=None):
+  obj = TeslaBleTurnSignals(True, PEER, stalk)
   obj.observe_intent("none", now - 200_000_000, PEER, True)
   obj.observe_intent(direction, now - 10_000_000, PEER, True)
   obj.observe_frame(now, 0x249, stock(), 1)

@@ -7,7 +7,6 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneCha
 from openpilot.sunnypilot.selfdrive.car.tesla import ble_turn_intentd
 from openpilot.sunnypilot.selfdrive.car.tesla.ble_turn_intent import decode_notification
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
-from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import TeslaBleTurnSignals
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 
 PEER = '11:22:33:44:55:66'
@@ -48,7 +47,7 @@ class TestObstaclePath(OpenpilotTestCase):
       # The latest unrelated notification must retain both independently timestamped states.
       sm = SM(bleTurnIntent=frames[-2].bleTurnIntent)
       adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)
-      adapter.turn_signals = TeslaBleTurnSignals(True, PEER)
+      adapter.turn_signals.set_ble_peer(True, PEER)
       adapter.update_context()
       state = messaging.new_message('carStateSP').carStateSP
       adapter.publish_state(state, STAMP + 1)
@@ -96,7 +95,7 @@ class TestObstaclePath(OpenpilotTestCase):
     frames = publish_frames([packet(0x247, (8 << 50) | (21 << 40)), packet(0x399, 14 << 46)])
     sm = SM(bleTurnIntent=frames[-2].bleTurnIntent)
     adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)
-    adapter.turn_signals = TeslaBleTurnSignals(True, PEER)
+    adapter.turn_signals.set_ble_peer(True, PEER)
     adapter.update_context()
     state = messaging.new_message('carStateSP').carStateSP
     adapter.publish_state(state, STAMP + 1)
@@ -128,7 +127,7 @@ class TestObstaclePath(OpenpilotTestCase):
         frames = publish_frames([packet(0x247, (10 << 50) | (req << 40)), packet(0x399, alc << 46)])
         sm = SM(bleTurnIntent=frames[-2].bleTurnIntent)
         adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)
-        adapter.turn_signals = TeslaBleTurnSignals(True, PEER)
+        adapter.turn_signals.set_ble_peer(True, PEER)
         adapter.update_context()
         state = messaging.new_message('carStateSP').carStateSP
         adapter.publish_state(state, STAMP + 1)

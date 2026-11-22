@@ -6,7 +6,6 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
-from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import TeslaBleTurnSignals
 
 PEER = "11:22:33:44:55:66"
 STAMP = 1_000_000_000
@@ -24,7 +23,7 @@ class TestLanePermission(OpenpilotTestCase):
     sm = SM(bleTurnIntent=intent)
     sm.valid = {'bleTurnIntent': True}
     adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)
-    adapter.turn_signals = TeslaBleTurnSignals(True, PEER)
+    adapter.turn_signals.set_ble_peer(True, PEER)
     state = messaging.new_message('carStateSP').carStateSP
     for status in range(64):
       intent.laneChangeState = status

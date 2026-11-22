@@ -139,8 +139,8 @@ class TestTurnVeto(TestCase):
       valid = sm.valid
       logMonoTime = sm.logMonoTime
     adapter.sm = SM(navStateSP=nav)
-    adapter.nav_owned = True
-    adapter.nav_turn_signal_pulse = True
+    adapter.turn_signals.nav_owned = True
+    adapter.turn_signals.nav_turn_signal_pulse = True
     adapter.publish_state(state, 1_000_000_001)
     self.assertTrue(state.laneTurnLeftBlocked)
     self.assertTrue(state.laneTurnRightBlocked)

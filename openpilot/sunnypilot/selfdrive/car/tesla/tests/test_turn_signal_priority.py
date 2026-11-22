@@ -25,10 +25,10 @@ class TestTurnSignalPriority(TestCase):
     self.adapter = TeslaCardAdapter("tesla", SimpleNamespace(CS=None), self.sm)
     self.adapter.ambient = Mock()
     self.adapter.ambient.take_can_sends.side_effect = lambda _: []
-    self.adapter.nav_enabled = True
-    self.adapter.nav_template, self.adapter.nav_template_ns = stock(), BASE
-    self.adapter.turn_signals = controller()
-    self.adapter.turn_signals.observe_intent("none", BASE, PEER, True)
+    self.arbiter = self.adapter.turn_signals
+    self.arbiter.nav_enabled = True
+    self.arbiter.ble = controller(stalk=self.arbiter.stalk)  # also supplies the shared 0x249/0x311 frames
+    self.arbiter.ble.observe_intent("none", BASE, PEER, True)
     self.adapter.lane_status, self.adapter.lane_status_ns = 10, BASE  # fresh CH 0x247: both sides available
     self.cs = SimpleNamespace(canValid=True, vEgo=25., leftBlinker=False, rightBlinker=False,
                               leftBlindspot=False, rightBlindspot=False, steeringPressed=False,
@@ -40,19 +40,19 @@ class TestTurnSignalPriority(TestCase):
 
   def test_neutral_ble_allows_navigation_and_continues_pulse(self):
     self.assertEqual(self.send()[0].dat[2] & 15, 2)
-    self.adapter.nav_template, self.adapter.nav_template_ns = stock(6), BASE + 50_000_000
+    self.arbiter.observe_frame(BASE + 50_000_000, 0x249, stock(6), 1)
     self.assertEqual(self.send(BASE + 50_000_000)[0].dat[2] & 15, 2)
 
   def test_ble_wins_conflict(self):
-    self.adapter.turn_signals = controller()
+    self.arbiter.ble = controller(stalk=self.arbiter.stalk)
     self.sm["bleTurnIntent"].direction = "left"
     sends = self.send()
     self.assertEqual(len(sends), 1)
     self.assertEqual(sends[0].dat[2] & 15, 6)
-    self.assertEqual(self.adapter.nav_turn, 0)
+    self.assertEqual(self.arbiter.nav_turn, 0)
 
   def test_blocked_ble_does_not_fall_back(self):
-    self.adapter.turn_signals = controller()
+    self.arbiter.ble = controller(stalk=self.arbiter.stalk)
     self.sm["bleTurnIntent"].direction = "left"
     self.cs.brakePressed = True
     self.assertEqual(self.send(), [])
@@ -75,18 +75,18 @@ class TestTurnSignalPriority(TestCase):
     now = BASE + 100_000_000
     self.sm["bleTurnIntent"].direction = "left"
     self.sm["bleTurnIntent"].receivedNanos = now
-    self.adapter.turn_signals.observe_intent("left", now, PEER, True)
-    self.adapter.turn_signals.observe_frame(now, 0x249, stock(6), 1)
-    self.adapter.turn_signals.observe_frame(now, 0x311, warning(), 0)
+    self.arbiter.ble.observe_intent("left", now, PEER, True)
+    self.arbiter.observe_frame(now, 0x249, stock(6), 1)
+    self.arbiter.observe_frame(now, 0x311, warning(), 0)
     self.assertEqual(self.send(now), [])
-    self.assertEqual(self.adapter.nav_turn, 0)
+    self.assertEqual(self.arbiter.nav_turn, 0)
 
   def test_navigation_gates_remain(self):
     for condition in ("off", "stale", "blindspot", "inactive", "slow", "no_navigation"):
       with self.subTest(condition=condition):
         self.setUp()
         if condition == "off":
-          self.adapter.nav_enabled = False
+          self.arbiter.nav_enabled = False
         if condition == "stale":
           self.sm.logMonoTime["modelDataV2SP"] -= 300_000_000
         if condition == "blindspot":
@@ -109,14 +109,21 @@ class TestTurnSignalPriority(TestCase):
     self.setUp()
     self.sm["bleTurnIntent"].direction = "left"
     self.assertEqual(self.send(), [])  # opposite direction: blocked
-    self.assertEqual(self.adapter.nav_turn, 0)
+    self.assertEqual(self.arbiter.nav_turn, 0)
+
+  def test_navigation_uses_verified_shared_frames(self):
+    self.arbiter.observe_frame(BASE, 0x311, warning(1), 0)  # fresh 0x311: left blinker active
+    self.assertEqual(self.send(), [])
+    self.setUp()
+    self.arbiter.observe_frame(BASE, 0x249, bytes(4), 1)  # bad CRC: no template to clone
+    self.assertEqual(self.send(), [])
 
   def test_recent_ble_pulse_does_not_delay_navigation(self):
-    self.adapter.turn_signals.last_started_ns = BASE - 1_000_000_000
+    self.arbiter.stalk.last_started_ns = BASE - 1_000_000_000
     self.assertEqual(self.send()[0].dat[2] & 15, 2)
 
   def test_ble_signals_before_blindspot_clears(self):
-    self.adapter.turn_signals = controller()
+    self.arbiter.ble = controller(stalk=self.arbiter.stalk)
     self.sm["bleTurnIntent"].direction = "left"
     self.cs.leftBlindspot = True
     sends = self.send()
@@ -125,12 +132,12 @@ class TestTurnSignalPriority(TestCase):
 
   def test_raw_ch_updates_do_not_disarm_a_cached_intent(self):
     self.sm.updated["bleTurnIntent"] = True
-    self.assertTrue(self.adapter.turn_signals.armed)
+    self.assertTrue(self.arbiter.ble.armed)
     self.adapter.update_context()
-    self.assertTrue(self.adapter.turn_signals.armed)
+    self.assertTrue(self.arbiter.ble.armed)
     self.sm.valid["bleTurnIntent"] = False
     self.adapter.update_context()
-    self.assertFalse(self.adapter.turn_signals.armed)
+    self.assertFalse(self.arbiter.ble.armed)
 
   def test_navigation_tap_needs_fresh_explicit_ch_availability(self):
     for status, stamp in ((10, 0), (10, BASE - 800_000_000), (8, BASE), (0, BASE), (4, BASE), (1, BASE)):

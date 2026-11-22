@@ -31,9 +31,9 @@ class TestLanePermission(OpenpilotTestCase):
       intent.laneChangeReceivedNanos = STAMP + status
       adapter.update_context()
       adapter.publish_state(state, STAMP + 100)
-      # 0 (feature disabled) and 4 (stock AP inactive) are normal while openpilot steers: not a blocker.
-      assert state.laneChangeLeftAllowed == (status in (0, 4, 8, 10)), status
-      assert state.laneChangeRightAllowed == (status in (0, 4, 9, 10)), status
+      # The stock speed and lane-line states do not add an openpilot restriction.
+      assert state.laneChangeLeftAllowed == (status in (0, 2, 3, 4, 8, 10)), status
+      assert state.laneChangeRightAllowed == (status in (0, 2, 3, 4, 9, 10)), status
     # Only an explicit, fresh CH status may block: no/expired/foreign/invalid data leaves lane changes allowed.
     intent.laneChangeState = 1
     intent.laneChangeReceivedNanos = STAMP + 100

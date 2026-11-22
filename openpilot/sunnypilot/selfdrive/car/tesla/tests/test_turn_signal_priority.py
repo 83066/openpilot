@@ -133,7 +133,8 @@ class TestTurnSignalPriority(TestCase):
     self.assertFalse(self.adapter.turn_signals.armed)
 
   def test_navigation_tap_needs_fresh_explicit_ch_availability(self):
-    for status, stamp in ((10, 0), (10, BASE - 800_000_000), (8, BASE), (0, BASE), (4, BASE), (1, BASE)):
+    for status, stamp in ((10, 0), (10, BASE - 800_000_000), (2, BASE - 800_000_000), (3, BASE - 800_000_000),
+                          (8, BASE), (0, BASE), (4, BASE), (1, BASE)):
       with self.subTest(status=status, stamp=stamp):
         self.setUp()
         self.adapter.lane_status, self.adapter.lane_status_ns = status, stamp
@@ -141,6 +142,18 @@ class TestTurnSignalPriority(TestCase):
     self.setUp()
     self.adapter.lane_status = 9  # right only
     self.assertEqual(self.send()[0].dat[2] & 15, 2)
+
+  def test_navigation_ignores_speed_and_lane_line_status(self):
+    for status in (2, 3):
+      for direction, turn in ((-1, 6), (1, 2)):
+        with self.subTest(status=status, direction=direction):
+          self.setUp()
+          self.adapter.lane_status = status
+          self.sm["modelDataV2SP"].navLaneChange = direction
+          self.assertEqual([send.dat[2] & 15 for send in self.send()], [turn])
+          state = messaging.new_message("carStateSP").carStateSP
+          self.adapter.publish_state(state, BASE)
+          self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
 
   def test_navigation_signal_lane_change_needs_fresh_ble_ch(self):
     state = messaging.new_message("carStateSP").carStateSP

@@ -35,7 +35,8 @@ LANE_STATE_REASONS = {
   38: "No rear target", 39: "Source and target lanes merge", 40: "Canceled: deferred", 41: "Turn signal latch restriction",
   42: "Autopilot is canceling", 43: "Target lane is unstable", 63: "Unknown state",
 }
-LANE_STATE_NOT_BLOCKING = (0, 4)
+LANE_STATE_IGNORED_SPEED_AND_LINES = (2, 3)
+LANE_STATE_NOT_BLOCKING = (0, 4, *LANE_STATE_IGNORED_SPEED_AND_LINES)
 OBSTACLE_REASONS = {11: "Waiting for left-side obstacle to clear", 12: "Waiting for right-side obstacle to clear",
                     13: "Waiting for left-front obstacle to clear", 14: "Waiting for right-front obstacle to clear",
                     22: "Left-side time-to-collision restriction", 24: "Right-side time-to-collision restriction"}
@@ -255,9 +256,10 @@ class TeslaCardAdapter:
     return sends
 
   def ch_available(self, direction: int, now_ns: int) -> bool:
-    """Fresh CH 0x247 explicitly allows initiation on this side (-1 left, 1 right)."""
+    """Fresh CH 0x247 permits initiation on this side (-1 left, 1 right)."""
+    available = (8, 10) if direction == -1 else (9, 10)
     return (0 < self.lane_status_ns <= now_ns and now_ns - self.lane_status_ns <= CH_FRESH_NS and
-            self.lane_status in ((8, 10) if direction == -1 else (9, 10)))
+            self.lane_status in (*available, *LANE_STATE_IGNORED_SPEED_AND_LINES))
 
   def service_params(self, params) -> None:
     now_ns = time.monotonic_ns()
@@ -308,15 +310,14 @@ class TeslaCardAdapter:
                              nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and
                              nav.navState.maneuverType in (TURN_LEFT if side == "Left" else TURN_RIGHT))
       setattr(state_sp, f"laneTurn{side}Blocked", turn_blocked)
-      # Only an explicit, fresh CH 0x247 status blocks. Missing/expired data and states 0/4 (feature off /
-      # stock AP inactive, normal while openpilot steers) stay visible as skipped but never block.
+      # Missing/expired CH data and ignored availability states remain visible as skipped checks.
       if not fresh:
         ignored.insert(0, "0x247 data is stale" if self.lane_status_ns else "0x247 no valid data received")
       elif self.lane_status not in available:
         reason = f"0x247 availability={self.lane_status}: {LANE_STATE_REASONS.get(self.lane_status, 'Undefined state')}"
         explicit_block = self.lane_status not in LANE_STATE_NOT_BLOCKING
         (reasons if self.lane_permission_check and explicit_block else ignored).insert(0, reason)
-      # A navigation-triggered signal never relies on missing CH data: it needs an explicit, fresh availability.
+      # A navigation-triggered signal needs a fresh CH status that permits the requested direction.
       if self.nav_owned and not self.ch_available(-1 if side == "Left" else 1, now):
         reasons.append("Navigation lane change: 0x247 has not confirmed availability")
       setattr(state_sp, f"laneChange{side}Allowed", not reasons)

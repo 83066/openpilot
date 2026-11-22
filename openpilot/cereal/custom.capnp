@@ -391,8 +391,17 @@ struct CarParamsSP @0x80ae746ee2596b11 {
   pcmCruiseSpeed @3 :Bool;
   intelligentCruiseButtonManagementAvailable @4 :Bool;
   enableGasInterceptor @5 :Bool;
+  dynamicTxRules @6 :List(DynamicTxRule);
 
   neuralNetworkLateralControl @2 :NeuralNetworkLateralControl;
+
+  struct DynamicTxRule {
+    bus @0 :UInt8;
+    addr @1 :UInt16;
+    len @2 :UInt8;
+    requireEngaged @3 :Bool;
+    minIntervalMs @4 :UInt16;
+  }
 
   struct NeuralNetworkLateralControl {
     model @0 :Model;

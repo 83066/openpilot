@@ -73,6 +73,41 @@ void PandaSafety::setSafetyMode(const std::vector<std::string> &params_string) {
   cereal::CarParams::SafetyModel safety_model = safety_configs[0].getSafetyModel();
   uint16_t safety_param = safety_configs[0].getSafetyParam();
 
+  // Only touch 0xe9/0xea when Tesla actually configures dynamic rules: leaving them unused avoids stalling
+  // legacy USB Panda firmware whose EP0 handler drops 0-length control reads, while new firmware auto-clears
+  // on every non-car mode transition.
+  const auto dynamic_rules = car_params_sp.getDynamicTxRules();
+  if ((safety_model == cereal::CarParams::SafetyModel::TESLA) && (dynamic_rules.size() > 0)) {
+    const auto clear_status = panda_->clear_dynamic_tx_whitelist();
+    if (!clear_status) {
+      LOGW("Panda dynamic TX whitelist clear got no status (legacy firmware?)");
+    } else if (*clear_status != panda_dynamic_tx::OK) {
+      LOGE("Panda dynamic TX whitelist clear rejected with status %d", *clear_status);
+    } else {
+      bool all_ok = true;
+      for (const auto rule : dynamic_rules) {
+        const auto status = panda_->add_dynamic_tx_whitelist(rule.getBus(), rule.getAddr(), rule.getLen(),
+                                                             rule.getRequireEngaged(), rule.getMinIntervalMs());
+        const auto addr = static_cast<unsigned int>(rule.getAddr());
+        if (!status) {
+          LOGW("Panda dynamic TX whitelist add for 0x%x got no status (legacy firmware?)", addr);
+          all_ok = false;
+          break;
+        } else if (*status != panda_dynamic_tx::OK) {
+          LOGE("Panda dynamic TX whitelist add for 0x%x rejected with status %d", addr, *status);
+          all_ok = false;
+          break;
+        } else {
+          LOGW("Panda dynamic TX whitelist added 0x%x", addr);
+        }
+      }
+      if (!all_ok) {
+        LOGE("Panda dynamic TX whitelist upload failed; clearing partial table");
+        (void)panda_->clear_dynamic_tx_whitelist();
+      }
+    }
+  }
+
   LOGW("setting safety model: %d, param: %d, alternative experience: %d, param_sp: %d", (int)safety_model, safety_param, alternative_experience, safety_param_sp);
   panda_->set_alternative_experience(alternative_experience, safety_param_sp);
   panda_->set_safety_model(safety_model, safety_param);

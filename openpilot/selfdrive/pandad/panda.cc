@@ -55,6 +55,22 @@ void Panda::set_alternative_experience(uint16_t alternative_experience, uint16_t
   handle->control_write(0xdf, alternative_experience, safety_param_sp);
 }
 
+std::optional<uint8_t> Panda::clear_dynamic_tx_whitelist() {
+  uint8_t rc = 0;
+  int ret = handle->control_read(panda_dynamic_tx::PANDA_REQ_CLEAR_DYNAMIC_TX_WHITELIST, 0, 0, &rc, 1);
+  return ret == 1 ? std::make_optional(rc) : std::nullopt;
+}
+
+std::optional<uint8_t> Panda::add_dynamic_tx_whitelist(uint8_t bus, uint16_t addr, uint8_t len, bool require_engaged, uint16_t min_interval_ms) {
+  const auto rule = panda_dynamic_tx::pack_rule(bus, addr, len, require_engaged, min_interval_ms);
+  if (!rule) {
+    return panda_dynamic_tx::INVALID;
+  }
+  uint8_t rc = 0;
+  int ret = handle->control_read(panda_dynamic_tx::PANDA_REQ_ADD_DYNAMIC_TX_WHITELIST, rule->param1, rule->param2, &rc, 1);
+  return ret == 1 ? std::make_optional(rc) : std::nullopt;
+}
+
 std::string Panda::serial_read(int port_number) {
   std::string ret;
   char buffer[USBPACKET_MAX_SIZE] = {};

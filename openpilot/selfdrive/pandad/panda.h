@@ -25,6 +25,36 @@
 
 #define PANDA_BUS_OFFSET 4
 
+namespace panda_dynamic_tx {
+
+constexpr uint8_t PANDA_REQ_CLEAR_DYNAMIC_TX_WHITELIST = 0xe9;
+constexpr uint8_t PANDA_REQ_ADD_DYNAMIC_TX_WHITELIST = 0xea;
+
+enum Status : uint8_t {
+  OK = 0,
+  LOCKED = 1,
+  PROTECTED = 2,
+  FULL = 3,
+  INVALID = 4,
+};
+
+struct PackedRule {
+  uint16_t param1;
+  uint16_t param2;
+};
+
+constexpr std::optional<PackedRule> pack_rule(uint8_t bus, uint16_t addr, uint8_t len, bool require_engaged, uint16_t min_interval_ms) {
+  if (bus != 1 || addr == 0 || addr > 0x7FF || len == 0 || len > 8 || min_interval_ms > 0x0FFF) {
+    return std::nullopt;
+  }
+  return PackedRule{
+    static_cast<uint16_t>(addr | (bus << 11) | (require_engaged << 13)),
+    static_cast<uint16_t>(len | (min_interval_ms << 4)),
+  };
+}
+
+}  // namespace panda_dynamic_tx
+
 struct __attribute__((packed)) can_header {
   uint8_t reserved : 1;
   uint8_t bus : 3;
@@ -63,6 +93,8 @@ public:
   cereal::PandaState::PandaType get_hw_type();
   void set_safety_model(cereal::CarParams::SafetyModel safety_model, uint16_t safety_param=0U);
   void set_alternative_experience(uint16_t alternative_experience, uint16_t safety_param_sp=0U);
+  std::optional<uint8_t> clear_dynamic_tx_whitelist();
+  std::optional<uint8_t> add_dynamic_tx_whitelist(uint8_t bus, uint16_t addr, uint8_t len, bool require_engaged, uint16_t min_interval_ms);
   std::string serial_read(int port_number = 0);
   void set_uart_baud(int uart, int rate);
   void set_fan_speed(uint16_t fan_speed);

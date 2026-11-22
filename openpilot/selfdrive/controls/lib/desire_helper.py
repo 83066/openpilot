@@ -18,6 +18,21 @@ TURN_DESIRES = {
   TurnDirection.turnRight: log.Desire.turnRight,
 }
 
+def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge: bool, right_edge: bool) -> None:
+  """modeld wiring: Tesla gates lane changes and junction turns on the fresh carStateSP CH verdicts."""
+  tesla = brand == 'tesla'
+  permission = sm['carStateSP']
+  fresh = sm.all_checks(['carStateSP'])
+  DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
+            not tesla or (fresh and permission.laneChangeLeftAllowed),
+            not tesla or (fresh and permission.laneChangeRightAllowed),
+            lane_change_speed_min=0. if tesla else LANE_CHANGE_SPEED_MIN,
+            left_obstacle=tesla and fresh and permission.laneChangeLeftObstacle,
+            right_obstacle=tesla and fresh and permission.laneChangeRightObstacle,
+            left_turn_blocked=tesla and (not fresh or permission.laneTurnLeftBlocked),
+            right_turn_blocked=tesla and (not fresh or permission.laneTurnRightBlocked))
+
+
 class DesireHelper:
   def __init__(self):
     self.lane_change_state = LaneChangeState.off

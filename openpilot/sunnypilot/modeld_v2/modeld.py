@@ -34,7 +34,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.common.transformations.model import get_warp_matrix
-from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LANE_CHANGE_SPEED_MIN
+from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, update_desire_helper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 from openpilot.selfdrive.modeld.modeld import (ChestnutGpuState, get_action_from_model as stock_action_from_model,
                                               LAT_SMOOTH_SECONDS as STOCK_LAT_SMOOTH_SECONDS,
@@ -543,16 +543,7 @@ def main(demo=False):
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
-      permission = sm['carStateSP']
-      permission_fresh = sm.all_checks(['carStateSP'])
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
-                CP.brand != 'tesla' or (permission_fresh and permission.laneChangeLeftAllowed),
-                CP.brand != 'tesla' or (permission_fresh and permission.laneChangeRightAllowed),
-                lane_change_speed_min=0. if CP.brand == 'tesla' else LANE_CHANGE_SPEED_MIN,
-                left_obstacle=CP.brand == 'tesla' and permission_fresh and permission.laneChangeLeftObstacle,
-                right_obstacle=CP.brand == 'tesla' and permission_fresh and permission.laneChangeRightObstacle,
-                left_turn_blocked=CP.brand == 'tesla' and (not permission_fresh or permission.laneTurnLeftBlocked),
-                right_turn_blocked=CP.brand == 'tesla' and (not permission_fresh or permission.laneTurnRightBlocked))
+      update_desire_helper(DH, sm, CP.brand, lane_change_prob, left_edge, right_edge)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid

@@ -93,6 +93,30 @@ class TestLanePermission(OpenpilotTestCase):
       assert dh.lane_change_state == LaneChangeState.preLaneChange
       assert dh.desire == 0
 
+  def test_modeld_desire_helper_wiring(self):
+    from openpilot.selfdrive.controls.lib.desire_helper import LANE_CHANGE_SPEED_MIN, update_desire_helper
+
+    class SM(dict):
+      fresh = True
+      def all_checks(self, _):
+        return self.fresh
+
+    state = messaging.new_message('carStateSP').carStateSP
+    state.laneChangeLeftAllowed = state.laneChangeRightObstacle = state.laneTurnLeftBlocked = True
+    sm = SM(carStateSP=state, carState='cs', carControl=SimpleNamespace(latActive=True))
+    for brand, fresh, allowed, speed, obstacles, turn_blocked in (
+      ('tesla', True, (True, False), 0., (False, True), (True, False)),
+      ('tesla', False, (False, False), 0., (False, False), (True, True)),  # stale CH verdicts fail closed
+      ('toyota', False, (True, True), LANE_CHANGE_SPEED_MIN, (False, False), (False, False)),
+    ):
+      dh = Mock()
+      sm.fresh = fresh
+      update_desire_helper(dh, sm, brand, .5, False, True)
+      args, kwargs = dh.update.call_args
+      assert args == ('cs', True, .5, False, True, *allowed), brand
+      assert kwargs == {'lane_change_speed_min': speed, 'left_obstacle': obstacles[0], 'right_obstacle': obstacles[1],
+                        'left_turn_blocked': turn_blocked[0], 'right_turn_blocked': turn_blocked[1]}, (brand, fresh)
+
   def test_old_party_status_is_not_a_blocker(self):
     adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
     adapter.ambient = Mock()

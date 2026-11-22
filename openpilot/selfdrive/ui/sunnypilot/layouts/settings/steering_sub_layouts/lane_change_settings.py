@@ -17,6 +17,8 @@ from openpilot.system.ui.widgets import Widget
 
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 
+CAN_CHECK_KEYS = ("TeslaLanePermissionCheck", "TeslaLaneRequestCheck", "TeslaLaneSideCheck", "TeslaLaneFrontCheck", "TeslaLaneTtcCheck")
+
 
 class LaneChangeSettingsLayout(Widget):
   def __init__(self, back_btn_callback: Callable):
@@ -84,14 +86,14 @@ class LaneChangeSettingsLayout(Widget):
       ("LaneChangeRecheck", "Recheck Obstacles During Lane Change",
        "When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, " +
        "check before starting only."),
-      ("SmartCruiseControlVision", "Vision Turn Speed Control",
-       "Slow down before bends based on predicted curvature, with no minimum speed. Requires sunnypilot longitudinal control."),
     ):
       self._feature_toggles[key] = toggle_item_sp(param=key, title=tr(title), description=tr(description))
 
     items = [self._lane_change_timer]
+    self._separators = {}
     for item in (*self._feature_toggles.values(), self._bsm_delay, self._road_edge_block):
-      items.extend((LineSeparatorSP(40), item))
+      self._separators[item] = LineSeparatorSP(40)
+      items.extend((self._separators[item], item))
 
     return items
 
@@ -114,3 +116,11 @@ class LaneChangeSettingsLayout(Widget):
     if not enable_bsm and ui_state.params.get_bool("AutoLaneChangeBsmDelay"):
       ui_state.params.remove("AutoLaneChangeBsmDelay")
     self._bsm_delay.action_item.set_enabled(enable_bsm and ui_state.params.get("AutoLaneChangeTimer", return_default=True) > AutoLaneChangeMode.NUDGE)
+
+    # Tesla-only rows; before fingerprinting (CP is None) keep the user-facing ones visible.
+    is_tesla = ui_state.CP is not None and ui_state.CP.brand == "tesla"
+    show_can_checks = is_tesla and ui_state.params.get_bool("ShowAdvancedControls")
+    for key, item in self._feature_toggles.items():
+      visible = show_can_checks if key in CAN_CHECK_KEYS else (ui_state.CP is None or is_tesla)
+      item.set_visible(visible)
+      self._separators[item].set_visible(visible)

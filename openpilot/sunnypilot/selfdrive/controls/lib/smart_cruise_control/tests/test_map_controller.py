@@ -35,6 +35,7 @@ class TestSmartCruiseControlMap(OpenpilotTestCase):
     self.params.put_bool("SmartCruiseControlMap", True, block=True)
 
     self.mem_params.put("NavMapTargetVelocities", "[]", block=True)
+    self.mem_params.put("MapTargetVelocities", "[]", block=True)
 
   def test_initial_state(self):
     assert self.scc_m.state == VisionState.disabled
@@ -340,3 +341,82 @@ def test_linux_consumer_uses_boottime(distance_env, monkeypatch):
   write_snapshot(params)
   controller.update(True, False, 25., 0., 30.)
   assert controller.v_target == 24. and calls == [7]
+
+
+# ---- source priority: phone nav (NavMapTargetVelocities) first, OSM/mapd (MapTargetVelocities + GPS) fallback ----
+CAR = (37.4000, -122.1000)
+OSM_NEAR = 0.00036  # ≈40 m north of CAR: inside the braking distance for 25 -> 24 m/s
+OSM_FAR = 0.002     # ≈222 m: not yet
+
+
+def gps_feed(lat=CAR[0], lon=CAR[1], has_fix=True):
+  from types import SimpleNamespace
+  return {"gpsLocation": SimpleNamespace(hasFix=has_fix, latitude=lat, longitude=lon)}
+
+
+def write_osm(params, points):
+  params.put("MapTargetVelocities", json.dumps([{"latitude": lat, "longitude": lon, "velocity": v} for lat, lon, v in points]),
+             block=True)
+
+
+def test_phone_nav_takes_priority_over_osm(distance_env):
+  controller, params, _ = distance_env
+  write_snapshot(params)                                          # phone: 24 m/s at 40 m
+  write_osm(params, [(CAR[0] + OSM_NEAR, CAR[1], 10.)])            # OSM: 10 m/s at ~40 m
+  controller.update(gps_feed(), True, False, 25., 0., 30.)
+  assert controller.v_target == 24.
+
+
+@pytest.mark.parametrize("nav", ["absent", "empty", "expired"])
+def test_osm_fallback_when_phone_nav_unavailable(distance_env, nav):
+  controller, params, now = distance_env
+  if nav == "empty":
+    params.put("NavMapTargetVelocities", "[]", block=True)
+  elif nav == "expired":
+    write_snapshot(params, points=[{"latitude": 37.422, "longitude": -122.084, "distance_m": 40, "velocity": 10}])
+    now[0] = 12_000_000_001
+  write_osm(params, [(CAR[0] - OSM_NEAR, CAR[1], 5.), (CAR[0], CAR[1], 30.), (CAR[0] + OSM_NEAR, CAR[1], 24.)])
+  for _ in range(2):
+    controller.update(gps_feed(), True, False, 25., 0., 30.)
+  assert controller.v_target == 24.  # the 5 m/s point is behind the nearest point: ignored
+  assert controller.is_active and controller.output_v_target == 24.
+  # mapd clears its targets -> no stale hold
+  params.put("MapTargetVelocities", "[]", block=True)
+  controller.update(gps_feed(), True, False, 25., 0., 30.)
+  assert controller.v_target == 0 and not controller.is_active
+
+
+def test_osm_far_point_waits_until_in_range(distance_env):
+  controller, params, _ = distance_env
+  write_osm(params, [(CAR[0], CAR[1], 30.), (CAR[0] + OSM_FAR, CAR[1], 24.)])
+  controller.update(gps_feed(), True, False, 25., 0., 30.)
+  assert controller.v_target == 100.
+  controller.update(gps_feed(lat=CAR[0] + OSM_FAR - OSM_NEAR), True, False, 25., 0., 30.)
+  assert controller.v_target == 24.
+
+
+def test_osm_gps_sources(distance_env):
+  controller, params, _ = distance_env
+  write_osm(params, [(CAR[0], CAR[1], 30.), (CAR[0] + OSM_NEAR, CAR[1], 24.)])
+  controller.update(True, False, 25., 0., 30.)                    # legacy call, no GPS anywhere
+  assert controller.v_target == 0
+  controller.update(gps_feed(has_fix=False), True, False, 25., 0., 30.)
+  assert controller.v_target == 0                                 # no fix and no LastGPSPosition
+  controller.update(True, False, 25., 0., 30., sm=gps_feed())     # keyword sm
+  assert controller.v_target == 24.
+  controller.update({}, True, False, 25., 0., 30.)                # sm without the GPS service, no LastGPSPosition
+  assert controller.v_target == 0
+  params.put("LastGPSPosition", json.dumps({"latitude": CAR[0], "longitude": CAR[1]}).encode(), block=True)
+  controller.update(True, False, 25., 0., 30.)                    # mapd's LastGPSPosition when sm is absent
+  assert controller.v_target == 24.
+  controller.update({}, True, False, 25., 0., 30.)                # ... or lacks the GPS service
+  assert controller.v_target == 24.
+
+
+@pytest.mark.parametrize("payload", ["{", "{}", "[{}]", '[{"latitude": 37.4, "longitude": -122.1, "velocity": 0}]',
+                                     '[{"latitude": 91, "longitude": -122.1, "velocity": 20}]', "[" * 10000 + "]" * 10000])
+def test_malformed_osm_targets_clear_without_throwing(distance_env, payload):
+  controller, params, _ = distance_env
+  params.put("MapTargetVelocities", payload, block=True)
+  controller.update(gps_feed(), True, False, 25., 0., 30.)
+  assert controller.v_target == 0

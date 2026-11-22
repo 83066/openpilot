@@ -16,7 +16,7 @@ class SmartCruiseControl:
 
   def update(self, sm: messaging.SubMaster, long_enabled: bool, long_override: bool, v_ego: float, a_ego: float, v_cruise: float) -> None:
     motion_valid = sm.all_checks(service_list=['carState']) and sm['carState'].gearShifter != 'reverse'
-    self.map.update(long_enabled, long_override, v_ego, a_ego, v_cruise, motion_valid=motion_valid)
+    self.map.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise, motion_valid=motion_valid)
     self.vision.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
 
   def cruise_decel_limit(self, a_min: float) -> float:

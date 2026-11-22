@@ -1490,3 +1490,11 @@ msgstr "關閉後不啓動 DM 進程。只能停車時修改，下次駕駛生�
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
 msgid "When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, check before starting only."
 msgstr "開啓：變道開始後，目標側盲區或所選 CH 障礙物原因出現時撤回變道意圖；關閉：只在開始前檢查。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bluetooth.py
+msgid "CH CAN turn signals"
+msgstr "CH CAN 方向燈"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bluetooth.py
+msgid "Connect one ESP32 CH CAN device, then enable. Takes effect on the next drive."
+msgstr "先連線一個 ESP32 CH CAN 裝置，再開啓。下次駕駛生效。"

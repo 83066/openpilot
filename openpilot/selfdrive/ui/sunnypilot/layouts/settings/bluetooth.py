@@ -6,6 +6,7 @@ from functools import partial
 from jeepney.wrappers import DBusErrorResponse
 from openpilot.common.params import Params
 
+from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.bluetooth_manager import BluetoothManager, BluetoothState
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.sunnypilot.widgets.list_view import ButtonActionSP, ListItemSP, ToggleActionSP
@@ -48,8 +49,9 @@ class BluetoothLayout(Widget):
                                      (bool(self._peer) or sum(d.connected for d in self._state.devices) == 1))
     self._turn_action.set_state(bool(self._peer))
     turn = ListItemSP(lambda: tr("CH CAN turn signals"), action_item=self._turn_action,
-                     description=lambda: self._peer or tr("Connect one ESP32 CH CAN device, then enable. Takes effect after restart."),
+                     description=lambda: self._peer or tr("Connect one ESP32 CH CAN device, then enable. Takes effect on the next drive."),
                      callback=self._set_turn_peer)
+    turn.set_visible(lambda: ui_state.CP is None or ui_state.CP.brand == "tesla")
     self._items = [power, address, scan, turn, error, unavailable, empty]
     self._scroller = self._child(Scroller(self._items, spacing=0, line_separator=True))
 

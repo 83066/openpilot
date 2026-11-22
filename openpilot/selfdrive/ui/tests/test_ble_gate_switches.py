@@ -40,13 +40,36 @@ def test_ignored_reason_is_visible_and_font_does_not_shrink():
   class SM(dict):
     recv_frame = {'carStateSP': 1}
     def all_checks(self, names): return True
-  ui = SimpleNamespace(CP=SimpleNamespace(brand='tesla'), sm=SM(sm), started_frame=0)
+  ui = SimpleNamespace(CP=SimpleNamespace(brand='tesla'), sm=SM(sm), started_frame=0, developer_ui=1)
   with patch.object(hud, 'ui_state', ui), patch.object(hud.gui_app, 'font', return_value=rl.Font()), \
        patch.object(hud, 'wrap_text', side_effect=lambda font, line, size, width: [line]), \
        patch.object(hud.rl, 'draw_rectangle_rec'), patch.object(hud.rl, 'draw_text_ex') as draw:
     hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 1080))
     assert draw.call_args_list
     assert all(call.args[3] >= 44 for call in draw.call_args_list)
+
+
+def test_can_overlay_hidden_unless_developer_ui():
+  state = messaging.new_message('carStateSP').carStateSP
+  class SM(dict):
+    recv_frame = {'carStateSP': 1}
+    def all_checks(self, names): return True
+  sm = SM({'carState': SimpleNamespace(leftBlindspot=False, rightBlindspot=False), 'carStateSP': state})
+  for developer_ui, cp, shown in ((None, SimpleNamespace(brand='tesla'), False), (0, SimpleNamespace(brand='tesla'), False),
+                                  (1, None, False), (3, SimpleNamespace(brand='toyota'), False),
+                                  (1, SimpleNamespace(brand='tesla'), True)):
+    ui = SimpleNamespace(CP=cp, sm=sm, started_frame=0, developer_ui=developer_ui)
+    with patch.object(hud, 'ui_state', ui), patch.object(hud.gui_app, 'font', return_value=rl.Font()), \
+         patch.object(hud, 'wrap_text', side_effect=lambda font, line, size, width: [line]), \
+         patch.object(hud.rl, 'draw_rectangle_rec') as box, patch.object(hud.rl, 'draw_text_ex'):
+      hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 1080))
+      assert box.called == shown
+
+
+def test_disabled_checks_legacy_list():
+  state = messaging.new_message('carStateSP').carStateSP
+  state.laneChangeDisabledChecks = ['TeslaLaneSideCheck', 'Unknown']
+  assert hud.disabled_checks(state) == ['Side obstacle']
 
 
 def test_settings_switches_reach_adapter():

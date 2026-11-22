@@ -25,7 +25,8 @@ LANE_STATE_REASONS = {
   38: "No rear target", 39: "Source and target lanes merge", 40: "Canceled: deferred", 41: "Turn signal latch restriction",
   42: "Autopilot is canceling", 43: "Target lane is unstable", 63: "Unknown state",
 }
-LANE_STATE_NOT_BLOCKING = (0, 4)  # feature off / stock AP inactive: normal while openpilot steers
+LANE_STATE_IGNORED_SPEED_AND_LINES = (2, 3)
+LANE_STATE_NOT_BLOCKING = (0, 4, *LANE_STATE_IGNORED_SPEED_AND_LINES)  # feature off / AP inactive / speed / lane lines: never block
 OBSTACLE_REASONS = {11: "Waiting for left-side obstacle to clear", 12: "Waiting for right-side obstacle to clear",
                     13: "Waiting for left-front obstacle to clear", 14: "Waiting for right-front obstacle to clear",
                     22: "Left-side time-to-collision restriction", 24: "Right-side time-to-collision restriction"}
@@ -59,8 +60,8 @@ def _side_codes(gate, side: str) -> tuple[list, list]:
   elif gate.laneStatus not in available:
     explicit = gate.laneStatus not in LANE_STATE_NOT_BLOCKING
     (blocks if explicit and not mask & CHECK_BITS["TeslaLanePermissionCheck"] else ignored).insert(0, ("availability", gate.laneStatus))
-  # A navigation-triggered signal never relies on missing CH data: it needs an explicit, fresh availability.
-  if gate.navOwned and not (gate.laneStatusFresh and gate.laneStatus in available):
+  # A navigation-triggered signal needs a fresh CH status that permits the requested direction.
+  if gate.navOwned and not (gate.laneStatusFresh and gate.laneStatus in (*available, *LANE_STATE_IGNORED_SPEED_AND_LINES)):
     blocks.append(("nav",))
   return blocks, ignored
 
@@ -115,8 +116,9 @@ class TeslaChLaneGate:
     return 0 < self.lane_status_ns <= now_ns and now_ns - self.lane_status_ns <= CH_FRESH_NS
 
   def ch_available(self, direction: int, now_ns: int) -> bool:
-    """Fresh CH 0x247 explicitly allows initiation on this side (-1 left, 1 right)."""
-    return self._lane_fresh(now_ns) and self.lane_status in SIDES["Left" if direction == LEFT else "Right"][0]
+    """Fresh CH 0x247 permits initiation on this side (-1 left, 1 right)."""
+    available = SIDES["Left" if direction == LEFT else "Right"][0]
+    return self._lane_fresh(now_ns) and self.lane_status in (*available, *LANE_STATE_IGNORED_SPEED_AND_LINES)
 
   def _turn_blocked(self, side: str, gate, now_ns: int, nav_turn_signal: bool) -> bool:
     # Junction turns use physical obstruction states, not lane-change speed/line/AP requirements.

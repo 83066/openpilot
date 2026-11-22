@@ -34,6 +34,10 @@ class LaneTurnController:
       self.read_params()
     self.param_read_counter += 1
 
+  def in_turn_band(self, v_ego: float) -> bool:
+    """Junction-turn speed band: a blinker here is a turn, never a lane change."""
+    return self.enabled and v_ego < self.lane_turn_value
+
   def update_lane_turn(self, blindspot_left: bool, blindspot_right: bool, left_blinker: bool, right_blinker: bool, v_ego: float,
                        *, active=True, steering_pressed=False, left_blocked=False, right_blocked=False) -> None:
     previous = self.turn_direction

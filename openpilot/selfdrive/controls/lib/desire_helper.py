@@ -49,7 +49,9 @@ class DesireHelper:
                                                left_blocked=left_turn_blocked, right_blocked=right_turn_blocked)
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 
-    if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF:
+    # A cancelled or vetoed junction turn must not fall through to a lane change (Tesla passes lane_change_speed_min=0).
+    if (not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF or
+        self.lane_turn_controller.in_turn_band(v_ego)):
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0

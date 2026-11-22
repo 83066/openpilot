@@ -5,6 +5,7 @@ from unittest.mock import Mock
 from openpilot.cereal import messaging
 
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ble_turn_signals import BASE, PEER, controller, stock, warning
 
 
@@ -29,7 +30,7 @@ class TestTurnSignalPriority(TestCase):
     self.arbiter.nav_enabled = True
     self.arbiter.ble = controller(stalk=self.arbiter.stalk)  # also supplies the shared 0x249/0x311 frames
     self.arbiter.ble.observe_intent("none", BASE, PEER, True)
-    self.adapter.lane_status, self.adapter.lane_status_ns = 10, BASE  # fresh CH 0x247: both sides available
+    self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = 10, BASE  # fresh CH 0x247: both sides available
     self.cs = SimpleNamespace(canValid=True, vEgo=25., leftBlinker=False, rightBlinker=False,
                               leftBlindspot=False, rightBlindspot=False, steeringPressed=False,
                               gasPressed=False, brakePressed=False)
@@ -143,30 +144,30 @@ class TestTurnSignalPriority(TestCase):
     for status, stamp in ((10, 0), (10, BASE - 800_000_000), (8, BASE), (0, BASE), (4, BASE), (1, BASE)):
       with self.subTest(status=status, stamp=stamp):
         self.setUp()
-        self.adapter.lane_status, self.adapter.lane_status_ns = status, stamp
+        self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = status, stamp
         self.assertEqual(self.send(), [])
     self.setUp()
-    self.adapter.lane_status = 9  # right only
+    self.adapter.lane_gate.lane_status = 9  # right only
     self.assertEqual(self.send()[0].dat[2] & 15, 2)
 
   def test_navigation_signal_lane_change_needs_fresh_ble_ch(self):
     state = messaging.new_message("carStateSP").carStateSP
     self.assertEqual(len(self.send()), 1)
-    self.adapter.lane_status_ns = 0  # BLE CH data lost after the tap
+    self.adapter.lane_gate.lane_status_ns = 0  # BLE CH data lost after the tap
     self.adapter.publish_state(state, BASE + 10_000_000)
     self.assertFalse(state.laneChangeRightAllowed)
     self.assertFalse(state.laneChangeLeftAllowed)
-    self.assertTrue(state.laneChangeRightBlockReasons)
+    self.assertTrue(describe_lane_gate(state.teslaLaneGate, "Right")[0])
     self.cs.rightBlinker = True  # navigation blinker flashing: still a navigation lane change
     self.send(BASE + 2_000_000_000)
     self.adapter.publish_state(state, BASE + 2_000_000_000)
     self.assertFalse(state.laneChangeRightAllowed)
-    self.adapter.lane_status, self.adapter.lane_status_ns = 10, BASE + 2_000_000_000
+    self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = 10, BASE + 2_000_000_000
     self.adapter.publish_state(state, BASE + 2_100_000_000)
     self.assertTrue(state.laneChangeRightAllowed)
     self.cs.rightBlinker = False
     self.send(BASE + 3_000_000_000)
     self.send(BASE + 4_100_000_000)  # blinker off for > 1 s: navigation no longer owns it
-    self.adapter.lane_status_ns = 0
+    self.adapter.lane_gate.lane_status_ns = 0
     self.adapter.publish_state(state, BASE + 4_100_000_000)
     self.assertTrue(state.laneChangeRightAllowed)  # driver-initiated rule: missing CH data does not block

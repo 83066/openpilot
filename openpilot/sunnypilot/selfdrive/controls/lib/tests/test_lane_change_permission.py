@@ -6,6 +6,7 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
 
 PEER = "11:22:33:44:55:66"
 STAMP = 1_000_000_000
@@ -41,7 +42,8 @@ class TestLanePermission(OpenpilotTestCase):
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
     adapter.publish_state(state, STAMP + 750_000_101)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-    assert not state.laneChangeLeftBlockReasons and '0x247 data is stale' in state.laneChangeLeftIgnoredReasons[0]
+    blocks, ignored = describe_lane_gate(state.teslaLaneGate, 'Left')
+    assert not blocks and '0x247 data is stale' in ignored[0]
     adapter.publish_state(state, STAMP - 1)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     intent.sourceAddress = 'wrong-peer'
@@ -58,10 +60,15 @@ class TestLanePermission(OpenpilotTestCase):
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     sm.valid['bleTurnIntent'] = True
     adapter.update_context()
-    adapter.lane_permission_check = False
+    adapter.lane_gate.checks['TeslaLanePermissionCheck'] = False
     adapter.publish_state(state, STAMP + 101)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-    assert '0x247 availability=1' in state.laneChangeLeftIgnoredReasons[0]
+    assert describe_lane_gate(state.teslaLaneGate, 'Left')[1] == ['0x247 availability=1: Road not suitable']
+    assert disabled_check_keys(state.teslaLaneGate.disabledChecksMask) == ['TeslaLanePermissionCheck']
+    # Reason text is built on demand only: the 100 Hz message carries no strings.
+    assert not any(len(getattr(state, f)) for f in ('laneChangeLeftBlockReasons', 'laneChangeRightBlockReasons',
+                                                    'laneChangeLeftIgnoredReasons', 'laneChangeRightIgnoredReasons',
+                                                    'laneChangeDisabledChecks'))
 
   def test_permission_only_starts_maneuver_and_bsm_still_rechecks(self):
     for left in (True, False):
@@ -95,5 +102,5 @@ class TestLanePermission(OpenpilotTestCase):
     adapter.publish_state(state, STAMP + 1)
     # Without CH data nothing explicit blocks; party-bus 0x39B is never used as the 0x247 source.
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-    assert not state.laneChangeLeftBlockReasons and not state.laneChangeRightBlockReasons
-    assert state.laneChangeLeftIgnoredReasons[0] == '0x247 no valid data received'
+    assert describe_lane_gate(state.teslaLaneGate, 'Left') == ([], ['0x247 no valid data received'])
+    assert describe_lane_gate(state.teslaLaneGate, 'Right') == ([], ['0x247 no valid data received'])

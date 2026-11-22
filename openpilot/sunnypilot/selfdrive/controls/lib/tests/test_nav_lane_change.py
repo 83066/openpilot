@@ -74,7 +74,7 @@ def test_tesla_stalk_pulse():
   a.ambient = Mock()
   a.ambient.take_can_sends.side_effect = lambda now: []
   a.turn_signals.nav_enabled = True
-  a.lane_status, a.lane_status_ns = 10, 1_000_000_000
+  a.lane_gate.lane_status, a.lane_gate.lane_status_ns = 10, 1_000_000_000
   cs = SimpleNamespace(canValid=True, vEgo=2., steeringPressed=False, gasPressed=False, brakePressed=False,
                        leftBlinker=False, rightBlinker=False, leftBlindspot=True, rightBlindspot=True)
   cc = SimpleNamespace(enabled=True, latActive=True)
@@ -97,7 +97,7 @@ def test_tesla_stalk_pulse():
   assert a.control_sends(cs, cc, 1_700_000_000) == []
   a.sm.updated['modelDataV2SP'] = True
   a.sm.logMonoTime['modelDataV2SP'] = 10_000_000_000
-  a.lane_status_ns = 10_000_000_000
+  a.lane_gate.lane_status_ns = 10_000_000_000
   a.observe_can([(10_000_000_000, [(0x249, next(idles), 1)])])
   assert len(a.control_sends(cs, cc, 10_000_000_000)) == 1
   a.sm.updated['modelDataV2SP'] = False

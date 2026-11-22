@@ -113,22 +113,22 @@ class TestTurnVeto(TestCase):
   def test_ch_turn_semantics_freshness_and_navigation_cancel(self):
     adapter = TeslaCardAdapter('tesla', S(CS=None), {})
     state = messaging.new_message('carStateSP').carStateSP
-    adapter.lane_status_ns = 1_000_000_000
+    adapter.lane_gate.lane_status_ns = 1_000_000_000
     for status in range(64):
-      adapter.lane_status = status
+      adapter.lane_gate.lane_status = status
       adapter.publish_state(state, 1_000_000_001)
       self.assertEqual(state.laneTurnLeftBlocked, status in (14, 29, 36), status)
       self.assertEqual(state.laneTurnRightBlocked, status in (14, 30, 36), status)
-    adapter.lane_status = 2
-    adapter.request_status = 20  # Slow adjacent-lane target is a lane-change condition.
-    adapter.auto_lane_status_ns = 1_000_000_000
+    adapter.lane_gate.lane_status = 2
+    adapter.lane_gate.request_status = 20  # Slow adjacent-lane target is a lane-change condition.
+    adapter.lane_gate.auto_lane_status_ns = 1_000_000_000
     for status in (0, 11, 12, 13, 14, 22, 24):
-      adapter.auto_lane_status = status
+      adapter.lane_gate.auto_lane_status = status
       adapter.publish_state(state, 1_000_000_001)
       self.assertEqual(state.laneTurnLeftBlocked, status in (11, 13, 22))
       self.assertEqual(state.laneTurnRightBlocked, status in (12, 14, 24))
-    adapter.auto_lane_status_ns = 0
-    adapter.lane_status = 29
+    adapter.lane_gate.auto_lane_status_ns = 0
+    adapter.lane_gate.lane_status = 29
     adapter.publish_state(state, 1_750_000_001)
     self.assertFalse(state.laneTurnLeftBlocked)
     adapter.publish_state(state, 999_999_999)
@@ -138,7 +138,7 @@ class TestTurnVeto(TestCase):
     class SM(dict):
       valid = sm.valid
       logMonoTime = sm.logMonoTime
-    adapter.sm = SM(navStateSP=nav)
+    adapter.lane_gate.sm = SM(navStateSP=nav)
     adapter.turn_signals.nav_owned = True
     adapter.turn_signals.nav_turn_signal_pulse = True
     adapter.publish_state(state, 1_000_000_001)
@@ -146,7 +146,7 @@ class TestTurnVeto(TestCase):
     self.assertTrue(state.laneTurnRightBlocked)
     nav.phoneLocationOk = nav.routeOk = nav.hasNavState = True
     nav.navState.maneuverType = 15
-    adapter.lane_status = 2  # Low speed / missing lanes / inactive stock AP are normal at junctions.
+    adapter.lane_gate.lane_status = 2  # Low speed / missing lanes / inactive stock AP are normal at junctions.
     adapter.publish_state(state, 1_000_000_001)
     self.assertFalse(state.laneTurnLeftBlocked)
     self.assertTrue(state.laneTurnRightBlocked)

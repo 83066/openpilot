@@ -490,6 +490,19 @@ struct CarStateSP @0xb86e6369214c01c8 {
   laneChangeDisabledChecks @12 :List(Text);
   laneTurnLeftBlocked @13 :Bool;
   laneTurnRightBlocked @14 :Bool;
+  # Raw CH lane gate inputs; reason text (@8..@12) is left empty and built on demand by ch_lane_gate.describe_lane_gate.
+  teslaLaneGate @15 :TeslaLaneGate;
+}
+
+struct TeslaLaneGate {
+  laneStatusFresh @0 :Bool;
+  laneStatusSeen @1 :Bool;
+  laneStatus @2 :UInt8;
+  requestStatus @3 :UInt8;
+  autoLaneStatusFresh @4 :Bool;
+  autoLaneStatus @5 :UInt8;
+  disabledChecksMask @6 :UInt8;  # ch_lane_gate.CHECK_BITS
+  navOwned @7 :Bool;
 }
 
 struct TeslaRoadContext {

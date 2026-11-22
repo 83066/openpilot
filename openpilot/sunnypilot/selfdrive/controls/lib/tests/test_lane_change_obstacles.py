@@ -7,6 +7,7 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneCha
 from openpilot.sunnypilot.selfdrive.car.tesla import ble_turn_intentd
 from openpilot.sunnypilot.selfdrive.car.tesla.ble_turn_intent import decode_notification
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CHECK_BITS, describe_lane_gate, disabled_check_keys
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 
 PEER = '11:22:33:44:55:66'
@@ -23,6 +24,11 @@ def packet(address, value, stamp=STAMP, flags=0, dlc=8):
   return {**decode_notification(raw), 'received_ns': stamp}
 
 
+def reason_text(state):
+  return '\n'.join(reason for side in ('Left', 'Right') for reasons in describe_lane_gate(state.teslaLaneGate, side)
+                   for reason in reasons)
+
+
 def publish_frames(frames):
   publisher = Mock()
   with patch.object(ble_turn_intentd, 'Params') as params, \
@@ -35,7 +41,6 @@ def publish_frames(frames):
 
 class TestObstaclePath(OpenpilotTestCase):
   def test_packets_cache_card_desire_and_display(self):
-    from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import lane_change_lines
     for req, alc, left_blocked, right_blocked in (
       (0, 0, False, False), (20, 0, True, False), (21, 0, False, True),
       (0, 11, True, False), (0, 12, False, True), (0, 13, True, False),
@@ -55,7 +60,7 @@ class TestObstaclePath(OpenpilotTestCase):
       assert (state.laneChangeLeftObstacle, state.laneChangeRightObstacle) == (left_blocked, right_blocked)
       cs = SimpleNamespace(vEgo=15., leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False,
                            brakePressed=False, steeringPressed=False, steeringTorque=0.)
-      lines = '\n'.join(lane_change_lines(cs, state, True))
+      lines = reason_text(state)
       if req:
         assert f'0x247 request status={req}' in lines
       if alc:
@@ -88,10 +93,9 @@ class TestObstaclePath(OpenpilotTestCase):
       adapter.publish_state(state, STAMP + 2)
       assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
       assert not state.laneChangeLeftObstacle and not state.laneChangeRightObstacle
-      assert '0x247 no valid data received' in '\n'.join(lane_change_lines(cs, state, True))
+      assert '0x247 no valid data received' in reason_text(state)
 
   def test_availability_reasons_and_expiry(self):
-    from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import lane_change_lines
     frames = publish_frames([packet(0x247, (8 << 50) | (21 << 40)), packet(0x399, 14 << 46)])
     sm = SM(bleTurnIntent=frames[-2].bleTurnIntent)
     adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)
@@ -99,27 +103,48 @@ class TestObstaclePath(OpenpilotTestCase):
     adapter.update_context()
     state = messaging.new_message('carStateSP').carStateSP
     adapter.publish_state(state, STAMP + 1)
-    assert len(state.laneChangeRightBlockReasons) == 3
+    assert len(describe_lane_gate(state.teslaLaneGate, 'Right')[0]) == 3
     assert state.laneChangeLeftAllowed
-    adapter.lane_permission_check = False
+    adapter.lane_gate.checks['TeslaLanePermissionCheck'] = False
     adapter.publish_state(state, STAMP + 1)
     assert not state.laneChangeRightAllowed  # Availability switch cannot bypass an obstacle.
-    assert len(state.laneChangeRightBlockReasons) == 2
+    assert len(describe_lane_gate(state.teslaLaneGate, 'Right')[0]) == 2
+    assert disabled_check_keys(state.teslaLaneGate.disabledChecksMask) == ['TeslaLanePermissionCheck']
     adapter.publish_state(state, STAMP + 750_000_001)
     assert state.laneChangeRightAllowed and not state.laneChangeRightObstacle
-    adapter.lane_permission_check = True
+    adapter.lane_gate.checks['TeslaLanePermissionCheck'] = True
     adapter.publish_state(state, STAMP + 750_000_001)
-    assert state.laneChangeRightAllowed and not state.laneChangeRightBlockReasons
-    assert list(state.laneChangeRightIgnoredReasons) == ['0x247 data is stale']
-    cs = SimpleNamespace(leftBlindspot=True, rightBlindspot=True)
-    lines = '\n'.join(lane_change_lines(cs, state, True))
-    assert 'DAS_blindSpotRearLeft' in lines and 'DAS_blindSpotRearRight' in lines
-    assert 'carStateSP data is invalid or stale' in '\n'.join(lane_change_lines(cs, state, False))
+    assert state.laneChangeRightAllowed and describe_lane_gate(state.teslaLaneGate, 'Right') == ([], ['0x247 data is stale'])
+    assert describe_lane_gate(state.teslaLaneGate, 'Right', tr_fn=lambda text: f'<{text}>')[1] == ['<0x247 data is stale>']
     sm['bleTurnIntent'].sourceAddress = 'wrong-peer'
     adapter.update_context()
     adapter.publish_state(state, STAMP + 1)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     assert not state.laneChangeLeftObstacle and not state.laneChangeRightObstacle
+
+  def test_each_obstacle_switch_both_sides(self):
+    for key, request, status in [('TeslaLaneRequestCheck', 20, 0), ('TeslaLaneRequestCheck', 21, 0),
+                                 ('TeslaLaneSideCheck', 0, 11), ('TeslaLaneSideCheck', 0, 12),
+                                 ('TeslaLaneFrontCheck', 0, 13), ('TeslaLaneFrontCheck', 0, 14),
+                                 ('TeslaLaneTtcCheck', 0, 22), ('TeslaLaneTtcCheck', 0, 24)]:
+      adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+      gate = adapter.lane_gate
+      gate.lane_status, gate.lane_status_ns = 10, STAMP
+      gate.request_status, gate.auto_lane_status, gate.auto_lane_status_ns = request, status, STAMP
+      side = 'Left' if request == 20 or status in (11, 13, 22) else 'Right'
+      state = messaging.new_message('carStateSP').carStateSP
+      for enabled in (True, False, True):
+        gate.checks[key] = enabled
+        adapter.publish_state(state, STAMP + 1)
+        assert getattr(state, f'laneChange{side}Allowed') == (not enabled)
+        assert getattr(state, f'laneChange{side}Obstacle') == enabled
+        assert bool(describe_lane_gate(state.teslaLaneGate, side)[1]) == (not enabled)
+        assert state.teslaLaneGate.disabledChecksMask == (0 if enabled else CHECK_BITS[key])
+      # A second independent blocker still wins when this one is disabled.
+      gate.checks[key] = False
+      gate.lane_status = 1  # explicit "road not suitable"; 0/4 no longer block
+      adapter.publish_state(state, STAMP + 1)
+      assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
 
   def test_invalid_frames_and_no_false_obstacles(self):
     for req in range(32):

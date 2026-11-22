@@ -60,7 +60,8 @@ class BluetoothLayout(Widget):
     self._future = self._executor.submit(operation)
 
   def _set_turn_peer(self):
-    self._peer = next(d.address for d in self._state.devices if d.connected) if self._turn_action.get_state() else ""
+    self._peer = next((d.address for d in self._state.devices if d.connected), "") if self._turn_action.get_state() else ""
+    self._turn_action.set_state(bool(self._peer))
     self._params.put("TeslaBleTurnSignalDevice", self._peer, block=True)
 
   def show_event(self):

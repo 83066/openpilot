@@ -38,20 +38,32 @@ def test_bitrate_presets():
 
 
 def test_items_persist_and_hide_with_chestnut():
-  with OpenpilotPrefix(), patch.object(gui_app, "font", return_value=rl.Font()):
+  with OpenpilotPrefix(), patch.object(gui_app, "font", return_value=rl.Font()), patch.object(npu, "monotonic", return_value=10) as clock:
     params = Params()
+    params.put("BigmodelLinkState", "connected", block=True)
     with patch.object(ui_state, "params", params), patch.object(ui_state, "chestnut_present", False):
       items = npu.PhoneNpuItems()
       assert all(item.is_visible for item in items.items)
+      assert "next drive" in items.host.description
+      assert items.status.action_item.text == "Connected"
+      assert items.host.action_item.text == "Auto (mDNS)"
+      assert items.bitrate.action_item.text == "Auto (2 Mbps)"
       items._on_host(DialogResult.CONFIRM, " 192.168.1.20 ")
       assert params.get("BigmodelServerHost") == "192.168.1.20"
+      assert items.host.action_item.text == "192.168.1.20"
       items._on_host(DialogResult.CONFIRM, "bad host")
       assert items._host_error and params.get("BigmodelServerHost") == "192.168.1.20"
       items._on_host(DialogResult.CANCEL, "")
       assert params.get("BigmodelServerHost") == "192.168.1.20"
       items._on_host(DialogResult.CONFIRM, "")
       assert not items._host_error and not params.get("BigmodelServerHost")  # empty reads back as None = Auto
+      assert items.host.action_item.text == "Auto (mDNS)"
       items.bitrate.callback()
       assert params.get("BigmodelEncoderBitrate") == "1000000"
+      assert items.bitrate.action_item.text == "1 Mbps"
+      params.remove("BigmodelLinkState")
+      assert items.status.action_item.text == "Connected"
+      clock.return_value = 10.5
+      assert items.status.action_item.text == "Offroad"
       ui_state.chestnut_present = True
       assert not any(item.is_visible for item in items.items)

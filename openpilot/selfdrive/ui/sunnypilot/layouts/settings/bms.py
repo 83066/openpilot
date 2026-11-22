@@ -6,10 +6,14 @@ from openpilot.cereal import messaging
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.car.tesla.bms import BmsState, FRAME_LENGTHS
 from openpilot.system.ui.lib.application import gui_app, FontWeight, FONT_SCALE
-from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.button import Button, ButtonStyle
+
+
+def _boottime() -> float:
+  return time.clock_gettime(getattr(time, 'CLOCK_BOOTTIME', time.CLOCK_MONOTONIC))
 
 
 class BmsLayout(Widget):
@@ -22,8 +26,8 @@ class BmsLayout(Widget):
     self._car_fingerprint = None
     self.page = 0
     self._display = (float('-inf'), None, None)
-    self.tabs = [Button(label, click_callback=lambda index=i: self._select_page(index), font_size=42)
-                 for i, label in enumerate((tr('Overview'), tr('Cells'), tr('Diagnostics')))]
+    self.tabs = [Button(lambda label=label: tr(label), click_callback=lambda index=i: self._select_page(index), font_size=42)
+                 for i, label in enumerate((tr_noop('Overview'), tr_noop('Cells'), tr_noop('Diagnostics')))]
     for tab in self.tabs:
       self._child(tab)
 
@@ -59,8 +63,8 @@ class BmsLayout(Widget):
       self._sync_subscription()
     if self.sock is None:
       return
-    now = time.monotonic()
-    for _ in range(200):  # bounded UI work; timestamp is the message's monotonic time
+    now = _boottime()
+    for _ in range(200):  # bounded UI work; CAN timestamps use the boot-time clock
       msg = messaging.recv_one_or_none(self.sock)
       if msg is None:
         break
@@ -110,7 +114,7 @@ class BmsLayout(Widget):
       self._text(note, x, rect.y+rect.height-57*scale, 34*scale, self.muted)
 
   def _render(self, rect):
-    now = time.monotonic()
+    now = _boottime()
     data = self._display_data(now)
     self.scale = min(1., rect.width/1560, rect.height/1030)
     s = self.scale

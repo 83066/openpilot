@@ -9,7 +9,7 @@ import pyray as rl
 
 from opendbc.sunnypilot.car.interfaces import has_bsm
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, option_item_sp, LineSeparatorSP
 from openpilot.system.ui.widgets.network import NavButton
 from openpilot.system.ui.widgets.scroller_tici import Scroller
@@ -68,26 +68,27 @@ class LaneChangeSettingsLayout(Widget):
 
     self._feature_toggles = {"NavLaneChange": self._nav_lane_change}
     for key, title, description in (
-      ("TeslaLanePermissionCheck", "Stock Lane Change Availability",
-       "Check CH 0x247 before starting a lane change. 8 allows left, 9 allows right, and 10 allows both. Other states or stale " +
-       "data block the start. Turn off to skip this check."),
-      ("TeslaLaneRequestCheck", "0x247 Slow Vehicle Check",
-       "Left 20 / right 21. On by default. When off, this check does not block the start or trigger a recheck, but the reason " +
-       "is shown as skipped. Takes about one second. Change while parked."),
-      ("TeslaLaneSideCheck", "0x399 Side Obstacle Check",
-       "Left 11 / right 12. On by default. When off, this check does not block the start or trigger a recheck, but the reason " +
-       "is shown as skipped. Takes about one second. Change while parked."),
-      ("TeslaLaneFrontCheck", "0x399 Front Obstacle Check",
-       "Left 13 / right 14. On by default. When off, this check does not block the start or trigger a recheck, but the reason " +
-       "is shown as skipped. Takes about one second. Change while parked."),
-      ("TeslaLaneTtcCheck", "0x399 Time-to-Collision Check",
-       "Left 22 / right 24. On by default. When off, this check does not block the start or trigger a recheck, but the reason " +
-       "is shown as skipped. Takes about one second. Change while parked."),
-      ("LaneChangeRecheck", "Recheck Obstacles During Lane Change",
-       "When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, " +
-       "check before starting only."),
+      ("TeslaLanePermissionCheck", tr_noop("Stock Lane Change Availability"),
+       tr_noop("Check CH 0x247 before starting a lane change. 8 allows left, 9 allows right, and 10 allows both. This check blocks "
+               "only on fresh blocking states. It skips missing or stale data and states 0, 2 (speed), 3 (lane markings), and 4. "
+               "Turn off to skip this check.")),
+      ("TeslaLaneRequestCheck", tr_noop("0x247 Slow Vehicle Check"),
+       tr_noop("Left 20 / right 21. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
+               "is shown as skipped. Takes about one second. Change while parked.")),
+      ("TeslaLaneSideCheck", tr_noop("0x399 Side Obstacle Check"),
+       tr_noop("Left 11 / right 12. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
+               "is shown as skipped. Takes about one second. Change while parked.")),
+      ("TeslaLaneFrontCheck", tr_noop("0x399 Front Obstacle Check"),
+       tr_noop("Left 13 / right 14. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
+               "is shown as skipped. Takes about one second. Change while parked.")),
+      ("TeslaLaneTtcCheck", tr_noop("0x399 Time-to-Collision Check"),
+       tr_noop("Left 22 / right 24. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
+               "is shown as skipped. Takes about one second. Change while parked.")),
+      ("LaneChangeRecheck", tr_noop("Recheck Obstacles During Lane Change"),
+       tr_noop("When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, "
+               "check before starting only.")),
     ):
-      self._feature_toggles[key] = toggle_item_sp(param=key, title=tr(title), description=tr(description))
+      self._feature_toggles[key] = toggle_item_sp(param=key, title=lambda t=title: tr(t), description=lambda d=description: tr(d))
 
     items = [self._lane_change_timer]
     self._separators = {}
@@ -102,6 +103,7 @@ class LaneChangeSettingsLayout(Widget):
     self._update_toggles()
 
   def _render(self, rect):
+    self._back_button.text = tr("Back")
     self._back_button.set_position(self._rect.x, self._rect.y + 20)
     self._back_button.render()
     # subtract button

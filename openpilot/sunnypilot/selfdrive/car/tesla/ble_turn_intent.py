@@ -43,7 +43,10 @@ def receive(address: str, seconds: float | None = None):
   clock_running = False
   last_received_ns = 0
   for packet in BluetoothManager().notifications(address, SERVICE_UUID, TX_UUID, seconds):
-    frame = decode_notification(packet)
+    try:
+      frame = decode_notification(packet)
+    except ValueError:
+      continue  # one corrupt BLE notification must not end the stream
     now_ns = time.monotonic_ns()
     source_ms = frame["source_ms"]
     if frame["record_type"] == 2 or source_ms is None:

@@ -40,3 +40,11 @@ class TestBleTurnIntent(TestCase):
       manager.return_value.notifications.return_value=iter(frames)
       decoded=list(receive("11:22:33:44:55:66"))
     self.assertEqual([v["received_ns"] for v in decoded],[1_000_000_000,1_020_000_000,1_039_600_000])
+
+  def test_corrupt_notification_is_skipped(self):
+    frames=[packet(), b"\0"*18, packet(source_ms=1010)]
+    with patch("openpilot.system.ui.lib.bluetooth_manager.BluetoothManager") as manager, \
+         patch("openpilot.sunnypilot.selfdrive.car.tesla.ble_turn_intent.time.monotonic_ns",side_effect=[1_000_000_000,1_010_000_000]):
+      manager.return_value.notifications.return_value=iter(frames)
+      decoded=list(receive("11:22:33:44:55:66"))
+    self.assertEqual([v["source_ms"] for v in decoded],[1000,1010])

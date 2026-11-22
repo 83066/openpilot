@@ -78,7 +78,13 @@ void PandaSafety::setSafetyMode(const std::vector<std::string> &params_string) {
   // on every non-car mode transition.
   const auto dynamic_rules = car_params_sp.getDynamicTxRules();
   if ((safety_model == cereal::CarParams::SafetyModel::TESLA) && (dynamic_rules.size() > 0)) {
-    const auto clear_status = panda_->clear_dynamic_tx_whitelist();
+    auto clear_status = panda_->clear_dynamic_tx_whitelist();
+    if (clear_status && (*clear_status == panda_dynamic_tx::LOCKED)) {
+      // Panda is still in a car mode (e.g. pandad restart): leaving it clears the stale table and unlocks writes.
+      LOGW("Panda dynamic TX whitelist locked; switching to NO_OUTPUT before upload");
+      panda_->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
+      clear_status = panda_->clear_dynamic_tx_whitelist();
+    }
     if (!clear_status) {
       LOGW("Panda dynamic TX whitelist clear got no status (legacy firmware?)");
     } else if (*clear_status != panda_dynamic_tx::OK) {

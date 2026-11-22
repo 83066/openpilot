@@ -7,6 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 import json
 import platform
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -189,6 +190,29 @@ def test_duplicate_snapshot_cannot_extend_original_deadline(distance_env):
   write_snapshot(params, valid_until_ns=12_000_000_000)
   controller.update(True, False, 25., 0., 30.)
   assert controller.v_target == 0
+
+
+def test_cached_snapshot_keeps_original_payload_and_enforces_expiry(distance_env, monkeypatch):
+  controller, params, now = distance_env
+  loads = Mock(wraps=json.loads)
+  monkeypatch.setattr(json, "loads", loads)
+  write_snapshot(params, valid_until_ns=10_500_000_000)
+  controller.update(True, False, 25., 0., 30.)
+
+  write_snapshot(params, valid_until_ns=12_000_000_000)
+  for _ in range(2):
+    now[0] += 50_000_000
+    controller.update(True, False, 25., 0., 30.)
+  assert controller.travelled_m == 2.5 and controller.v_target == 24.
+  assert controller.read_targets(now[0])["valid_until_ns"] == 12_000_000_000
+  assert loads.call_count == 2
+
+  now[0] = 10_500_000_001
+  controller.update(True, False, 25., 0., 30.)
+  assert controller.snapshot is None and controller.v_target == 0
+  assert controller.read_targets(now[0])["valid_until_ns"] == 12_000_000_000
+  now[0] = 12_000_000_001
+  assert controller.read_targets(now[0]) is None
 
 
 def test_out_of_order_snapshot_clears_target(distance_env):

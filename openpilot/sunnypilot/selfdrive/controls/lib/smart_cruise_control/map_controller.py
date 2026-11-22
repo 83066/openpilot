@@ -72,6 +72,7 @@ class SmartCruiseControlMap:
     self.clock = clock or (time.monotonic_ns if platform.system() == "Darwin" else
                            lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME))
     self.last_bad_log_ns = 0
+    self._json_cache = {}
     self.snapshot = None
     self.sample_time_ns = 0
     self.travelled_m = 0.0
@@ -98,6 +99,19 @@ class SmartCruiseControlMap:
     self.v_target = 0.0
     self.target_lat = self.target_lon = 0.0
 
+  def _parse_json(self, key, raw):
+    cached = self._json_cache.get(key)
+    if cached is None or cached[0] != raw:
+      try:
+        value, error = json.loads(raw), None
+      except (ValueError, TypeError, RecursionError) as exc:
+        value, error = None, str(exc)
+      cached = self._json_cache[key] = (raw, value, error)
+    _, value, error = cached
+    if error is not None:
+      raise ValueError(error)
+    return value
+
   def read_targets(self, now_ns):
     """Phone nav envelope from bigmodeld (nav_outputs.cpp MapTargetWriter); None when absent, expired or invalid.
 
@@ -108,7 +122,7 @@ class SmartCruiseControlMap:
     if raw is None:
       return None
     try:
-      snapshot = json.loads(raw)
+      snapshot = self._parse_json("NavMapTargetVelocities", raw)
       if snapshot == []:
         return None
       if not isinstance(snapshot, dict):
@@ -153,10 +167,12 @@ class SmartCruiseControlMap:
       self.travelled_m = self.v_ego * ((now_ns - sample_ns) / 1e9)
     else:
       # 重复快照只能缩短期限；不能重新扣传输延迟或重置已行驶距离。
-      snapshot["valid_until_ns"] = min(snapshot["valid_until_ns"], self.snapshot["valid_until_ns"])
-      if now_ns > snapshot["valid_until_ns"]:
+      valid_until_ns = min(snapshot["valid_until_ns"], self.snapshot["valid_until_ns"])
+      if now_ns > valid_until_ns:
         self.snapshot = None
         return None
+      if valid_until_ns < snapshot["valid_until_ns"]:
+        snapshot = {**snapshot, "valid_until_ns": valid_until_ns}
       self.travelled_m += self.v_ego * ((now_ns - previous_ns) / 1e9)
     self.snapshot = snapshot
     return [(max(0.0, p["distance_m"] - self.travelled_m), p["velocity"], p["latitude"], p["longitude"])
@@ -172,7 +188,7 @@ class SmartCruiseControlMap:
       if gps is not None and getattr(gps, "hasFix", False) and _valid_coordinate(gps.latitude, gps.longitude):
         return Coordinate(gps.latitude, gps.longitude)
     try:
-      position = json.loads(self.mem_params.get("LastGPSPosition") or "{}")
+      position = self._parse_json("LastGPSPosition", self.mem_params.get("LastGPSPosition") or "{}")
       lat, lon = position["latitude"], position["longitude"]
     except (ValueError, TypeError, KeyError, AttributeError):
       return None
@@ -184,7 +200,7 @@ class SmartCruiseControlMap:
     if position is None:
       return None
     try:
-      points = json.loads(self.mem_params.get("MapTargetVelocities") or "[]")
+      points = self._parse_json("MapTargetVelocities", self.mem_params.get("MapTargetVelocities") or "[]")
       if not isinstance(points, list):
         return None
       targets = []

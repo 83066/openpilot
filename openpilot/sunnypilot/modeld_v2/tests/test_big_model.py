@@ -4,8 +4,10 @@ import inspect
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from openpilot.sunnypilot.modeld_v2.big_model import (BIG_OUTPUT_SLICES, parse_big_outputs,
                                                   SourceBlender, BigReplyLatch, nanos_since_boot, select_frame)
@@ -79,15 +81,14 @@ def test_parse_big_outputs():
 
 
 def test_source_blender_passthrough():
-  small = {'plan': np.zeros(3, dtype=np.float32)}
+  small = {'plan': np.zeros(3, dtype=np.float32), 'only_small': np.ones(2, dtype=np.float32)}
   b = SourceBlender(fade_frames=4)
   assert b.step(small, None) is small          # w=0 直通小模型
   big = {'plan': np.ones(3, dtype=np.float32)}
   for _ in range(4):
     b.step(small, big)
   assert b.w == 1.0
-  out = b.step(small, big)
-  assert out.keys() == small.keys() and np.array_equal(out['plan'], big['plan'])  # w=1: big heads on small's key set
+  assert b.step(small, big) is big
 
 
 def test_source_blender_fade():
@@ -119,6 +120,15 @@ class _FakeSM:
     time.sleep(min(timeout, 0.05))
   def __getitem__(self, k):
     raise KeyError(k)
+
+
+def test_big_reply_latch_poll_timeout(monkeypatch):
+  monkeypatch.setattr(threading.Thread, 'start', lambda self: None)
+  update = Mock(side_effect=StopIteration)
+  latch = BigReplyLatch(SimpleNamespace(update=update))
+  with pytest.raises(StopIteration):
+    latch._run()
+  update.assert_called_once_with(1000)
 
 
 class _OneReplySM:
@@ -330,18 +340,45 @@ def test_select_frame_obeys_warmup_enable_and_link_gates():
   assert (down.source, down.deadline_ms) == ('linkDown', 0.)
 
 
-def test_select_frame_rejects_zero_reply():
-  latch = _FakeReplySelector(alive=True, result=(np.zeros(2066, dtype=np.float32), 12., 'big'))
+@pytest.mark.parametrize("invalid", [0., np.nan, np.inf, -np.inf])
+def test_select_frame_rejects_invalid_reply(invalid, monkeypatch):
+  monkeypatch.setattr(threading.Thread, 'start', lambda self: None)
+  latch = BigReplyLatch(_FakeSM())
+  t_eof = nanos_since_boot() - 12_000_000
+  latch._on_reply(t_eof, np.ones(2066, dtype=np.float32), t_eof + 12_000_000, flags=12)
+  latch.wait_for(t_eof, t_eof + 70_000_000)
+  assert latch.navigation_flags(t_eof) == 12
+
+  raw = np.zeros(2066, dtype=np.float32)
+  raw[-1] = invalid
+  latch._on_reply(t_eof, raw, t_eof + 12_000_000, flags=12)
   small = {"plan": np.array([1.], dtype=np.float32)}
-  frame = select_frame(small, latch=latch, enabled=True, run_count=5, timestamp_eof=1, deadline_after_eof_ms=70.,
+  parse_outputs = Mock()
+  frame = select_frame(small, latch=latch, enabled=True, run_count=5, timestamp_eof=t_eof, deadline_after_eof_ms=70.,
                        warmup_frames=4, current_time_ns=lambda: 10, blender=SourceBlender(),
                        action_for=lambda *_: SimpleNamespace(desiredCurvature=0., desiredAcceleration=0.,
                                                             shouldStop=False),
-                       action_t=(0., 0.),
-                       parse_outputs=lambda raw: {"plan": raw})
+                       action_t=(0., 0.), parse_outputs=parse_outputs)
+  parse_outputs.assert_not_called()
   assert frame.big_output is None and frame.eof_to_reply_ms == 12.
   assert frame.model_output is small
   assert frame.source == 'zeroOutput'
+  assert latch.navigation_flags(t_eof) == 0
+
+
+def test_select_frame_uses_only_big_action_at_full_weight():
+  small = {"plan": np.zeros(1)}
+  big = {"plan": np.ones(1)}
+  latch = _FakeReplySelector(alive=True, result=(big["plan"], 12., 'big'))
+  blender = SourceBlender(fade_frames=1)
+  blender.step(small, big)
+  action_for = Mock(return_value=SimpleNamespace(desiredCurvature=1., desiredAcceleration=-2., shouldStop=True))
+  frame = select_frame(small, latch=latch, enabled=True, run_count=5, timestamp_eof=1, deadline_after_eof_ms=70.,
+                       warmup_frames=4, current_time_ns=lambda: 10, blender=blender, action_for=action_for,
+                       action_t=(0.1, 0.2), parse_outputs=lambda _: big)
+  action_for.assert_called_once_with(big, 0.1, 0.2)
+  assert frame.model_output is big
+  assert (frame.desired_curvature, frame.desired_acceleration, frame.should_stop) == (1., -2., True)
 
 
 def test_modeld_c3_wiring_source():

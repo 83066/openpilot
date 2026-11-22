@@ -354,7 +354,7 @@ def main(demo=False):
   # Phone NPU (xlink Chipmunk via bigmodeld): used whenever a reply makes the deadline, the local model
   # runs every frame as hot standby. Not used with chestnut, which already runs the big model locally.
   phone_enabled = not model.chestnut
-  latch = BigReplyLatch(SubMaster(["bigModelReply"]), warmup_replies=BIG_WARMUP_FRAMES)
+  latch = BigReplyLatch(SubMaster(["bigModelReply"]), warmup_replies=BIG_WARMUP_FRAMES) if phone_enabled else None
   blender = SourceBlender()
   chestnut_state = ChestnutGpuState(pm, model.chestnut) if CHESTNUT else None
 
@@ -476,7 +476,7 @@ def main(demo=False):
     lat_action_t = lat_delay + frame_delay + action_delay
     long_action_t = long_delay + frame_delay + action_delay
     # The phone runs the official big model: its action_t input and action follow stock selfdrive/modeld
-    phone_action_t = (sm["lateralDelay"].lateralDelay + STOCK_LAT_SMOOTH_SECONDS + frame_delay + action_delay,
+    phone_action_t = (model.lat_delay + STOCK_LAT_SMOOTH_SECONDS + frame_delay + action_delay,
                       stock_long_delay + frame_delay + action_delay)
 
     inputs:dict[str, np.ndarray] = {
@@ -559,23 +559,24 @@ def main(demo=False):
       sp.bigActionT = list(phone_action_t)
       sp.desireClass = DH.desire
       sp.bigLatencyMs = frame.eof_to_reply_ms
-      sp.bigLateReplyCount, sp.bigLateReplyMs = latch.take_late_replies()
+      if latch is not None:
+        sp.bigLateReplyCount, sp.bigLateReplyMs = latch.take_late_replies()
       sp.cameraToModelMs = camera_to_model_ms
       sp.bigSource = frame.source
       sp.bigDeadlineMs = frame.deadline_ms
-      nav_flags = latch.navigation_flags(meta_main.timestamp_eof) if frame.big_output is not None else 0
+      nav_flags = latch.navigation_flags(meta_main.timestamp_eof) if latch is not None and frame.big_output is not None else 0
       sp.navigationModel = bool(nav_flags & 4)
       sp.navigationActive = bool(nav_flags & 8)
       cs = sm['carState']
       ready = (nav_enabled and sm.all_checks(['carState', 'carControl']) and sm['carControl'].latActive and
                cs.vEgo >= NAV_MIN_SPEED and not (cs.steeringPressed or cs.gasPressed or cs.brakePressed or
                cs.leftBlinker or cs.rightBlinker) and DH.lane_change_state == log.LaneChangeState.off)
-      signal_output = frame.big_output if frame.big_output is not None else model_output
+      left_probs, right_probs = intent_probs(frame.big_output) if frame.big_output is not None else ((), ())
       sp.navLaneChange = nav_decider.update(
         now_ns, nav_enabled and sp.navigationModel and sp.navigationActive, frame.big_output is not None,
-        *intent_probs(signal_output), ready,
+        left_probs, right_probs, ready,
         cs.leftBlindspot, cs.rightBlindspot)
-      if (stages := latch.take_stages()) is not None:
+      if latch is not None and (stages := latch.take_stages()) is not None:
         for k, v in stages.items():
           setattr(sp.bigStages, k, v)
       drivingdata_send.drivingModelData.meta.laneChangeState = DH.lane_change_state

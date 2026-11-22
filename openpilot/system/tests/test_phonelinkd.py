@@ -3,6 +3,8 @@ import socket
 import threading
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -64,10 +66,31 @@ def test_sample_buffer_window_gap_and_staleness():
   assert buf.snapshot(202.0) == ((202.0, "big"),)
 
 
+def test_sample_loop_uses_model_message_clock(monkeypatch):
+  service = "modelDataV2SP"
+  sm = Mock()
+  sm.update.side_effect = [None, StopIteration]
+  sm.updated = sm.valid = {service: True}
+  sm.logMonoTime = {service: 100_100_000_000}
+  sm.__getitem__ = Mock(return_value=SimpleNamespace(bigSource="big"))
+  monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: sm)
+  monkeypatch.setattr(phonelinkd, "time", SimpleNamespace(monotonic=lambda: 100.2, clock_gettime=lambda _: 110.2, CLOCK_BOOTTIME=7))
+  buf = SampleBuffer()
+  with pytest.raises(StopIteration):
+    phonelinkd.sample_loop(buf)
+  assert buf.snapshot(100.2) == ((100.1, "big"),)
+
+
+def test_http_server_settings():
+  with phonelinkd.make_server(SampleBuffer(), "127.0.0.1", 0) as srv:
+    assert srv.daemon_threads and srv.allow_reuse_address
+    assert srv.RequestHandlerClass.timeout == 5.0
+
+
 @pytest.fixture
 def server(monkeypatch):
   buf = SampleBuffer()
-  monkeypatch.setattr(phonelinkd, "boottime", lambda: 100.2)
+  monkeypatch.setattr(phonelinkd, "time", SimpleNamespace(monotonic=lambda: 100.2, clock_gettime=lambda _: 110.2, CLOCK_BOOTTIME=7))
   monkeypatch.setattr(phonelinkd, "is_bgm1_peer", lambda ip: ip == "127.0.0.1")
   srv = phonelinkd.make_server(buf, "127.0.0.1", 0)
   thread = threading.Thread(target=srv.serve_forever, daemon=True)

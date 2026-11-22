@@ -22,10 +22,6 @@ FRESH_S = 1.5         # a sample older than this (at receive, or vs the newest s
 TCP_ESTABLISHED = '01'
 
 
-def boottime() -> float:
-  return time.clock_gettime(time.CLOCK_BOOTTIME)
-
-
 def is_bgm1_peer(ip: str, proc_tcp_path: str = '/proc/net/tcp') -> bool:
   """True when this device has an ESTABLISHED IPv4 connection to ip:BGM1_PORT (bigmodeld -> phone)."""
   try:
@@ -77,11 +73,13 @@ def telemetry(samples, now: float, peer: bool, device: str) -> dict:
 
 
 class Handler(BaseHTTPRequestHandler):
+  timeout = 5.0
+
   def do_GET(self):
     if self.path == '/':
       data = {'service': 'phone-inference-link', 'device': socket.gethostname()}
     elif self.path == '/telemetry':
-      now = boottime()
+      now = time.monotonic()
       data = telemetry(self.server.samples.snapshot(now), now, is_bgm1_peer(self.client_address[0]), socket.gethostname())
     else:
       self.send_error(404)
@@ -98,8 +96,13 @@ class Handler(BaseHTTPRequestHandler):
     pass
 
 
+class PhoneLinkServer(ThreadingHTTPServer):
+  daemon_threads = True
+  allow_reuse_address = True
+
+
 def make_server(samples: SampleBuffer, host: str = '0.0.0.0', port: int = HTTP_PORT) -> ThreadingHTTPServer:
-  server = ThreadingHTTPServer((host, port), Handler)
+  server = PhoneLinkServer((host, port), Handler)
   server.samples = samples
   return server
 
@@ -109,7 +112,7 @@ def sample_loop(samples: SampleBuffer) -> None:
   while True:
     sm.update(1000)  # wakes on each modelDataV2SP (20 Hz) instead of spinning
     if sm.updated['modelDataV2SP'] and sm.valid['modelDataV2SP']:
-      samples.add(sm.logMonoTime['modelDataV2SP'] / 1e9, str(sm['modelDataV2SP'].bigSource), boottime())
+      samples.add(sm.logMonoTime['modelDataV2SP'] / 1e9, str(sm['modelDataV2SP'].bigSource), time.monotonic())
 
 
 def main():
@@ -126,7 +129,11 @@ def main():
       sample_loop(samples)
     finally:
       publisher.terminate()
-      publisher.wait()
+      try:
+        publisher.wait(timeout=3)
+      except subprocess.TimeoutExpired:
+        publisher.kill()
+        publisher.wait(timeout=3)
 
 
 if __name__ == '__main__':

@@ -16,6 +16,7 @@ BIGMODELD_STAGE_FIELDS = ('captureMs', 'warpMs', 'pairWaitMs', 'encodeMs', 'send
 # BigModelReply.flags：手机新建序列 / t-4 用了零图（chipmunk bgm1_server.cpp）
 REPLY_FLAG_SEQ_RESET = 1 << 0
 REPLY_FLAG_ZERO_PAIR = 1 << 1
+_PARSER = Parser()
 
 # timestamp_eof = 内核 SOF 时间戳（CLOCK_BOOTTIME）+ 传感器读出时间（camerad 推算）；与它比较的"现在"必须同钟，
 # time.monotonic 不含挂起时长，设备挂起过就整体偏移。macOS 无 BOOTTIME（同 common/timing.h）
@@ -51,7 +52,7 @@ def parse_big_outputs(raw: np.ndarray) -> dict[str, np.ndarray]:
   """raw = REPLY outputs[0:2066) f32；返回与小模型 outputs_dict 同构的解析结果。"""
   assert raw.shape == (BIG_OUTPUT_LEN,), f"bad big outputs shape {raw.shape}"
   outs = {k: raw[v][np.newaxis] for k, v in BIG_OUTPUT_SLICES.items()}
-  return Parser().parse_outputs(outs)
+  return _PARSER.parse_outputs(outs)
 
 
 class SourceBlender:
@@ -75,6 +76,8 @@ class SourceBlender:
       leg = self.big_last
     if leg is None or self.w <= 0.0:
       return small
+    if self.w >= 1.0:
+      return leg
     out = {}
     for k, v in small.items():
       lv = leg.get(k)
@@ -133,7 +136,7 @@ class BigReplyLatch:
 
   def _run(self) -> None:
     while True:
-      self._sm.update(1.0)
+      self._sm.update(1000)
       if not self._sm.updated['bigModelReply']:
         continue
       r = self._sm['bigModelReply']
@@ -155,6 +158,11 @@ class BigReplyLatch:
     with self._cv:
       accepted_eof, flags = self._accepted_navigation
       return flags if accepted_eof == t_eof else 0
+
+  def clear_navigation(self, t_eof: int) -> None:
+    with self._cv:
+      if self._accepted_navigation[0] == t_eof:
+        self._accepted_navigation = (0, 0)
 
   def wait_for(self, t_eof: int, deadline_ns: int) -> tuple[np.ndarray | None, float, str]:
     """要 tEof 匹配的当帧 REPLY：已到且按时立即返回（零等待），否则等到 deadline。
@@ -230,23 +238,23 @@ def select_frame(small_output: dict[str, np.ndarray], *, latch, enabled: bool, r
     raw, eof_to_reply_ms, source = latch.wait_for(timestamp_eof, deadline_ns)
     if not alive and raw is None:
       source = 'linkDown'
-  if raw is not None and not np.any(raw):
+  if raw is not None and (not np.all(np.isfinite(raw)) or not np.any(raw)):
     raw = None
     source = 'zeroOutput'
+    latch.clear_navigation(timestamp_eof)
 
   big_output = parse_outputs(raw) if raw is not None else None
   model_output = blender.step(small_output, big_output)
-  small_action = action_for(small_output, *action_t)
   big_leg = big_output if big_output is not None else blender.big_last
-  if big_leg is not None and blender.w > 0.0:
+  action = action_for(big_leg, *action_t) if big_leg is not None and blender.w >= 1.0 else action_for(small_output, *action_t)
+  curvature = action.desiredCurvature
+  acceleration = action.desiredAcceleration
+  should_stop = action.shouldStop
+  if big_leg is not None and 0.0 < blender.w < 1.0:
     big_action = action_for(big_leg, *action_t)
     weight = blender.w
-    curvature = (1. - weight) * small_action.desiredCurvature + weight * big_action.desiredCurvature
-    acceleration = (1. - weight) * small_action.desiredAcceleration + weight * big_action.desiredAcceleration
-    should_stop = big_action.shouldStop if weight >= 0.5 else small_action.shouldStop
-  else:
-    curvature = small_action.desiredCurvature
-    acceleration = small_action.desiredAcceleration
-    should_stop = small_action.shouldStop
+    curvature = (1. - weight) * curvature + weight * big_action.desiredCurvature
+    acceleration = (1. - weight) * acceleration + weight * big_action.desiredAcceleration
+    should_stop = big_action.shouldStop if weight >= 0.5 else should_stop
   return FrameSelection(model_output, big_output, eof_to_reply_ms, curvature, acceleration, should_stop,
                         source, deadline_ms)

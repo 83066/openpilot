@@ -37,7 +37,6 @@
 
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -77,6 +76,10 @@ struct UplinkSenderConfig {
   int connect_timeout_ms = 1000;   // 每次重连超时
   int max_connect_failures = 3;    // 连续失败升级「连接丢失」
   int poll_ms = 2;                 // 未连接的重连间隔 / socket 写阻塞的重试间隔（这两种状态无事件可等）
+  // HELLO 前断连（错版/ERR/EOF）的重连退避：首次 backoff_min_ms，逐次翻倍封顶 backoff_max_ms；
+  // notify_hello_ok 复位（否则建连即被踢会在 RT 线程上 ~2 ms 一轮狂连）
+  int backoff_min_ms = 500;
+  int backoff_max_ms = 5000;
 };
 
 class UplinkSender {
@@ -99,16 +102,18 @@ class UplinkSender {
 
   // 发送循环单步（发送线程）；返回本次是否有进展（无进展时调用方可以小睡）。
   bool step();
-  bool submit_control(ConnEpoch epoch,std::vector<uint8_t> bytes);
 
   // step() 无进展时发送线程在此等：有 submit_* / notify_disconnect 即返回 true，否则超时 false。
   // 超时按状态定、以 max_wait_ms 封顶（调用方的退出检查周期）：空闲只等事件；在途帧只等 wide
-  // 时等到假死判定点；未连接 / socket 写阻塞按 poll_ms 重试。
+  // 时等到假死判定点；未连接 / socket 写阻塞按 poll_ms 重试（HELLO 前断连退避期内等到退避结束）。
   // 已知限制：写阻塞仍是 poll_ms 轮询（只在网络卡住时出现）；要事件化需给 UplinkSocket 加带 fd 的 wait_writable。
   bool wait_for_work(int max_wait_ms);
 
   // 读侧发现断连/EOF/ERR（REPLY 接收线程）→ 走重连路径（唤醒发送线程立即重连）。
   void notify_disconnect();
+
+  // 本连接 HELLO 校验通过（REPLY 接收线程）→ 复位重连退避；此后断连立即重连。
+  void notify_hello_ok();
 
   // 码流断档（编码输出缺帧/段长超限，编码回调线程）→ 序列头门重新关门：
   // 之后第一个发出的帧必须是双路 IDR 对（断档后首帧恒为 IDR）。
@@ -158,9 +163,9 @@ class UplinkSender {
   std::condition_variable work_cv_;
   bool work_pending_ = false;  // submit_* 置位、wait_for_work 消费
   bool connected_ = false;
-  std::deque<std::vector<uint8_t>> controls_;
-  size_t control_sent_=0;
-  uint64_t control_progress_ms_=0;
+  bool hello_ok_ = false;          // 本连接已收到合法 HELLO
+  int backoff_ms_ = 0;             // 下一次 HELLO 前断连的退避量（0 = 尚未退避）
+  uint64_t next_connect_ms_ = 0;   // 退避期内不建连
   ConnEpoch conn_epoch_{};  // 每次建连 +1（kNewConnection 事件带出）
   bool stream_open_ = false;  // 序列头门：已发出合格双路 IDR 对
   int connect_failures_ = 0;

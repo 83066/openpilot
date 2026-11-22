@@ -57,7 +57,7 @@ struct VehicleSample {
   bool standstill = false;             // hypot(forward_speed, lateral_speed) < 0.1 m/s
   bool yaw_source_ok = false;
   bool speed_source_ok = false;
-  uint64_t message_time_ns = 0;        // deviceMotion logMonoTime（BOOTTIME，与 t_eof 同钟）
+  uint64_t message_time_ns = 0;        // deviceMotion 本端收到时刻（SubMaster rcv_time，BOOTTIME，与 t_eof 同钟）
 };
 
 struct DeviceMotionFlags {

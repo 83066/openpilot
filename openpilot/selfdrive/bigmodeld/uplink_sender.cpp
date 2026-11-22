@@ -130,9 +130,9 @@ bool UplinkSender::wait_for_work(int max_wait_ms) {
   std::unique_lock<std::mutex> lk(mtx_);
   int timeout_ms = max_wait_ms;
   if (!connected_) {
-    timeout_ms = std::min(timeout_ms, cfg_.poll_ms);
-  } else if (!controls_.empty()) {
-    timeout_ms=std::min(timeout_ms,cfg_.poll_ms);
+    const uint64_t now = now_();
+    const int left = now >= next_connect_ms_ ? 0 : int(next_connect_ms_ - now);
+    timeout_ms = std::min(timeout_ms, std::max(left, cfg_.poll_ms));
   } else if (has_inflight_) {
     const bool waiting_wide_only = inflight_.chunk1_done && !inflight_.has_wide;
     if (waiting_wide_only) {
@@ -152,7 +152,11 @@ bool UplinkSender::wait_for_work(int max_wait_ms) {
 void UplinkSender::drop_connection_locked() {
   sock_->close();
   connected_ = false;
-  controls_.clear();control_sent_=0;
+  if (!hello_ok_) {  // HELLO 前被断（错版/ERR/EOF）：退避，不立即重连
+    backoff_ms_ = backoff_ms_ == 0 ? cfg_.backoff_min_ms : std::min(backoff_ms_ * 2, cfg_.backoff_max_ms);
+    next_connect_ms_ = now_() + (uint64_t)backoff_ms_;
+  }
+  hello_ok_ = false;
   stream_open_ = false;  // 重连后序列头门重新关门（连接首帧必须双路 IDR 对）
   // 旧帧不得带进新连接（重连即新序列、frame_idx 归零）：静默清空
   has_inflight_ = false;
@@ -193,27 +197,12 @@ UplinkSender::WriteState UplinkSender::write_out_locked(OutFrame& f, uint64_t no
   }
 }
 
-bool UplinkSender::submit_control(ConnEpoch epoch,std::vector<uint8_t> bytes){
-  std::lock_guard<std::mutex> lock(mtx_);
-  if(!connected_ || epoch!=conn_epoch_ || controls_.size()>=2)return false;
-  if(controls_.empty())control_progress_ms_=now_();
-  controls_.push_back(std::move(bytes));work_pending_=true;work_cv_.notify_one();return true;
-}
-
 bool UplinkSender::step() {
   uint64_t now = now_();
 
   {
     std::lock_guard<std::mutex> lk(mtx_);
     if (connected_) {
-      if(!has_inflight_ && !controls_.empty()){
-        const auto& bytes=controls_.front();const int n=sock_->write_some(bytes.data()+control_sent_,bytes.size()-control_sent_);
-        if(n<0 || (n==0 && now-control_progress_ms_>=cfg_.stall_ms)){drop_connection_locked();return false;}
-        if(n==0)return false;
-        control_progress_ms_=now;control_sent_+=size_t(n);
-        if(control_sent_==bytes.size()){controls_.pop_front();control_sent_=0;}
-        return true;
-      }
       bool progress = false;
 
       // 序列头门：关门期间排队帧两路到齐即裁决（不合格整对丢弃、合格开流）
@@ -252,6 +241,7 @@ bool UplinkSender::step() {
       }
       return progress;
     }
+    if (now < next_connect_ms_) return false;  // HELLO 前断连退避中
   }
 
   // 未连接：建连在锁外做（最长 connect_timeout_ms），submit_* 走「未连接即丢」快路径
@@ -282,6 +272,14 @@ void UplinkSender::notify_disconnect() {
   if (connected_) drop_connection_locked();
   work_pending_ = true;
   work_cv_.notify_one();
+}
+
+void UplinkSender::notify_hello_ok() {
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (!connected_) return;
+  hello_ok_ = true;
+  backoff_ms_ = 0;
+  next_connect_ms_ = 0;
 }
 
 void UplinkSender::notify_stream_gap() {

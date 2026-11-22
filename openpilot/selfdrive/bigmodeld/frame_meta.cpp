@@ -210,7 +210,7 @@ void MetaProvider::set_rpy(const float rpy[3], float height, float offset) {
   rpy_[0] = rpy[0];
   rpy_[1] = rpy[1];
   rpy_[2] = rpy[2];
-  camera_height_ = height;
+  camera_height_ = (std::isfinite(height) && height > 0.f) ? height : 1.22f;  // recompute 里作除数
   camera_offset_ = 0.9 * camera_offset_ + 0.1 * offset;
   recompute_locked();
 }

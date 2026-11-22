@@ -33,7 +33,7 @@ class CerealHostIO : public HostIO {
     return host_io::resolve_host(cli_host, cli_host.empty() ? Params().get("BigmodelServerHost") : "");
   }
 
-  // Read every submitted pair (as encoderd does), --bitrate is the fallback.
+  // Calib thread, ~1 Hz (blocking disk read stays off the RT capture threads); --bitrate is the fallback.
   int poll_bitrate_bps(int fallback_bps) override {
     return host_io::parse_bitrate(params_.get("BigmodelEncoderBitrate"), fallback_bps);
   }
@@ -176,7 +176,7 @@ class CerealHostIO : public HostIO {
   }
 
   PubMaster pm_{{"bigModelReply", "navStateSP"}};
-  Params params_;                          // capture thread (bitrate) only
+  Params params_;                          // calib thread (bitrate) only
   Params link_params_;                     // under link_mtx_
   std::mutex link_mtx_;
   Params mem_params_{"/dev/shm/params"};   // SCC-map reads these (same path as the Python Params)

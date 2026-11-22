@@ -34,7 +34,6 @@ class HostIO {
   virtual std::string pinned_instance() const { return ""; }  // mDNS instance to prefer ("" = any)
 
   // ---- capture / encode threads ----
-  virtual int poll_bitrate_bps(int fallback_bps) { return fallback_bps; }  // called once per submitted pair
   virtual void on_capture_alive(int stream, uint64_t now_ns) { (void)stream, (void)now_ns; }
   virtual void on_road_encoded(uint32_t frame_idx, uint32_t frame_id, uint64_t eof_ns) {
     (void)frame_idx, (void)frame_id, (void)eof_ns;
@@ -54,6 +53,7 @@ class HostIO {
   virtual int meta_poll_ms() const { return 1000; }
   // sm = the calib thread's SubMaster after update() (meta_services() included).
   virtual void poll_meta(SubMaster* sm, MetaProvider& meta, uint64_t now_ns) = 0;
+  virtual int poll_bitrate_bps(int fallback_bps) { return fallback_bps; }  // ~1 Hz
   virtual void write_map_targets(const std::string& json) { (void)json; }
   virtual void clear_map_targets() {}  // all threads joined (startup and exit)
 };

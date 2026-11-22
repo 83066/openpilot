@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <condition_variable>
 #include <cstdio>
@@ -260,9 +261,13 @@ class BufPool {
     for (auto& b : bufs_) b.free();
   }
 
+  // 退出时返回 nullptr（编码器停转后缓冲不再归还，无限等会卡住退出）
   VisionBuf* acquire() {
     std::unique_lock<std::mutex> lk(mtx_);
-    cv_.wait(lk, [this] { return !free_.empty(); });
+    while (free_.empty()) {
+      if (do_exit) return nullptr;
+      cv_.wait_for(lk, std::chrono::milliseconds(100));
+    }
     VisionBuf* b = free_.back();
     free_.pop_back();
     return b;
@@ -299,7 +304,7 @@ struct EncoderCtx {
 class Bigmodeld {
  public:
   Bigmodeld(HostIO* host, ServerLocator* loc, int bitrate)
-      : host_(host), sock_(loc), bitrate_(bitrate), cur_bitrate_(bitrate) {
+      : host_(host), sock_(loc), bitrate_(bitrate), cur_bitrate_(bitrate), target_bitrate_(bitrate) {
     sender_ = std::make_unique<UplinkSender>(
         &sock_, [] { return (uint64_t)millis_since_boot(); }, UplinkSenderConfig{},
         [this](const UplinkEventInfo& e) { on_uplink_event(e); });
@@ -353,6 +358,7 @@ class Bigmodeld {
         geometry_rejected = false;
         // warp 进编码缓冲后立即可放回 VisionIPC 缓冲（配对等待不占上游缓冲）
         VisionBuf* dst = ctx_[sid].pool.acquire();
+        if (dst == nullptr) break;  // do_exit
         float mat[9];
         meta_.warp(sid == kWide, mat);
         const chipmunk::Nv12View src{buf->y, buf->uv, (int)buf->width, (int)buf->height,
@@ -406,7 +412,7 @@ class Bigmodeld {
         util::sleep_for(50);
         continue;
       }
-      uint8_t tmp[8192];
+      uint8_t tmp[16384];  // > kReplyWireSize：一条 REPLY 一次 recv
       int n = sock_.read_some(tmp, sizeof tmp);
       if (n < 0) {
         // EOF/错误：走重连路径；统计保留（分段遥测跨连接累计）
@@ -433,7 +439,7 @@ class Bigmodeld {
         const uint8_t* data = framer.data();
         const size_t need = framed.size;
         if (fr == MsgFramer::Result::kBadVersion) {
-          link_mark_version_mismatch();
+          link_.on_version_mismatch();  // 状态串由 fail() 的 link_mark_connecting 一次写出
           fail("协议版本不符", got_ver);
           break;
         }
@@ -453,6 +459,7 @@ class Bigmodeld {
             break;
           }
           link_session_.on_hello_ok();
+          sender_->notify_hello_ok();
           max_segment_.store(h.max_frame, std::memory_order_relaxed);  // 段长上限以 HELLO 为准（spec）
           link_.on_hello(h.instance_id);
           link_state_write();
@@ -507,8 +514,13 @@ class Bigmodeld {
     Params params;
     float calib_rpy[3] = {0.f, 0.f, 0.f};
     ExtrinsicsCalibStatus calib_status = ExtrinsicsCalibStatus::kUncalibrated;
+    uint64_t bitrate_poll_ns = 0;
     while (!do_exit) {
       sm.update(host_->meta_poll_ms());
+      if (const uint64_t t = nanos_since_boot(); bitrate_poll_ns == 0 || t - bitrate_poll_ns >= 1000000000ULL) {
+        bitrate_poll_ns = t;  // 码率 Param 读盘 1 Hz，不进实时取帧线程
+        target_bitrate_.store(host_->poll_bitrate_bps(bitrate_), std::memory_order_relaxed);
+      }
       host_->poll_meta(&sm, meta_, nanos_since_boot());
       write_pending_map_targets();
       if (sm.updated("extrinsicsCalibration")) {
@@ -541,7 +553,9 @@ class Bigmodeld {
         f.inputs_ok = dm.getInputsOK();
         f.posenet_ok = dm.getPosenetOK();
         f.calib_status = calib_status;
-        f.message_time_ns = sm["deviceMotion"].getLogMonoTime();
+        // logMonoTime 来自 Python（CLOCK_MONOTONIC），与 t_eof（BOOTTIME）休眠后不同钟：用本端收到时刻
+        const uint64_t rcv_ns = sm.rcv_time("deviceMotion");
+        f.message_time_ns = rcv_ns ? rcv_ns : nanos_since_boot();
         meta_.set_vehicle(vehicle_sample_from_device_motion(calib_rpy, v, w, f));
       }
     }
@@ -680,9 +694,9 @@ class Bigmodeld {
     need_req_wide_ |= s.request_keyframe_wide;
   }
 
-  // 每帧向宿主取码率（cereal：Params "BigmodelEncoderBitrate"，仿 encoderd）；--bitrate 为初值/缺省
+  // 每帧取 calib_thread 轮询的目标码率（cereal：Params "BigmodelEncoderBitrate"）；--bitrate 为初值/缺省
   void update_bitrate_locked() {
-    const int b = host_->poll_bitrate_bps(bitrate_);
+    const int b = target_bitrate_.load(std::memory_order_relaxed);
     if (b == cur_bitrate_) return;
     ctx_[kRoad].enc->set_bitrate(b);
     ctx_[kWide].enc->set_bitrate(b);
@@ -697,11 +711,6 @@ class Bigmodeld {
   // 断连/重连中（等 HELLO 判 blip/restart）
   void link_mark_connecting() {
     link_.on_connecting();
-    link_state_write();
-  }
-
-  void link_mark_version_mismatch() {
-    link_.on_version_mismatch();
     link_state_write();
   }
 
@@ -902,6 +911,7 @@ class Bigmodeld {
   EncoderCtx ctx_[2];
   int bitrate_;
   int cur_bitrate_;
+  std::atomic<int> target_bitrate_;  // calib_thread 写、encode_pair_locked 读
 };
 
 void usage(const HostIO& host) {

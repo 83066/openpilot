@@ -409,6 +409,7 @@ static void test_sender_stall_finish() {
                    }
                  });
   s.step();
+  s.notify_hello_ok();  // HELLO 已确认：此后断连立即重连（不退避）
   evs.clear();
 
   sock.mode = FakeSock::kBlock;
@@ -441,6 +442,7 @@ static void test_sender_stall_truncate() {
   UplinkSender s(&sock, [&] { return now; }, UplinkSenderConfig{},
                  [&](const UplinkEventInfo& e) { evs.push_back({e.ev, u32(e.frame_idx), u32(e.conn_epoch)}); });
   s.step();
+  s.notify_hello_ok();  // HELLO 已确认：此后断连立即重连（不退避）
   evs.clear();
 
   sock.mode = FakeSock::kBlock;
@@ -468,6 +470,7 @@ static void test_sender_reconnect_linklost() {
   UplinkSender s(&sock, [&] { return now; }, UplinkSenderConfig{},
                  [&](const UplinkEventInfo& e) { evs.push_back({e.ev, u32(e.frame_idx), u32(e.conn_epoch)}); });
   s.step();
+  s.notify_hello_ok();  // HELLO 已确认：此后断连立即重连（不退避）
   CHECK(evs.size() == 1 && evs[0].ev == UplinkEvent::kNewConnection && evs[0].ep == 1);
 
   // 读侧发现断连 → 重连路径
@@ -504,6 +507,7 @@ static void test_sender_submit_while_down() {
   CHECK(evs.empty());
   CHECK(s.step());
   s.step();
+  s.notify_hello_ok();  // HELLO 已确认：此后断连立即重连（不退避）
   CHECK(evs.size() == 1);  // 只有 kNewConnection，无 kFrameSent
 
   // 建连后入队一帧（头对开流），再断连 → 旧帧不发
@@ -650,6 +654,7 @@ static void test_sender_write_error() {
   UplinkSender s(&sock, [&] { return now; }, UplinkSenderConfig{},
                  [&](const UplinkEventInfo& e) { evs.push_back({e.ev, u32(e.frame_idx), u32(e.conn_epoch)}); });
   s.step();
+  s.notify_hello_ok();  // HELLO 已确认：此后断连立即重连（不退避）
 
   sock.mode = FakeSock::kErr;
   const uint8_t p[2] = {1, 2};
@@ -659,6 +664,76 @@ static void test_sender_write_error() {
   sock.mode = FakeSock::kWrite;
   CHECK(s.step());
   CHECK(s.connected());
+}
+
+// HELLO 前断连（kBadVersion/ERR/EOF 都走 notify_disconnect）：建连成功但对端立即踢 →
+// 退避 500→1000→2000→4000→5000（封顶）ms 再连，不在 RT 线程上狂连；HELLO 通过即复位
+static void test_sender_pre_hello_backoff() {
+  FakeSock sock;
+  uint64_t now = 1000;
+  std::vector<Ev> evs;
+  UplinkSender s(&sock, [&] { return now; }, UplinkSenderConfig{},
+                 [&](const UplinkEventInfo& e) { evs.push_back({e.ev, u32(e.frame_idx), u32(e.conn_epoch)}); });
+  CHECK(s.step() && sock.connect_calls == 1);
+
+  for (uint64_t gap : {500, 1000, 2000, 4000, 5000, 5000}) {
+    s.notify_disconnect();  // 未见 HELLO 即断
+    const int calls = sock.connect_calls;
+    now += gap - 1;
+    CHECK(!s.step() && !s.connected());
+    CHECK(sock.connect_calls == calls);  // 退避期内不建连
+    now += 1;
+    CHECK(s.step() && s.connected());
+    CHECK(sock.connect_calls == calls + 1);
+  }
+  CHECK(evs.back().ev == UplinkEvent::kNewConnection && evs.back().ep == 7);
+
+  // HELLO 通过 → 复位：断连立即重连，再次 HELLO 前断连从 500 ms 重新起算
+  s.notify_hello_ok();
+  s.notify_disconnect();
+  CHECK(s.step() && s.connected());
+  s.notify_disconnect();
+  now += 499;
+  CHECK(!s.step());
+  now += 1;
+  CHECK(s.step());
+
+  // 写错误同样算 HELLO 前断连（连接级退避，不只读侧）
+  sock.mode = FakeSock::kErr;
+  const uint8_t p[2] = {1, 2};
+  open_head(s, u32(s.conn_epoch()), 0, p, sizeof p, p, sizeof p);
+  s.step();
+  CHECK(!s.connected());
+  sock.mode = FakeSock::kWrite;
+  CHECK(!s.step());
+  now += 1000;
+  CHECK(s.step());
+
+  // 未连接时迟到的 HELLO 不复位退避
+  s.notify_disconnect();
+  s.notify_hello_ok();
+  now += 1999;
+  CHECK(!s.step());
+  now += 1;
+  CHECK(s.step());
+}
+
+// 发送线程等待也遵守退避：notify_disconnect 唤醒一次，之后睡到退避结束（不按 poll_ms 空转）
+static void test_sender_wait_respects_backoff() {
+  using namespace std::chrono;
+  FakeSock sock;
+  uint64_t now = 0;
+  UplinkSenderConfig cfg;
+  cfg.backoff_min_ms = 60;
+  UplinkSender s(&sock, [&] { return now; }, cfg, nullptr);
+  s.step();
+  s.notify_disconnect();
+  CHECK(s.wait_for_work(1000));  // 断连唤醒
+  CHECK(!s.step());              // 退避中
+  const auto t0 = steady_clock::now();
+  CHECK(!s.wait_for_work(1000));
+  const auto dt = steady_clock::now() - t0;
+  CHECK(dt >= milliseconds(50) && dt < milliseconds(500));
 }
 
 // =====================================================================
@@ -971,6 +1046,26 @@ static void test_meta_provider() {
   mp.warp(true, wide);
   CHECK(std::memcmp(road, h.warp_road, sizeof road) == 0);
   CHECK(std::memcmp(wide, h.warp_wide, sizeof wide) == 0);
+}
+
+// camera_height 是 recompute 的除数：非有限/≤0 回落 1.22 m，warp 仍有限
+static void test_meta_camera_height_guard() {
+  const float rpy[3] = {0.f, 0.02f, 0.01f};
+  MetaProvider ref;
+  ref.set_rpy(rpy, 1.22f, 0.3f);
+  float want[9];
+  ref.warp(false, want);
+  for (float bad : {0.f, -1.f, NAN, INFINITY}) {
+    MetaProvider mp;
+    mp.set_rpy(rpy, bad, 0.3f);
+    float road[9], wide[9];
+    mp.warp(false, road);
+    mp.warp(true, wide);
+    for (int i = 0; i < 9; i++) {
+      CHECK(std::isfinite(road[i]) && std::isfinite(wide[i]));
+      CHECK_NEAR(road[i], want[i], 1e-6);
+    }
+  }
 }
 
 // ---- v4 FRAME VEHICLE：fill → pack → parse 验最终运动语义 ----
@@ -1684,6 +1779,7 @@ static void test_sender_conn_epoch_rejects_stale() {
   UplinkSender s(&sock, [&] { return now; }, UplinkSenderConfig{},
                  [&](const UplinkEventInfo& e) { evs.push_back({e.ev, u32(e.frame_idx), u32(e.conn_epoch)}); });
   s.step();  // 连接代号 1
+  s.notify_hello_ok();  // HELLO 已确认：此后断连立即重连（不退避）
   CHECK(evs[0].ep == 1 && s.conn_epoch() == ConnEpoch{1});
   evs.clear();
 
@@ -1720,6 +1816,7 @@ static void test_sender_dropped_window_not_cross_connection() {
   UplinkSender s(&sock, [&] { return now; }, UplinkSenderConfig{},
                  [&](const UplinkEventInfo& e) { evs.push_back({e.ev, u32(e.frame_idx), u32(e.conn_epoch)}); });
   s.step();  // 连接代号 1
+  s.notify_hello_ok();  // HELLO 已确认：此后断连立即重连（不退避）
   evs.clear();
 
   const uint8_t p[2] = {1, 2};
@@ -1903,6 +2000,8 @@ int main() {
   test_sender_submit_while_down();
   test_sender_partial_writes();
   test_sender_write_error();
+  test_sender_pre_hello_backoff();
+  test_sender_wait_respects_backoff();
   test_sender_wait_for_work_wakes_on_submit();
   test_sender_wait_idle_sleeps_full_cap();
   test_sender_wait_disconnected_keeps_retry_gap();
@@ -1919,6 +2018,7 @@ int main() {
 
   test_warp_golden();
   test_meta_provider();
+  test_meta_camera_height_guard();
   test_meta_provider_model_inputs();
   test_meta_vehicle_device_motion();
   test_device_motion_transform();

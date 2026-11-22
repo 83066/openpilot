@@ -55,7 +55,6 @@ def sp_stats(end_event):
     'CarPlatformBundle',
     'CurrentRoute',
     'DevUIInfo',
-    'EnableCopyparty',
     'IntelligentCruiseButtonManagement',
     'QuietMode',
     'RainbowMode',

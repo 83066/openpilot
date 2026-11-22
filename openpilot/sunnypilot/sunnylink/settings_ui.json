@@ -2224,19 +2224,6 @@
               ]
             },
             {
-              "key": "EnableCopyparty",
-              "widget": "toggle",
-              "title": "copyparty Service",
-              "description": "copyparty is a very capable file server, you can use it to download your routes, view your logs and even make some edits on some files from your browser. Requires you to connect to your comma locally via its IP address.",
-              "enablement": [
-                {
-                  "type": "param",
-                  "key": "ShowAdvancedControls",
-                  "equals": true
-                }
-              ]
-            },
-            {
               "key": "QuickBootToggle",
               "widget": "toggle",
               "title": "Quickboot Mode",

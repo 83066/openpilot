@@ -184,3 +184,41 @@ class TestTurnSignalPriority(TestCase):
     self.adapter.lane_gate.lane_status_ns = 0
     self.adapter.publish_state(state, BASE + 4_100_000_000)
     self.assertTrue(state.laneChangeRightAllowed)  # driver-initiated rule: missing CH data does not block
+
+  def nav_turn_left(self, log_mono_time, recv_time):
+    """Route left turn ahead below lane-change speed; navStateSP stamped with the given BOOTTIME/MONOTONIC times."""
+    nav = messaging.new_message("navStateSP").navStateSP
+    nav.phoneLocationOk = nav.routeOk = nav.hasNavState = True
+    nav.navState.maneuverType, nav.navState.distanceToManeuverM = 15, 50.
+    self.sm["navStateSP"] = nav
+    self.sm.valid["navStateSP"] = True
+    self.sm.logMonoTime["navStateSP"] = log_mono_time
+    self.sm.recv_time = {"navStateSP": recv_time}
+    self.sm["modelDataV2SP"].navLaneChange = 0
+    self.cs.vEgo = 5.
+
+  def test_nav_turn_signal_survives_suspend_clock_skew(self):
+    # After a suspend CLOCK_BOOTTIME (logMonoTime) runs hours ahead of CLOCK_MONOTONIC (now_ns); recv_time is fresh.
+    self.nav_turn_left(BASE + 3 * 3600 * 1_000_000_000, BASE / 1e9)
+    self.assertEqual([send.dat[2] & 15 for send in self.send(BASE + 100_000_000)], [6])
+    state = messaging.new_message("carStateSP").carStateSP
+    self.adapter.publish_state(state, BASE + 100_000_000)
+    self.assertFalse(state.laneTurnLeftBlocked)
+    self.assertTrue(state.laneTurnRightBlocked)  # the route turns left
+    self.sm.recv_time["navStateSP"] = (BASE - 600_000_000) / 1e9
+    self.adapter.publish_state(state, BASE)
+    self.assertTrue(state.laneTurnLeftBlocked)  # a stale receive time still blocks
+
+  def test_manual_opposite_blinker_ends_navigation_ownership(self):
+    self.nav_turn_left(BASE, BASE / 1e9)
+    self.assertEqual([send.dat[2] & 15 for send in self.send()], [6])
+    self.assertTrue(self.arbiter.nav_owned)
+    self.cs.rightBlinker = True  # driver cancels left and signals right
+    self.assertEqual(self.send(BASE + 500_000_000), [])
+    self.assertEqual((self.arbiter.nav_owned, self.arbiter.nav_owned_dir, self.arbiter.nav_turn_signal_pulse), (False, 0, False))
+    state = messaging.new_message("carStateSP").carStateSP
+    self.adapter.publish_state(state, BASE + 500_000_000)
+    self.assertFalse(state.laneTurnRightBlocked)  # the left route maneuver no longer restricts the manual right turn
+    self.cs.rightBlinker, self.cs.leftBlinker = False, True
+    self.send(BASE + 600_000_000)
+    self.assertFalse(self.arbiter.nav_owned)  # released ownership does not return

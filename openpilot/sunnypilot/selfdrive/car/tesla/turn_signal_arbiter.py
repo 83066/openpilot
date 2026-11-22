@@ -1,10 +1,10 @@
 """Single owner of the C3 VEHICLE-bus 0x249 stalk: CH BLE intent wins over navigation taps."""
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import nav_state_fresh
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, PULSE_NS, StalkFrames, TeslaBleTurnSignals
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT, SPACING_NS, TurnSignal
 
 NAV_OWN_HOLD_NS = 1_000_000_000  # a navigation tap owns the blinker until it has been off this long
 MODEL_FRESH_NS = 200_000_000
-NAV_STATE_FRESH_NS = 500_000_000
 DIRECTION_NAMES = {LEFT: "left", RIGHT: "right"}
 
 
@@ -21,6 +21,7 @@ class TurnSignalArbiter:
     self.nav_turn_signal_pulse = False  # the navigation signal comes from a route turn, not a model lane change
     self.nav_own_until = 0
     self.nav_owned = False
+    self.nav_owned_dir = 0  # side the navigation tap owns; the other blinker is the driver's
 
   def set_ble_peer(self, enabled: bool, peer: str) -> None:
     self.ble = TeslaBleTurnSignals(enabled, peer, self.stalk)
@@ -33,8 +34,12 @@ class TurnSignalArbiter:
 
   def _start_nav(self, direction: int, now_ns: int, turn_signal: bool) -> None:
     self.nav_turn, self.nav_pulse_ns, self.nav_turn_signal_pulse = direction, now_ns, turn_signal
-    self.nav_own_until = now_ns + NAV_OWN_HOLD_NS
+    self.nav_own_until, self.nav_owned_dir = now_ns + NAV_OWN_HOLD_NS, direction
     self.stalk.last_started_ns = now_ns
+
+  def _release_nav(self) -> None:
+    self.nav_turn = self.nav_own_until = self.nav_owned_dir = 0
+    self.nav_owned = self.nav_turn_signal_pulse = False
 
   def _ble_conflict(self, now_ns: int) -> int:
     """Navigation direction a fresh BLE request for the other side forbids (0: none)."""
@@ -53,8 +58,7 @@ class TurnSignalArbiter:
       ble_sends = self.ble.update(cs, allowed, now_ns)
       # BLE wins while it signals. A fresh but blocked BLE request only blocks navigation in the opposite direction.
       if ble_sends or self.ble.pulse != "none":
-        self.nav_turn = 0
-        self.nav_own_until, self.nav_owned = 0, False
+        self._release_nav()
         if ble_sends:
           self.nav_last_tap = now_ns
         return ble_sends
@@ -71,15 +75,19 @@ class TurnSignalArbiter:
         ch_available(direction, now_ns)):
       self._start_nav(direction, now_ns, False)
       self.nav_last_tap = now_ns
-    elif (not self.nav_turn and self.nav_enabled and cs.canValid and car_control.enabled and self.sm.valid['navStateSP'] and
-          0 <= now_ns - self.sm.logMonoTime['navStateSP'] <= NAV_STATE_FRESH_NS):
+    elif (not self.nav_turn and self.nav_enabled and cs.canValid and car_control.enabled and nav_state_fresh(self.sm, now_ns)):
       # Navigation turn signal (xpilot): below lane-change speed, no lateral/model gates; panda still needs engagement.
       turn = self.nav_turn_signal.update(self.sm['navStateSP'], cs.vEgo, cs.leftBlinker or cs.rightBlinker, ble_conflict)
       if turn:
         self._start_nav(turn, now_ns, True)
 
-    if self.nav_own_until and (cs.leftBlinker or cs.rightBlinker):
-      self.nav_own_until = max(self.nav_own_until, now_ns + NAV_OWN_HOLD_NS)
+    if self.nav_own_until:
+      own, opposite = (cs.leftBlinker, cs.rightBlinker) if self.nav_owned_dir == LEFT else (cs.rightBlinker, cs.leftBlinker)
+      if own and not opposite and not cs.steeringPressed:
+        self.nav_own_until = max(self.nav_own_until, now_ns + NAV_OWN_HOLD_NS)
+      # The driver's opposite blinker or steering (outside the tap) takes the signal back from navigation.
+      if opposite or (cs.steeringPressed and not self.nav_turn) or now_ns >= self.nav_own_until:
+        self._release_nav()
     self.nav_owned = now_ns < self.nav_own_until
 
     pulse_over = now_ns - self.nav_pulse_ns >= PULSE_NS

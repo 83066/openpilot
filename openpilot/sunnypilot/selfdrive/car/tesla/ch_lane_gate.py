@@ -37,6 +37,16 @@ FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data
                  "nav": "Navigation lane change: 0x247 has not confirmed availability"}
 
 
+def nav_state_fresh(sm, now_ns: int) -> bool:
+  """navStateSP logMonoTime is CLOCK_BOOTTIME (C++ bigmodeld) and runs ahead of now_ns (CLOCK_MONOTONIC) after a suspend.
+  SubMaster.recv_time shares now_ns's clock (replay feeds it log time); stubs without it fall back to logMonoTime."""
+  if not sm.valid["navStateSP"]:
+    return False
+  recv_time = getattr(sm, "recv_time", {}).get("navStateSP", 0)
+  stamp = int(recv_time * 1e9) if recv_time > 0 else sm.logMonoTime["navStateSP"]
+  return 0 <= now_ns - stamp <= NAV_STATE_FRESH_NS
+
+
 def disabled_check_keys(mask: int) -> list[str]:
   return [key for key, bit in CHECK_BITS.items() if mask & bit]
 
@@ -127,7 +137,7 @@ class TeslaChLaneGate:
                (gate.autoLaneStatusFresh and self.auto_lane_status in obstacles))
     if nav_turn_signal:
       nav = self.sm["navStateSP"]
-      blocked |= not (self.sm.valid["navStateSP"] and 0 <= now_ns - self.sm.logMonoTime["navStateSP"] <= NAV_STATE_FRESH_NS and
+      blocked |= not (nav_state_fresh(self.sm, now_ns) and
                       nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and
                       nav.navState.maneuverType in (TURN_LEFT if side == "Left" else TURN_RIGHT))
     return blocked

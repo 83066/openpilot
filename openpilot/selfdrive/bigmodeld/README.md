@@ -19,6 +19,9 @@ VisionIPC 取 road（`VISION_STREAM_NARROW_ROAD`）/wide（`VISION_STREAM_WIDE_R
 | `uplink_sender.{h,cpp}` | 发送/重连状态机（可注入 socket/时钟） |
 | `frame_stages.h` | C4 本机分段计时（取帧/warp/配对/硬编/发送/等 REPLY，按 frame_idx 环形槽），随 bigModelReply 上报 |
 | `main.cc` | 进程组装：取帧/配对、V4L 编码、发送、REPLY 接收、标定线程 |
+| `host_io.h` | 宿主边界 `HostIO`（CLI/连接目标、码率、链路状态、REPLY 去向、输入元数据、弯道目标）+ 共用纯函数 |
+| `cereal_host_io.cpp` | 默认宿主：`bigModelReply`/`navStateSP`、`modelDataV2SP`、Params、mem Params `NavMapTargetVelocities` |
+| `mailbox_host_io.cpp` · `mailbox_io.{h,cpp}` | xpilot 宿主（`-DBIGMODELD_MAILBOX`）：ModelSource 邮箱、`nav.bin`/`peer` 旁路文件 |
 | `gen_warp_golden.py` | 矩阵 golden 表生成（宿主测试对照 Python ≤1e-5） |
 | `make_warp_golden.py` · `fixtures/` | warp 对 tinygrad `make_frame_prepare` 的 golden 生成与数据（`test_warp_golden.cc` 对照） |
 | `server_locator.{h,cpp}` | 服务端定位（06 号）：手动 IP / 限 wlan0 子网的 mDNS 发现（avahi-browse） |
@@ -105,7 +108,8 @@ VisionIPC 取 road（`VISION_STREAM_NARROW_ROAD`）/wide（`VISION_STREAM_WIDE_R
 ## xpilot mailbox 构建（`-DBIGMODELD_MAILBOX`）
 
 xpilot 的 lean_mici 插件把本目录原样作为上行进程（xpilot `docs/design/xpilot-native-uplink-plan.md`）。
-不定义该宏时进程行为不变；定义后只换输入输出边界，取帧/warp/编码/发送/重连全是同一份代码：
+不定义该宏时进程行为不变；定义后只换输入输出边界（`main.cc` 里唯一的 `make_host_io()` 选
+`mailbox_host_io.cpp`，编译单元列表用它与 `mailbox_io.cpp` 替换 `cereal_host_io.cpp`），取帧/warp/编码/发送/重连全是同一份代码：
 
 - 必须带 `--mailbox <ModelSource 邮箱文件>`，可选 `--pin <mDNS 实例名>`（只连这台手机，没找到仍走默认网关）。
 - desire 电平/action_t/session 来自邮箱 META（ABI 2），不读 `modelDataV2SP`。
@@ -127,6 +131,9 @@ clang++ -std=c++17 -O1 test_bigmodeld.cc frame_codec.cpp frame_meta.cpp \
         -o /tmp/test_bigmodeld && /tmp/test_bigmodeld
 # xpilot mailbox（邮箱布局、跨进程锁、REPLY→v2 正文、帧号/epoch 映射）
 clang++ -std=c++17 -O1 test_mailbox.cc mailbox_io.cpp frame_codec.cpp -o /tmp/test_mailbox && /tmp/test_mailbox
+# HostIO：共用纯函数（连接目标/码率/bigModelReply flags）+ 邮箱宿主经接口端到端
+clang++ -std=c++17 -O1 test_host_io.cc mailbox_host_io.cpp mailbox_io.cpp frame_meta.cpp frame_codec.cpp \
+        -o /tmp/test_host_io && /tmp/test_host_io
 # warp 查找表（需 arm64/NEON，Apple Silicon 可直接编）
 clang++ -std=c++17 -O1 test_warp_lut.cc warp_pack.cpp frame_meta.cpp frame_codec.cpp \
         -o /tmp/test_warp_lut && /tmp/test_warp_lut

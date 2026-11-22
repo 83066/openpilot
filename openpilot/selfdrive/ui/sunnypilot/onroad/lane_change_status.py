@@ -2,6 +2,7 @@
 import pyray as rl
 
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.wrap_text import wrap_text
@@ -15,21 +16,17 @@ def _localize_reason(reason: str) -> str:
   return f"{tr(field)}={value}: {tr(detail)}"
 
 
-try:  # shortcut: assumes ai/opus-ctrl exposes describe_lane_gate(gate, car_state) -> list[str]; verify after merge
-  from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate
-except ImportError:
-  describe_lane_gate = None
-
 CHECK_LABELS = {'TeslaLanePermissionCheck': 'Availability', 'TeslaLaneRequestCheck': 'Slow target vehicle',
                 'TeslaLaneSideCheck': 'Side obstacle', 'TeslaLaneFrontCheck': 'Front obstacle', 'TeslaLaneTtcCheck': 'Time to collision'}
 
 
 def _lane_gate(state):
-  """Structured teslaLaneGate when the schema has it and it carries data, else None (legacy lists)."""
+  """Structured teslaLaneGate when present and not overridden by legacy text fields."""
   gate = getattr(state, 'teslaLaneGate', None)
-  if gate is None or describe_lane_gate is None:
+  if gate is None:
     return None
-  legacy = any(getattr(state, f"laneChange{side}{kind}Reasons") for side in ("Left", "Right") for kind in ("Block", "Ignored"))
+  legacy = (any(getattr(state, f"laneChange{side}{kind}Reasons") for side in ("Left", "Right") for kind in ("Block", "Ignored"))
+            or bool(state.laneChangeDisabledChecks))
   active = (gate.laneStatusSeen or gate.laneStatusFresh or gate.autoLaneStatusFresh or gate.disabledChecksMask or gate.navOwned
             or not legacy)
   return gate if active else None
@@ -38,7 +35,7 @@ def _lane_gate(state):
 def disabled_checks(state):
   gate = _lane_gate(state)
   if gate is not None:
-    keys = [key for bit, key in enumerate(CHECK_LABELS) if gate.disabledChecksMask & (1 << bit)]
+    keys = [key for key in disabled_check_keys(gate.disabledChecksMask) if key in CHECK_LABELS]
   else:
     keys = [key for key in state.laneChangeDisabledChecks if key in CHECK_LABELS]
   return [tr(CHECK_LABELS[key]) for key in keys]
@@ -47,18 +44,20 @@ def disabled_checks(state):
 def lane_change_lines(car_state, state, fresh):
   if not fresh:
     return [tr("Both sides blocked: carStateSP data is invalid or stale")]
-  if (gate := _lane_gate(state)) is not None:
-    return describe_lane_gate(gate, car_state)
+  gate = _lane_gate(state)
   lines = []
   for side, label, blindspot in (("Left", tr("Left"), car_state.leftBlindspot), ("Right", tr("Right"), car_state.rightBlindspot)):
-    reasons = [_localize_reason(reason) for reason in getattr(state, f"laneChange{side}BlockReasons")]
+    if gate is not None:
+      reasons, ignored = describe_lane_gate(gate, side, tr_fn=tr)
+    else:
+      reasons = [_localize_reason(reason) for reason in getattr(state, f"laneChange{side}BlockReasons")]
+      ignored = [_localize_reason(reason) for reason in getattr(state, f"laneChange{side}IgnoredReasons")]
     if blindspot:
       reasons.append(f"0x39B {tr('Blind spot occupied')}: DAS_blindSpotRear{side}")
     lines.extend(f"{label}: {tr('Blocked')} - {reason}" for reason in reasons)
     if not reasons:
       lines.append(f"{label}: {tr('Enabled CAN checks passed')}")
-    lines.extend(f"{label}: {tr('Skipped')} - {_localize_reason(reason)}"
-                 for reason in getattr(state, f"laneChange{side}IgnoredReasons"))
+    lines.extend(f"{label}: {tr('Skipped')} - {reason}" for reason in ignored)
   return lines
 
 

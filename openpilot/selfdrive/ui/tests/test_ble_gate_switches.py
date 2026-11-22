@@ -4,6 +4,7 @@ from unittest.mock import patch
 import pyray as rl
 from openpilot.cereal import messaging
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
 from openpilot.selfdrive.ui.sunnypilot.onroad import lane_change_status as hud
 
 
@@ -13,20 +14,27 @@ def test_each_obstacle_switch_both_sides():
                               ('TeslaLaneFrontCheck', 0, 13), ('TeslaLaneFrontCheck', 0, 14),
                               ('TeslaLaneTtcCheck', 0, 22), ('TeslaLaneTtcCheck', 0, 24)]:
     a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
-    a.lane_status, a.lane_status_ns = 10, 1_000_000_000
-    a.request_status, a.auto_lane_status, a.auto_lane_status_ns = request, status, 1_000_000_000
+    a.lane_gate.lane_status, a.lane_gate.lane_status_ns = 10, 1_000_000_000
+    a.lane_gate.request_status, a.lane_gate.auto_lane_status, a.lane_gate.auto_lane_status_ns = request, status, 1_000_000_000
     side = 'Left' if request == 20 or status in (11, 13, 22) else 'Right'
     state = messaging.new_message('carStateSP').carStateSP
+    cs = SimpleNamespace(leftBlindspot=False, rightBlindspot=False)
     for enabled in (True, False, True):
-      a.lane_obstacle_checks[key] = enabled
+      a.lane_gate.checks[key] = enabled
       a.publish_state(state, 1_000_000_001)
       assert getattr(state, f'laneChange{side}Allowed') == (not enabled)
       assert getattr(state, f'laneChange{side}Obstacle') == enabled
-      assert bool(getattr(state, f'laneChange{side}IgnoredReasons')) == (not enabled)
-      assert (key in state.laneChangeDisabledChecks) == (not enabled)
+      blocks, ignored = describe_lane_gate(state.teslaLaneGate, side)
+      assert bool(blocks) == enabled
+      assert bool(ignored) == (not enabled)
+      assert (key in disabled_check_keys(state.teslaLaneGate.disabledChecksMask)) == (not enabled)
+      assert (hud.CHECK_LABELS[key] in hud.disabled_checks(state)) == (not enabled)
+      rendered = '\n'.join(hud.lane_change_lines(cs, state, True))
+      assert (f'{side}: Blocked' in rendered) == enabled
+      assert (f'{side}: Skipped' in rendered) == (not enabled)
     # A second independent blocker still wins when this one is disabled.
-    a.lane_obstacle_checks[key] = False
-    a.lane_status = 1  # explicit "road not suitable"; 0/4 no longer block
+    a.lane_gate.checks[key] = False
+    a.lane_gate.lane_status = 1  # explicit "road not suitable"; 0/4 no longer block
     a.publish_state(state, 1_000_000_001)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
 
@@ -89,7 +97,7 @@ def test_settings_switches_reach_adapter():
     a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
     a._startup_configured = True
     a.ambient = None
-    for key in ('TeslaLanePermissionCheck', *a.lane_obstacle_checks):
+    for key in tuple(a.lane_gate.checks):
       assert params.get(key, return_default=True)
       page._feature_toggles[key].action_item.toggle._handle_mouse_release(MousePos(0, 0))
       deadline = time.monotonic() + 1
@@ -97,4 +105,4 @@ def test_settings_switches_reach_adapter():
         time.sleep(.01)
       a.nav_param_ns = 0
       a.service_params(params)
-      assert not (a.lane_permission_check if key == 'TeslaLanePermissionCheck' else a.lane_obstacle_checks[key])
+      assert not a.lane_gate.checks[key]

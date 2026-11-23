@@ -103,8 +103,7 @@ class BigReplyLatch:
   内没回音就只捡不等，保 20 Hz 不塌（不 modeldLagging）；一有回音自恢复。
   只缓存最新一帧（msgq 语义，不重试不补发），迟到旧帧不参与匹配。
   """
-  def __init__(self, sm, alive_s: float = 2.0, warmup_replies: int = 0):
-    self._sm = sm
+  def __init__(self, make_submaster, alive_s: float = 2.0, warmup_replies: int = 0):
     self.alive_s = alive_s
     self._warmup_replies = warmup_replies  # 手机新建序列后头 N 个 REPLY 不用（模型时序状态刚清空）
     self._replies_since_reset = warmup_replies
@@ -116,7 +115,7 @@ class BigReplyLatch:
     self._late_count = 0
     self._late_ms = 0.
     self._stages: dict[str, float] | None = None
-    threading.Thread(target=self._run, daemon=True).start()
+    threading.Thread(target=self._run, args=(make_submaster,), daemon=True).start()
 
   def _on_reply(self, t_eof: int, outputs: np.ndarray, arrival_ns: int,
                 stages: dict[str, float] | None = None, flags: int = 0) -> None:
@@ -134,18 +133,20 @@ class BigReplyLatch:
         self._stages = stages
       self._cv.notify_all()
 
-  def _run(self) -> None:
+  def _run(self, make_submaster) -> None:
+    # Linux msgq sends its wakeup signal to the thread that registered the subscriber.
+    sm = make_submaster()
     while True:
-      self._sm.update(1000)
-      if not self._sm.updated['bigModelReply']:
+      sm.update(1000)
+      if not sm.updated['bigModelReply']:
         continue
-      r = self._sm['bigModelReply']
+      r = sm['bigModelReply']
       if len(r.outputs) < BIG_OUTPUT_LEN:  # 畸形帧别让 modeld 崩在路上
         continue
       # Arrival = bigmodeld publish time (logMonoTime, same BOOTTIME as tEof). This thread can wake late
       # while modeld's main thread holds the GIL; stamping here would turn on-time REPLYs into 'late'.
       now_ns = nanos_since_boot()
-      published_ns = getattr(self._sm, 'logMonoTime', {}).get('bigModelReply', 0)
+      published_ns = getattr(sm, 'logMonoTime', {}).get('bigModelReply', 0)
       arrival_ns = published_ns if 0 < published_ns <= now_ns else now_ns
       s = r.stages
       stages = {k: getattr(s, k) for k in BIGMODELD_STAGE_FIELDS}

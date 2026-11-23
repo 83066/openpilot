@@ -354,7 +354,7 @@ def main(demo=False):
   # Phone NPU (xlink Chipmunk via bigmodeld): used whenever a reply makes the deadline, the local model
   # runs every frame as hot standby. Not used with chestnut, which already runs the big model locally.
   phone_enabled = not model.chestnut
-  latch = BigReplyLatch(SubMaster(["bigModelReply"]), warmup_replies=BIG_WARMUP_FRAMES) if phone_enabled else None
+  latch = BigReplyLatch(lambda: SubMaster(["bigModelReply"]), warmup_replies=BIG_WARMUP_FRAMES) if phone_enabled else None
   blender = SourceBlender()
   chestnut_state = ChestnutGpuState(pm, model.chestnut) if CHESTNUT else None
 

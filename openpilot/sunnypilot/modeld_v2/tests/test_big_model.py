@@ -125,9 +125,11 @@ class _FakeSM:
 def test_big_reply_latch_poll_timeout(monkeypatch):
   monkeypatch.setattr(threading.Thread, 'start', lambda self: None)
   update = Mock(side_effect=StopIteration)
-  latch = BigReplyLatch(SimpleNamespace(update=update))
+  make_submaster = Mock(return_value=SimpleNamespace(update=update))
+  latch = BigReplyLatch(make_submaster)
   with pytest.raises(StopIteration):
-    latch._run()
+    latch._run(make_submaster)
+  make_submaster.assert_called_once_with()
   update.assert_called_once_with(1000)
 
 
@@ -135,7 +137,9 @@ class _OneReplySM:
   """读线程接缝：给一条真 capnp reader（同 SubMaster 返回的类型），之后不再有消息。"""
   def __init__(self, reply):
     self._reply, self.updated = reply, {'bigModelReply': False}
+    self._owner_tid = threading.get_native_id()
   def update(self, timeout=0.0):
+    assert threading.get_native_id() == self._owner_tid
     self.updated = {'bigModelReply': self._reply is not None}
     self._cur, self._reply = self._reply, None
     if not self.updated['bigModelReply']:
@@ -153,7 +157,7 @@ def test_big_reply_latch_reader_thread_consumes_real_capnp_reply():
   msg.bigModelReply.outputs = [0.5] * 2070
   msg.bigModelReply.stages.phoneTotalMs = 24.
   reader = messaging.log_from_bytes(msg.to_bytes()).bigModelReply
-  latch = BigReplyLatch(_OneReplySM(reader))
+  latch = BigReplyLatch(lambda: _OneReplySM(reader))
   deadline = time.monotonic() + 2.
   while not latch.link_alive() and time.monotonic() < deadline:
     time.sleep(0.01)
@@ -182,7 +186,8 @@ def test_big_reply_latch_uses_publish_time_not_reader_wakeup():
   msg = messaging.new_message('bigModelReply')
   msg.bigModelReply.tEof = t_eof
   msg.bigModelReply.outputs = [0.5] * 2066
-  latch = BigReplyLatch(_DelayedReplySM(messaging.log_from_bytes(msg.to_bytes()).bigModelReply, published_ns))
+  reader = messaging.log_from_bytes(msg.to_bytes()).bigModelReply
+  latch = BigReplyLatch(lambda: _DelayedReplySM(reader, published_ns))
   deadline = time.monotonic() + 2.
   while not latch.link_alive() and time.monotonic() < deadline:
     time.sleep(0.01)
@@ -195,7 +200,7 @@ def test_big_reply_latch():
   # C-3：读线程收帧即盖真实到达时刻（不被 model.run() 遮挡）、按 tEof 匹配、
   # 已到且按时零等待取、超时/迟到兜底、迟到 Condition 唤醒、链路存活门。
   # REPLY 往返只进 bigLatencyMs 遥测，不参与截止计算（截止 = timestamp_eof + 固定宽限）
-  latch = BigReplyLatch(_FakeSM())
+  latch = BigReplyLatch(_FakeSM)
   raw = np.arange(2066, dtype=np.float32)
   t_eof = nanos_since_boot() - 30_000_000
 
@@ -227,7 +232,7 @@ def test_big_reply_latch():
 
 def test_big_reply_latch_counts_late_replies():
   # 截止后才到的 REPLY：take 取走（自上次 take 起的迟到个数, 最近一个的往返 ms），按时的不算
-  latch = BigReplyLatch(_FakeSM())
+  latch = BigReplyLatch(_FakeSM)
   raw = np.ones(2066, dtype=np.float32)
   t_eof = nanos_since_boot() - 200_000_000
 
@@ -255,7 +260,7 @@ def test_big_reply_latch_counts_late_replies():
 
 
 def test_big_reply_latch_wait_for_reports_reason():
-  latch = BigReplyLatch(_FakeSM())
+  latch = BigReplyLatch(_FakeSM)
   raw = np.ones(2066, dtype=np.float32)
   t_eof = nanos_since_boot() - 200_000_000
   latch._on_reply(t_eof, raw, t_eof + 25_000_000)
@@ -268,7 +273,7 @@ def test_big_reply_latch_wait_for_reports_reason():
 
 def test_big_reply_latch_take_stages():
   # 最新收到的 REPLY 的 C4 分段（按时/迟到都报）；每个只报一次
-  latch = BigReplyLatch(_FakeSM())
+  latch = BigReplyLatch(_FakeSM)
   raw = np.ones(2066, dtype=np.float32)
   assert latch.take_stages() is None
   t_eof = nanos_since_boot() - 200_000_000
@@ -343,7 +348,7 @@ def test_select_frame_obeys_warmup_enable_and_link_gates():
 @pytest.mark.parametrize("invalid", [0., np.nan, np.inf, -np.inf])
 def test_select_frame_rejects_invalid_reply(invalid, monkeypatch):
   monkeypatch.setattr(threading.Thread, 'start', lambda self: None)
-  latch = BigReplyLatch(_FakeSM())
+  latch = BigReplyLatch(_FakeSM)
   t_eof = nanos_since_boot() - 12_000_000
   latch._on_reply(t_eof, np.ones(2066, dtype=np.float32), t_eof + 12_000_000, flags=12)
   latch.wait_for(t_eof, t_eof + 70_000_000)
@@ -388,7 +393,7 @@ def test_modeld_c3_wiring_source():
   assert "BIG_REPLY_DEADLINE_MS = 60." in src
   assert "deadline_after_eof_ms=BIG_REPLY_DEADLINE_MS" in src
   assert "select_frame(" in src
-  assert "BigReplyLatch(SubMaster([\"bigModelReply\"]), warmup_replies=BIG_WARMUP_FRAMES)" in src
+  assert "BigReplyLatch(lambda: SubMaster([\"bigModelReply\"]), warmup_replies=BIG_WARMUP_FRAMES)" in src
   assert "frame_delay = DT_MDL #" in src
   assert "stock_action_from_model(output, prev_action, *phone_action_t, v_ego, blendful_for(output))" in src
   assert "sp.bigActionT = list(phone_action_t)" in src
@@ -400,7 +405,7 @@ def test_modeld_c3_wiring_source():
 
 def test_big_reply_latch_skips_replies_after_phone_sequence_reset():
   from openpilot.sunnypilot.modeld_v2.big_model import REPLY_FLAG_SEQ_RESET, REPLY_FLAG_ZERO_PAIR
-  latch = BigReplyLatch(_FakeSM(), warmup_replies=3)
+  latch = BigReplyLatch(_FakeSM, warmup_replies=3)
   raw = np.ones(2066, dtype=np.float32)
   t0 = nanos_since_boot() - 1_000_000_000
 

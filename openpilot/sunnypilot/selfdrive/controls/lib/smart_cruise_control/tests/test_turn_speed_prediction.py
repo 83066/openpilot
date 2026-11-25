@@ -10,7 +10,7 @@ class TestTurnSpeedPrediction(TestCase):
     # A 50 m radius turn, regardless of the model's planned speed.
     for speed in (5.,10.,20.):
       sm={'modelV2':S(orientationRate=S(z=[speed/50.]*33),velocity=S(x=[speed]*33)),
-          'controlsState':S(desiredCurvature=0.)}
+          'controlsState':S(curvature=0.)}
       c._update_calculations(sm)
       self.assertAlmostEqual(c.v_target,10.,places=5)
       self.assertAlmostEqual(c.max_pred_lat_acc,8.,places=5)

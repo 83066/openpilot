@@ -22,13 +22,32 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
+# Positive-accel ceiling from measured lateral accel, so the planner cannot surge mid-turn
+TURN_ACCEL_LAT_BP = [0.5, 1.0, 1.5, 2.0]  # m/s^2 lateral
+TURN_ACCEL_MAX_VALS = [ACCEL_MAX, 1.0, 0.5, 0.2]  # m/s^2 longitudinal
+TURN_ACCEL_V_BP = [4.0, 7.0]  # m/s, no cap below (intersection launches), full cap above
+TURN_ACCEL_RELEASE_JERK = 0.5  # m/s^3, upward release rate to avoid an exit torque step
+
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt, a_min):
+  if not (np.isfinite(v_cruise) and np.isfinite(v_ego)):
+    return float(a_cruise_prev) if np.isfinite(a_cruise_prev) else 0.0
   target_accel = np.clip(v_cruise - v_ego, a_min, ACCEL_MAX)
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
-  target_accel = float(np.clip(target_accel, a_cruise_prev - j_cruise * dt, a_cruise_prev + j_cruise * dt))
+  if np.isfinite(a_cruise_prev):
+    target_accel = np.clip(target_accel, a_cruise_prev - j_cruise * dt, a_cruise_prev + j_cruise * dt)
 
-  return target_accel
+  return float(target_accel)
+
+
+def get_turn_accel_limit(v_ego, curvature, prev_limit, dt):
+  if not (np.isfinite(curvature) and np.isfinite(v_ego)):
+    return prev_limit
+  v_ego = max(v_ego, 0.0)
+  curve_limit = float(np.interp(v_ego ** 2 * abs(curvature), TURN_ACCEL_LAT_BP, TURN_ACCEL_MAX_VALS))
+  limit = float(np.interp(v_ego, TURN_ACCEL_V_BP, [ACCEL_MAX, curve_limit]))
+  # tighten immediately, release upward at a bounded rate
+  return min(limit, prev_limit + TURN_ACCEL_RELEASE_JERK * dt, ACCEL_MAX)
 
 
 class LongitudinalPlanner(LongitudinalPlannerSP):
@@ -44,6 +63,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_cruise = init_a
     self.output_a_target = init_a
     self.output_should_stop = False
+    self.a_turn_max = ACCEL_MAX
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -70,6 +90,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.v_desired_filter.x = v_ego
       self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
       self.a_cruise = self.output_a_target
+      self.a_turn_max = ACCEL_MAX
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -117,7 +138,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
-    self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    # Uses measured controlsState.curvature, not desiredCurvature, which unwinds before the wheel does
+    curvature = sm['controlsState'].curvature
+    if not np.isfinite(curvature):
+      curvature = sm['modelV2'].action.desiredCurvature
+    self.a_turn_max = get_turn_accel_limit(v_ego, curvature, self.a_turn_max, self.dt)
+    self.output_a_target = np.clip(output_a_target, ACCEL_MIN, min(ACCEL_MAX, self.a_turn_max))
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 

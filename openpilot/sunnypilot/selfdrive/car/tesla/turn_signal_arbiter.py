@@ -50,7 +50,7 @@ class TurnSignalArbiter:
     return 0
 
   def update(self, cs, car_control, now_ns: int, ch_available) -> list:
-    """ch_available(direction, now_ns): fresh CH 0x247 explicitly allows a lane change on that side."""
+    """ch_available(direction, now_ns): permissive CH gate (blocks only on fresh explicit CH block)."""
     ble_conflict = 0
     if self.ble is not None:
       allowed = (car_control.enabled and car_control.latActive and

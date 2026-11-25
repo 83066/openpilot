@@ -140,16 +140,27 @@ class TestTurnSignalPriority(TestCase):
     self.adapter.update_context()
     self.assertFalse(self.arbiter.ble.armed)
 
-  def test_navigation_tap_needs_fresh_explicit_ch_availability(self):
+  def test_navigation_tap_blocks_only_on_fresh_explicit_ch_block(self):
+    # Missing/stale data and non-blocking states (0/2/3/4/9/10/28) allow a right navigation tap.
     for status, stamp in ((10, 0), (10, BASE - 800_000_000), (2, BASE - 800_000_000), (3, BASE - 800_000_000),
-                          (8, BASE), (0, BASE), (4, BASE), (1, BASE)):
-      with self.subTest(status=status, stamp=stamp):
+                          (0, BASE), (4, BASE), (9, BASE), (10, BASE), (28, BASE)):
+      with self.subTest(allow_status=status, stamp=stamp):
         self.setUp()
         self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = status, stamp
+        self.assertEqual(self.send()[0].dat[2] & 15, 2)
+    # Explicit fresh CH blocks (left-only, road unsuitable, right blocked, blind spot) stop the right tap.
+    for status in (1, 8, 14, 16, 27, 30, 36):
+      with self.subTest(block_status=status):
+        self.setUp()
+        self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = status, BASE
         self.assertEqual(self.send(), [])
+    # Fresh 0x247 slow target or 0x399 obstacle on the right also blocks the right tap.
     self.setUp()
-    self.adapter.lane_gate.lane_status = 9  # right only
-    self.assertEqual(self.send()[0].dat[2] & 15, 2)
+    self.adapter.lane_gate.request_status = 21
+    self.assertEqual(self.send(), [])
+    self.setUp()
+    self.adapter.lane_gate.auto_lane_status, self.adapter.lane_gate.auto_lane_status_ns = 12, BASE
+    self.assertEqual(self.send(), [])
 
   def test_navigation_ignores_speed_and_lane_line_status(self):
     for status in (2, 3):
@@ -163,27 +174,24 @@ class TestTurnSignalPriority(TestCase):
           self.adapter.publish_state(state, BASE)
           self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
 
-  def test_navigation_signal_lane_change_needs_fresh_ble_ch(self):
+  def test_navigation_signal_lane_change_fails_open_when_ble_ch_lost(self):
     state = messaging.new_message("carStateSP").carStateSP
     self.assertEqual(len(self.send()), 1)
-    self.adapter.lane_gate.lane_status_ns = 0  # BLE CH data lost after the tap
+    self.adapter.lane_gate.lane_status_ns = 0  # BLE CH data lost after the tap: fail open
     self.adapter.publish_state(state, BASE + 10_000_000)
-    self.assertFalse(state.laneChangeRightAllowed)
-    self.assertFalse(state.laneChangeLeftAllowed)
-    self.assertTrue(describe_lane_gate(state.teslaLaneGate, "Right")[0])
-    self.cs.rightBlinker = True  # navigation blinker flashing: still a navigation lane change
+    self.assertTrue(state.laneChangeRightAllowed)
+    self.assertTrue(state.laneChangeLeftAllowed)
+    self.assertEqual(describe_lane_gate(state.teslaLaneGate, "Right")[0], [])
+    self.cs.rightBlinker = True
+    self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = 30, BASE + 2_000_000_000  # explicit right block
     self.send(BASE + 2_000_000_000)
     self.adapter.publish_state(state, BASE + 2_000_000_000)
     self.assertFalse(state.laneChangeRightAllowed)
-    self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = 10, BASE + 2_000_000_000
+    self.assertTrue(state.laneChangeRightObstacle)
+    self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = 28, BASE + 2_100_000_000  # right in progress
     self.adapter.publish_state(state, BASE + 2_100_000_000)
     self.assertTrue(state.laneChangeRightAllowed)
-    self.cs.rightBlinker = False
-    self.send(BASE + 3_000_000_000)
-    self.send(BASE + 4_100_000_000)  # blinker off for > 1 s: navigation no longer owns it
-    self.adapter.lane_gate.lane_status_ns = 0
-    self.adapter.publish_state(state, BASE + 4_100_000_000)
-    self.assertTrue(state.laneChangeRightAllowed)  # driver-initiated rule: missing CH data does not block
+    self.assertFalse(state.laneChangeRightObstacle)
 
   def nav_turn_left(self, log_mono_time, recv_time):
     """Route left turn ahead below lane-change speed; navStateSP stamped with the given BOOTTIME/MONOTONIC times."""

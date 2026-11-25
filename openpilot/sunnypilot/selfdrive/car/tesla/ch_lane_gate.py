@@ -3,6 +3,8 @@
 carStateSP carries the raw inputs (teslaLaneGate) plus boolean verdicts at 100 Hz. Reason text is never built there:
 describe_lane_gate() derives it on demand from the same reason codes that decide the verdicts.
 """
+from types import SimpleNamespace
+
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, TURN_LEFT, TURN_RIGHT
 
 CH_FRESH_NS = 750_000_000
@@ -31,8 +33,8 @@ OBSTACLE_REASONS = {11: "Waiting for left-side obstacle to clear", 12: "Waiting 
                     13: "Waiting for left-front obstacle to clear", 14: "Waiting for right-front obstacle to clear",
                     22: "Left-side time-to-collision restriction", 24: "Right-side time-to-collision restriction"}
 
-# side: (0x247 available states, 0x247 slow-target request status, 0x399 obstacle states, 0x247 junction-turn obstruction states)
-SIDES = {"Left": ((8, 10), 20, (11, 13, 22), (14, 29, 36)), "Right": ((9, 10), 21, (12, 14, 24), (14, 30, 36))}
+# side: (0x247 available/in-progress states, 0x247 slow-target request status, 0x399 obstacle states, 0x247 junction-turn obstruction states)
+SIDES = {"Left": ((8, 10, 27), 20, (11, 13, 22), (14, 29, 36)), "Right": ((9, 10, 28), 21, (12, 14, 24), (14, 30, 36))}
 FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data received",
                  "nav": "Navigation lane change: 0x247 has not confirmed availability"}
 
@@ -64,15 +66,12 @@ def _side_codes(gate, side: str) -> tuple[list, list]:
     (ignored if mask & CHECK_BITS["TeslaLaneRequestCheck"] else blocks).append(("request", request))
   if gate.autoLaneStatusFresh and gate.autoLaneStatus in obstacles:
     (ignored if mask & CHECK_BITS[_obstacle_check(gate.autoLaneStatus)] else blocks).append(("auto", gate.autoLaneStatus))
-  # Only an explicit, fresh 0x247 status blocks; missing/expired data and states 0/4 stay visible as skipped.
+  # Only an explicit, fresh 0x247 status blocks; missing/expired data and states 0/2/3/4 stay visible as skipped.
   if not gate.laneStatusFresh:
     ignored.insert(0, ("stale",) if gate.laneStatusSeen else ("missing",))
   elif gate.laneStatus not in available:
     explicit = gate.laneStatus not in LANE_STATE_NOT_BLOCKING
     (blocks if explicit and not mask & CHECK_BITS["TeslaLanePermissionCheck"] else ignored).insert(0, ("availability", gate.laneStatus))
-  # A navigation-triggered signal needs a fresh CH status that permits the requested direction.
-  if gate.navOwned and not (gate.laneStatusFresh and gate.laneStatus in (*available, *LANE_STATE_IGNORED_SPEED_AND_LINES)):
-    blocks.append(("nav",))
   return blocks, ignored
 
 
@@ -126,15 +125,28 @@ class TeslaChLaneGate:
     return 0 < self.lane_status_ns <= now_ns and now_ns - self.lane_status_ns <= CH_FRESH_NS
 
   def ch_available(self, direction: int, now_ns: int) -> bool:
-    """Fresh CH 0x247 permits initiation on this side (-1 left, 1 right)."""
-    available = SIDES["Left" if direction == LEFT else "Right"][0]
-    return self._lane_fresh(now_ns) and self.lane_status in (*available, *LANE_STATE_IGNORED_SPEED_AND_LINES)
+    """Permissive CH gate (-1 left, 1 right): missing/stale/0/2/3/4 allow; only an explicit fresh block stops it."""
+    side = "Left" if direction == LEFT else "Right"
+    gate = SimpleNamespace(
+      laneStatusFresh=self._lane_fresh(now_ns),
+      laneStatusSeen=self.lane_status_ns != 0,
+      laneStatus=self.lane_status,
+      requestStatus=self.request_status,
+      autoLaneStatusFresh=0 < self.auto_lane_status_ns <= now_ns and now_ns - self.auto_lane_status_ns <= CH_FRESH_NS,
+      autoLaneStatus=self.auto_lane_status,
+      disabledChecksMask=sum(bit for key, bit in CHECK_BITS.items() if not self.checks[key]),
+      navOwned=False,
+    )
+    blocks, _ = _side_codes(gate, side)
+    return not blocks
 
   def _turn_blocked(self, side: str, gate, now_ns: int, nav_turn_signal: bool) -> bool:
     # Junction turns use physical obstruction states, not lane-change speed/line/AP requirements.
     _, _, obstacles, turn_states = SIDES[side]
-    blocked = ((gate.laneStatusFresh and self.lane_status in turn_states) or
-               (gate.autoLaneStatusFresh and self.auto_lane_status in obstacles))
+    mask = gate.disabledChecksMask
+    blocked = ((gate.laneStatusFresh and self.lane_status in turn_states and not mask & CHECK_BITS["TeslaLanePermissionCheck"]) or
+               (gate.autoLaneStatusFresh and self.auto_lane_status in obstacles and
+                not mask & CHECK_BITS[_obstacle_check(self.auto_lane_status)]))
     if nav_turn_signal:
       nav = self.sm["navStateSP"]
       blocked |= not (nav_state_fresh(self.sm, now_ns) and
@@ -156,8 +168,10 @@ class TeslaChLaneGate:
     right, _ = _side_codes(gate, "Right")
     state_sp.laneChangeLeftAllowed = not left
     state_sp.laneChangeRightAllowed = not right
-    state_sp.laneChangeLeftObstacle = any(code[0] in ("request", "auto") for code in left)
-    state_sp.laneChangeRightObstacle = any(code[0] in ("request", "auto") for code in right)
+    state_sp.laneChangeLeftObstacle = any(
+      code[0] in ("request", "auto") or (code[0] == "availability" and code[1] in SIDES["Left"][3]) for code in left)
+    state_sp.laneChangeRightObstacle = any(
+      code[0] in ("request", "auto") or (code[0] == "availability" and code[1] in SIDES["Right"][3]) for code in right)
     nav_turn_signal = nav_owned and nav_turn_signal_pulse
     state_sp.laneTurnLeftBlocked = self._turn_blocked("Left", gate, now_ns, nav_turn_signal)
     state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, now_ns, nav_turn_signal)

@@ -31,9 +31,9 @@ class TestLanePermission(OpenpilotTestCase):
       intent.laneChangeReceivedNanos = STAMP + status
       adapter.update_context()
       adapter.publish_state(state, STAMP + 100)
-      # The stock speed and lane-line states do not add an openpilot restriction.
-      assert state.laneChangeLeftAllowed == (status in (0, 2, 3, 4, 8, 10)), status
-      assert state.laneChangeRightAllowed == (status in (0, 2, 3, 4, 9, 10)), status
+      # The stock speed, lane-line, and same-side in-progress states do not add an openpilot restriction.
+      assert state.laneChangeLeftAllowed == (status in (0, 2, 3, 4, 8, 10, 27)), status
+      assert state.laneChangeRightAllowed == (status in (0, 2, 3, 4, 9, 10, 28)), status
     # Only an explicit, fresh CH status may block: no/expired/foreign/invalid data leaves lane changes allowed.
     intent.laneChangeState = 1
     intent.laneChangeReceivedNanos = STAMP + 100
@@ -106,7 +106,7 @@ class TestLanePermission(OpenpilotTestCase):
     sm = SM(carStateSP=state, carState='cs', carControl=SimpleNamespace(latActive=True))
     for brand, fresh, allowed, speed, obstacles, turn_blocked in (
       ('tesla', True, (True, False), 0., (False, True), (True, False)),
-      ('tesla', False, (False, False), 0., (False, False), (True, True)),  # stale CH verdicts fail closed
+      ('tesla', False, (True, True), 0., (False, False), (False, False)),  # stale/missing CH fails open
       ('toyota', False, (True, True), LANE_CHANGE_SPEED_MIN, (False, False), (False, False)),
     ):
       dh = Mock()

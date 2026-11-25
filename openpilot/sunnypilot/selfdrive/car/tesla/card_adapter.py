@@ -149,11 +149,20 @@ class TeslaCardAdapter:
     if now_ns - self.nav_param_ns >= 1_000_000_000:
       self.turn_signals.nav_enabled = params.get_bool("NavLaneChange")
       self.lane_gate.service_params(params)
+      if self.enabled:
+        peer = params.get(PEER_PARAM, return_default=True) or ""
+        current_peer = self.turn_signals.ble.peer if self.turn_signals.ble is not None else ""
+        if peer != current_peer:
+          self.lane_gate.lane_status_ns = 0
+          self.lane_gate.auto_lane_status_ns = 0
+          if peer:
+            cp_sp = getattr(self.car_interface, "CP_SP", None)
+            has_vehicle_bus = bool(cp_sp.flags & TeslaFlagsSP.HAS_VEHICLE_BUS) if cp_sp is not None else False
+            self.turn_signals.set_ble_peer(has_vehicle_bus, peer)
+          else:
+            self.turn_signals.ble = None
       self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
-      peer = params.get(PEER_PARAM, return_default=True)
-      if peer:
-        self.turn_signals.set_ble_peer(bool(self.car_interface.CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS), peer)
       update_config = getattr(getattr(self.car_interface, "CS", None), "update_config", None)
       if update_config is not None:
         update_config(snapshot_as_dict(params))

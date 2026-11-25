@@ -23,16 +23,14 @@ blinker is already on.
 
 The Tesla adapter requires lateral control, valid CAN, no steering/gas/brake
 intervention, fresh model intent (200 ms), no existing blinker or lane change,
-a fresh neutral vehicle-bus stalk template (300 ms), and a fresh (750 ms) CH
-`0x247.DAS_laneChangeState` that explicitly allows the requested side (8/9/10). The pulse lasts at
+a fresh neutral vehicle-bus stalk template (300 ms), and no fresh (750 ms) explicit CH
+block on the requested side. The pulse lasts at
 most 600 ms. BLE wins while it is signalling; a fresh (2 s) BLE request that is
 blocked only blocks navigation signalling in the opposite direction (and ends
 such a pulse), never the same direction. Actual vehicle blinker feedback
-starts the existing SP lane-change state machine. While a navigation tap (model
-or turn signal) owns the blinker — from the tap until the blinker has been off
-for 1 s; a BLE signal ends ownership — the lane change also needs that explicit
-fresh CH availability: missing/expired data or states 0/4 block it (“导航变道：0x247
-未确认该侧可用”), regardless of the `TeslaLanePermissionCheck` switch.
+starts the existing SP lane-change state machine. Both navigation-triggered and
+driver-initiated lane changes use the same permissive CH gate: missing/stale data
+and states 0/2/3/4 do not block; only fresh explicit CH blocks stop initiation.
 
 ## CH availability gate
 
@@ -41,10 +39,10 @@ bits 50–55, received from the selected ESP32 CH source:
 
 | Value | Initiation permission |
 |---|---|
-| 8 AVAILABLE_LEFT_ONLY | Left |
-| 9 AVAILABLE_RIGHT_ONLY | Right |
+| 8 AVAILABLE_LEFT_ONLY, 27 CHANGING_LANES_LEFT | Left |
+| 9 AVAILABLE_RIGHT_ONLY, 28 CHANGING_LANES_RIGHT | Right |
 | 10 AVAILABLE_BOTH | Both |
-| 0 feature disabled, 4 stock AP inactive | Both (normal while openpilot steers) |
+| 0 feature disabled, 2 speed, 3 no lane markings, 4 stock AP inactive | Both (normal while openpilot steers) |
 | Missing/invalid, mismatched source or older than 750 ms | Both (no explicit CH data) |
 | All other fresh values | Neither |
 
@@ -56,8 +54,10 @@ Skipped availability reasons stay visible on the HUD as “已跳过”.
 Turning the availability switch off skips only this OEM gate.
 
 This gate applies at maneuver initiation. A later OEM state transition to
-in-progress does not withdraw SP's maneuver. `LaneChangeRecheck` now rechecks
-the target-side blindspot and the selected CH obstacle reasons during the maneuver.
+in-progress or single-side availability does not withdraw SP's maneuver.
+`LaneChangeRecheck` rechecks the target-side blindspot, the selected CH obstacle
+reasons (`0x247` slow target, `0x399` side/front/TTC), and explicit `0x247`
+obstruction/blindspot states (14/29/30/36) during the maneuver.
 An obstacle withdraws the desire; it does not command a reverse maneuver.
 
 The following additional obstacles block initiation independently of the availability switch:
@@ -109,7 +109,7 @@ to drive or that these reverse-engineered states have been validated on-road.
 新鲜 CH 0x247 的 29/30（对应侧受阻）、14/36（盲区禁止），以及 0x399 的
 11/12、13/14、22/24（对应侧/前方障碍、碰撞时间限制）。仅用于变道的速度、车道线、
 原车 AP 状态、相邻车道目标车过慢和单侧变道可用状态不直接禁止路口转弯。
-CH 超过 750 ms 后不保留旧 veto；carStateSP 本身无效时不启动 Tesla 转弯意图。
+CH 超过 750 ms 或 carStateSP 本身无效时不阻止 Tesla 转弯意图（fail-open，仅在新鲜 CH 明确阻止时延后）。
 导航拥有的低速信号灯还要求当前导航新鲜、路线有效且方向一致，取消或改向不会缓存待发转弯。
 变道用的道路边缘（RELC）不阻止路口转弯，盲区持续检查；灯灭、双闪、速度不满足、横向退出或驾驶员转向接管会清除意图。
 同侧意图一旦发给模型，后来的 CH/边缘 veto 不突然撤回它，避免轨迹跳变；这不构成不压线保证。

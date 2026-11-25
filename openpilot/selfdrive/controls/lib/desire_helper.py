@@ -10,7 +10,7 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
-LANE_CHANGE_START_TIME = 0.5
+LANE_CHANGE_START_TIME = 1.0
 
 TURN_DESIRES = {
   TurnDirection.none: log.Desire.none,
@@ -19,18 +19,18 @@ TURN_DESIRES = {
 }
 
 def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge: bool, right_edge: bool) -> None:
-  """modeld wiring: Tesla gates lane changes and junction turns on the fresh carStateSP CH verdicts."""
+  """modeld wiring: Tesla gates lane changes and junction turns on fresh explicit carStateSP CH blocks."""
   tesla = brand == 'tesla'
   permission = sm['carStateSP']
   fresh = sm.all_checks(['carStateSP'])
   DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
-            not tesla or (fresh and permission.laneChangeLeftAllowed),
-            not tesla or (fresh and permission.laneChangeRightAllowed),
+            not tesla or not fresh or permission.laneChangeLeftAllowed,
+            not tesla or not fresh or permission.laneChangeRightAllowed,
             lane_change_speed_min=0. if tesla else LANE_CHANGE_SPEED_MIN,
             left_obstacle=tesla and fresh and permission.laneChangeLeftObstacle,
             right_obstacle=tesla and fresh and permission.laneChangeRightObstacle,
-            left_turn_blocked=tesla and (not fresh or permission.laneTurnLeftBlocked),
-            right_turn_blocked=tesla and (not fresh or permission.laneTurnRightBlocked))
+            left_turn_blocked=tesla and fresh and permission.laneTurnLeftBlocked,
+            right_turn_blocked=tesla and fresh and permission.laneTurnRightBlocked)
 
 
 class DesireHelper:
@@ -38,6 +38,7 @@ class DesireHelper:
     self.lane_change_state = LaneChangeState.off
     self.lane_change_direction = LaneChangeDirection.none
     self.lane_change_timer = 0.0
+    self.lane_change_prob_seen = False
     self.prev_one_blinker = False
     self.desire = log.Desire.none
     self.alc = AutoLaneChangeController(self)
@@ -70,10 +71,12 @@ class DesireHelper:
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
+      self.lane_change_prob_seen = False
     else:
       if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
         self.lane_change_state = LaneChangeState.preLaneChange
         self.lane_change_timer = 0.0
+        self.lane_change_prob_seen = False
         # Initialize lane change direction to prevent UI alert flicker
         self.lane_change_direction = self.get_lane_change_direction(carstate)
 
@@ -97,19 +100,24 @@ class DesireHelper:
           self.lane_change_state = LaneChangeState.off
           self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
+          self.lane_change_prob_seen = False
         elif ((left_lane_allowed if carstate.leftBlinker else right_lane_allowed) and
               (torque_applied or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked):
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
+          self.lane_change_prob_seen = False
 
       elif self.lane_change_state == LaneChangeState.laneChangeStarting:
         self.lane_change_timer += DT_MDL
+        if lane_change_prob >= 0.02:
+          self.lane_change_prob_seen = True
         left = self.lane_change_direction == LaneChangeDirection.left
         blocked = (carstate.leftBlindspot or left_obstacle) if left else (carstate.rightBlindspot or right_obstacle)
         if self.alc.lane_change_recheck and blocked:
           # Withdraw the lane-change desire; never command a reverse maneuver.
           self.lane_change_state = LaneChangeState.preLaneChange
           self.lane_change_timer = 0.0
+          self.lane_change_prob_seen = False
           self.alc.lane_change_wait_timer = 0.0
           self.alc.prev_lane_change = False
         elif lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
@@ -117,9 +125,14 @@ class DesireHelper:
           if one_blinker:
             self.lane_change_state = LaneChangeState.preLaneChange
             self.lane_change_direction = self.get_lane_change_direction(carstate)
+            if not self.lane_change_prob_seen:
+              # Model never acknowledged the pulse (e.g. phone NPU frame drop); allow re-triggering on this blinker.
+              self.alc.lane_change_wait_timer = 0.0
+              self.alc.prev_lane_change = False
           else:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
+          self.lane_change_prob_seen = False
 
     self.prev_one_blinker = one_blinker and lateral_active
 

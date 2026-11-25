@@ -517,10 +517,37 @@ def main(demo=False):
 
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
+      cs = sm['carState']
+      sp_fresh = CP.brand == 'tesla' and sm.all_checks(['carStateSP'])
+      sp_state = sm['carStateSP']
+      in_turn_band = DH.lane_turn_controller.in_turn_band(cs.vEgo)
+      in_lane_change = DH.lane_change_state == log.LaneChangeState.laneChangeStarting
+      if in_turn_band:
+        left_ch_blocked = sp_fresh and sp_state.laneTurnLeftBlocked and desire != log.Desire.turnLeft
+        right_ch_blocked = sp_fresh and sp_state.laneTurnRightBlocked and desire != log.Desire.turnRight
+      elif in_lane_change:
+        left_ch_blocked = sp_fresh and sp_state.laneChangeLeftObstacle
+        right_ch_blocked = sp_fresh and sp_state.laneChangeRightObstacle
+      else:
+        left_ch_blocked = sp_fresh and not sp_state.laneChangeLeftAllowed
+        right_ch_blocked = sp_fresh and not sp_state.laneChangeRightAllowed
+      def reject_ch_blocked_big(big_out: dict[str, np.ndarray]) -> bool:
+        if not (left_ch_blocked or right_ch_blocked):
+          return False
+        if (left_ch_blocked and cs.leftBlinker) or (right_ch_blocked and cs.rightBlinker):
+          return True
+        nav_active = bool(latch.navigation_flags(meta_main.timestamp_eof) & 8) if latch is not None else False
+        if not nav_active:
+          return False
+        left_p, right_p = intent_probs(big_out)
+        return (left_ch_blocked and max(left_p) > 0.6) or (right_ch_blocked and max(right_p) > 0.6)
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
-      # Blendful (SP #2073) is stateful: one update per frame, on the source that drives the action (phone once w >= 0.5)
+      # Blendful (SP #2073) is stateful: one update per frame, on the source that drives the action (phone once w >= 0.5).
+      # Yield while phone navigation is active so lane-centering does not fight navigation lane selection or lane changes.
       def blendful_for(output):
-        return partial(blendful.update, output, v_ego, blendful_active, enabled=blendful_enabled) if (blender.w >= .5) != (output is model_output) else None
+        nav_active = bool(latch.navigation_flags(meta_main.timestamp_eof) & 8) if latch is not None else False
+        return (partial(blendful.update, output, v_ego, blendful_active and not nav_active, enabled=blendful_enabled)
+                if (blender.w >= .5) != (output is model_output) else None)
       frame = select_frame(
         model_output, latch=latch, enabled=phone_enabled, run_count=run_count,
         timestamp_eof=meta_main.timestamp_eof, deadline_after_eof_ms=BIG_REPLY_DEADLINE_MS,
@@ -528,7 +555,7 @@ def main(demo=False):
         action_for=lambda output, lat_t, long_t: (
           model.get_action_from_model(output, prev_action, lat_t, long_t, v_ego, blendful_for(output)) if output is model_output else
           stock_action_from_model(output, prev_action, *phone_action_t, v_ego, blendful_for(output))),
-        action_t=(lat_action_t, long_action_t))
+        action_t=(lat_action_t, long_action_t), reject_big=reject_ch_blocked_big)
       model_output = frame.model_output
       action = log.ModelDataV2.Action(desiredCurvature=float(frame.desired_curvature),
                                       desiredAcceleration=float(frame.desired_acceleration), shouldStop=bool(frame.should_stop))
@@ -567,9 +594,9 @@ def main(demo=False):
       nav_flags = latch.navigation_flags(meta_main.timestamp_eof) if latch is not None and frame.big_output is not None else 0
       sp.navigationModel = bool(nav_flags & 4)
       sp.navigationActive = bool(nav_flags & 8)
-      cs = sm['carState']
       ready = (nav_enabled and sm.all_checks(['carState', 'carControl']) and sm['carControl'].latActive and
-               cs.vEgo >= NAV_MIN_SPEED and not (cs.steeringPressed or cs.gasPressed or cs.brakePressed or
+               cs.vEgo >= NAV_MIN_SPEED and not DH.lane_turn_controller.in_turn_band(cs.vEgo) and
+               not (cs.steeringPressed or cs.gasPressed or cs.brakePressed or
                cs.leftBlinker or cs.rightBlinker) and DH.lane_change_state == log.LaneChangeState.off)
       left_probs, right_probs = intent_probs(frame.big_output) if frame.big_output is not None else ((), ())
       sp.navLaneChange = nav_decider.update(

@@ -2652,7 +2652,7 @@ struct Event {
     bigModelReply @137 :Custom.BigModelReply;
     bleTurnIntent @138 :Custom.BleTurnIntent;
     navStateSP @139 :Custom.NavStateSP;
-    customReserved14 @140 :Custom.CustomReserved14;
+    gpsLocationSP @140 :Custom.GpsLocationSP;
     customReserved15 @141 :Custom.CustomReserved15;
     customReserved16 @142 :Custom.CustomReserved16;
     customReserved17 @143 :Custom.CustomReserved17;
@@ -2701,7 +2701,7 @@ struct Event {
     lateralPlanDEPRECATED @64 :LateralPlan;
     navModelDEPRECATED @104 :Deprecated.NavModelData;
     uiPlanDEPRECATED @106 :UiPlan;
-    liveLocationKalman @72 :LiveLocationKalman;
+    liveLocationKalmanDEPRECATED @72 :LiveLocationKalman;
     liveTracksDEPRECATED @16 :List(Deprecated.LiveTracksDEPRECATED);
     onroadEventsDEPRECATED @68: List(Car.OnroadEventDEPRECATED);
     gyroscope2DEPRECATED @100 :SensorEventData;

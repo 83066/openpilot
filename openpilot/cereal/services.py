@@ -99,7 +99,7 @@ _services: dict[str, tuple] = {
   "navStateSP": (True, 20., 10),
   "bigModelReply": (False, 0., None, QueueSize.BIG),
   "bleTurnIntent": (True, 0., 1),
-  "liveLocationKalman": (True, 20.),
+  "gpsLocationSP": (True, 20., 20),
 
   # debug
   "uiDebug": (True, 0., 1),

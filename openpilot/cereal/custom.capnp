@@ -803,7 +803,16 @@ struct NavStateSP @0xcd96dafb67a082d0 {
   }
 }
 
-struct CustomReserved14 @0xb057204d7deadf3f {
+struct GpsLocationSP @0xb057204d7deadf3f {
+  latitude @0 :Float64;
+  longitude @1 :Float64;
+  speed @2 :Float32;
+  bearingDeg @3 :Float32;
+  horizontalAccuracy @4 :Float32;  # m
+  bearingAccuracyDeg @5 :Float32;
+  hasFix @6 :Bool;
+  gpsOK @7 :Bool;  # a raw fix arrived in the last 2 s
+  fused @8 :Bool;  # false while passing the raw fix through
 }
 
 struct CustomReserved15 @0xbd443b539493bc68 {

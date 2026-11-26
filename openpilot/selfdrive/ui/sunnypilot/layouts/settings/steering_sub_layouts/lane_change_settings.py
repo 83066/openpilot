@@ -69,11 +69,11 @@ class LaneChangeSettingsLayout(Widget):
     self._feature_toggles = {"NavLaneChange": self._nav_lane_change}
     for key, title, description in (
       ("TeslaChCan", tr_noop("CH CAN Frames (Bus 1)"),
-       tr_noop("Use stock Chassis CAN frames that a CAN gateway forwards to Panda bus 1: 0x24A turn intent, 0x247 lane "
-               "change availability and 0x399 obstacles. Only 8-byte frames on bus 1 are used; other lengths and buses are "
+       tr_noop("Use stock Chassis CAN frames that a CAN gateway forwards to Panda bus 1: 0x24A turn intent, 0x247 lane " +
+               "change availability and 0x399 obstacles. Only 8-byte frames on bus 1 are used; other lengths and buses are " +
                "ignored. Shows CH CAN debug info on the driving screen.")),
       ("TeslaChTurnSignal", tr_noop("CH CAN Turn Signals"),
-       tr_noop("When 0x24A requests a lane change, send one turn-stalk pulse (0x249) while sunnypilot is engaged. "
+       tr_noop("When 0x24A requests a lane change, send one turn-stalk pulse (0x249) while sunnypilot is engaged. " +
                "Requires CH CAN Frames. Takes effect on the next drive.")),
       ("TeslaLanePermissionCheck", tr_noop("Stock Lane Change Availability"),
        tr_noop("Check CH 0x247 before starting a lane change. 8 allows left, 9 allows right, and 10 allows both. This check blocks "

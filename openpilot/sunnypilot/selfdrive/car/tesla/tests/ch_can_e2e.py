@@ -33,14 +33,13 @@ def main():
   with OpenpilotPrefix():
     params = Params()
     assert not params.get_bool("TeslaChCan") and not params.get_bool("TeslaChTurnSignal"), "both switches default off"
-    params.put_bool("TeslaChCan", True)
-    params.put_bool("TeslaChTurnSignal", True)
+    params.put_bool("TeslaChCan", True, block=True)
+    params.put_bool("TeslaChTurnSignal", True, block=True)
     cp, cp_sp = car_params(params)
     assert cp_sp.flags == TeslaFlagsSP.CH_TURN_SIGNAL and cp_sp.safetyParam == TeslaSafetyFlagsSP.CH_TURN_SIGNAL
 
+    pm = messaging.PubMaster(["can"])  # msgq: a publisher created after the subscriber evicts it
     sock = messaging.sub_sock("can", timeout=1000)
-    pm = messaging.PubMaster(["can"])
-    time.sleep(.1)  # let the subscriber connect before the first publish
     sm = messaging.SubMaster(list(CONTEXT_SERVICES))
     adapter = TeslaCardAdapter("tesla", SimpleNamespace(CP=cp, CP_SP=cp_sp, CS=None), sm, params)
     assert adapter.lane_gate.enabled and adapter.turn_signals.ch.enabled
@@ -105,7 +104,7 @@ def main():
     state = gate()
     assert state.laneChangeLeftAllowed and not state.teslaLaneGate.laneStatusFresh, "0x247 must expire after 750 ms"
 
-    params.put_bool("TeslaChCan", False)
+    params.put_bool("TeslaChCan", False, block=True)
     adapter.nav_param_ns = 0
     adapter.service_params(params)
     assert not adapter.lane_gate.enabled and not adapter.turn_signals.ch.enabled
@@ -123,8 +122,8 @@ def main():
     assert not safety.safety_tx_hook(libsafety_py.make_CANPacket(0x249, 1, create_stalk_frame(bytes(stalk), "right"))), \
       "without HAS_VEHICLE_BUS and CH_TURN_SIGNAL Panda must reject 0x249"
 
-    params.put_bool("TeslaChCan", True)
-    params.put_bool("TeslaChTurnSignal", False)
+    params.put_bool("TeslaChCan", True, block=True)
+    params.put_bool("TeslaChTurnSignal", False, block=True)
     _, cp_sp_off = car_params(params)
     assert cp_sp_off.flags == 0 and cp_sp_off.safetyParam == 0
     print("CH_CAN_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_OK", sends[0].dat.hex())

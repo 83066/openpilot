@@ -47,9 +47,9 @@ def ch_debug_lines(gate):
     return DIRECTIONS[code] if code < len(DIRECTIONS) else str(code)
 
   return [
-    f"CH CAN 0x24A={direction(gate.turnIntent)} ({age(gate.turnIntentFresh)}) armed={'yes' if gate.turnArmed else 'no'} "
+    f"CH CAN 0x24A={direction(gate.turnIntent)} ({age(gate.turnIntentFresh)}) armed={'yes' if gate.turnArmed else 'no'} " +
     f"pending={direction(gate.turnPending)} TX={'on' if gate.turnSignalEnabled else 'off'}",
-    f"0x247 lane={gate.laneStatus} req={gate.requestStatus} ({age(gate.laneStatusFresh, gate.laneStatusSeen)}) "
+    f"0x247 lane={gate.laneStatus} req={gate.requestStatus} ({age(gate.laneStatusFresh, gate.laneStatusSeen)}) " +
     f"0x399 auto={gate.autoLaneStatus} ({age(gate.autoLaneStatusFresh)}) bad DLC={gate.rejectedFrames}",
   ]
 

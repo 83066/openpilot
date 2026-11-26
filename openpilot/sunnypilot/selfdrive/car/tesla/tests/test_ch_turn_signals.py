@@ -3,9 +3,8 @@ from unittest import TestCase
 
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import stalk_checksum, create_stalk_frame
 from opendbc.car.tesla.teslacan import tesla_checksum
-from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import TeslaBleTurnSignals
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import TeslaChTurnSignals, decode_intent
 
-PEER = "11:22:33:44:55:66"
 BASE = 10_000_000_000
 
 
@@ -23,32 +22,43 @@ def warning(bits=0):
 
 
 def controller(direction="left", now=BASE, stalk=None):
-  obj = TeslaBleTurnSignals(True, PEER, stalk)
-  obj.observe_intent("none", now - 200_000_000, PEER, True)
-  obj.observe_intent(direction, now - 10_000_000, PEER, True)
+  obj = TeslaChTurnSignals(True, stalk)
+  obj.observe_intent("none", now - 200_000_000)
+  obj.observe_intent(direction, now - 10_000_000)
   obj.observe_frame(now, 0x249, stock(), 1)
   obj.observe_frame(now, 0x311, warning(), 0)
   return obj
 
 
-class TestBleTurnSignals(TestCase):
-  def test_ble_repeated_sample_does_not_cancel_or_extend(self):
-    signals = SimpleNamespace(TeslaBleTurnSignals=TeslaBleTurnSignals)
+class TestChTurnSignals(TestCase):
+  def test_decode_intent_bits(self):
+    for raw, direction in ((0, "none"), (1, "none"), (2, "left"), (3, "right")):
+      for upper in (0x00, 0xFC):
+        self.assertEqual(decode_intent(bytes(7) + bytes((upper | raw,))), direction)
+
+  def test_each_can_sample_is_observed_and_older_or_rejected_frames_disarm(self):
     for direction in ('left', 'right'):
-      obj = signals.TeslaBleTurnSignals(True, 'peer')
-      obj.observe_intent('none', 1_000_000_000, 'peer', True)
-      obj.observe_intent('none', 1_000_000_000, 'peer', True)
-      obj.observe_intent(direction, 1_100_000_000, 'peer', True)
-      self.assertEqual(obj.pending, direction)
-      obj.observe_intent(direction, 1_100_000_000, 'peer', True)
+      obj = TeslaChTurnSignals(True)
+      # One CAN batch shares mono_time: a neutral then a request in the same batch still arms and requests.
+      obj.observe_intent('none', 1_000_000_000)
+      obj.observe_intent(direction, 1_000_000_000)
+      self.assertEqual((obj.pending, obj.direction), (direction, direction))
+      obj.observe_intent(direction, 1_100_000_000)  # a held request neither cancels nor re-requests
       self.assertEqual(obj.pending, direction)
       self.assertEqual(obj.received_ns, 1_100_000_000)
-      obj.observe_intent(direction, 1_099_000_000, 'peer', True)
+      obj.observe_intent(direction, 1_099_000_000)  # older than the last sample
       self.assertEqual(obj.pending, 'none')
-      obj.observe_intent('none', 1_200_000_000, 'peer', True)
-      obj.observe_intent(direction, 1_300_000_000, 'peer', True)
-      obj.observe_intent(direction, 1_300_000_000, 'peer', False)
-      self.assertEqual(obj.pending, 'none')
+      obj.observe_intent('none', 1_200_000_000)
+      obj.observe_intent(direction, 1_300_000_000)
+      self.assertEqual(obj.pending, direction)
+      obj.reject()  # a same-ID frame that is not a valid CH frame
+      self.assertEqual((obj.pending, obj.armed), ('none', False))
+      obj.observe_intent(direction, 1_400_000_000)
+      self.assertEqual(obj.pending, 'none')  # needs a new neutral first
+      obj.observe_intent('none', 4_000_000_000)  # gap above INTENT_FRESH_NS: disarm, then neutral re-arms
+      self.assertTrue(obj.armed)
+      obj.reset()
+      self.assertEqual((obj.received_ns, obj.direction, obj.armed), (0, 'none', False))
 
   def setUp(self):
     self.cs = SimpleNamespace(canValid=True, leftBlinker=False, rightBlinker=False,
@@ -75,16 +85,16 @@ class TestBleTurnSignals(TestCase):
     self.assertEqual(len(obj.update(self.cs, True, BASE + 50_000_000)), 1)
     obj.observe_frame(BASE + 400_000_000, 0x249, stock(7), 1)
     self.assertEqual(obj.update(self.cs, True, BASE + 400_000_000), [])
-    obj.observe_intent("left", BASE + 500_000_000, PEER, True)
+    obj.observe_intent("left", BASE + 500_000_000)
     self.assertEqual(obj.update(self.cs, True, BASE + 500_000_000), [])
 
   def test_connect_stale_and_manual_fail_closed(self):
-    obj = TeslaBleTurnSignals(True, PEER)
-    obj.observe_intent("left", BASE, PEER, True)
+    obj = TeslaChTurnSignals(True)
+    obj.observe_intent("left", BASE)
     obj.observe_frame(BASE, 0x249, stock(), 1)
     obj.observe_frame(BASE, 0x311, warning(), 0)
     self.assertEqual(obj.update(self.cs, True, BASE), [])
-    for condition in ("off", "invalid", "old", "manual", "hazards", "bad_crc", "wrong_bus", "peer"):
+    for condition in ("off", "disabled", "invalid", "old", "manual", "hazards", "bad_crc", "wrong_bus", "rejected"):
       with self.subTest(condition=condition):
         obj = controller()
         cs = SimpleNamespace(**vars(self.cs))
@@ -92,6 +102,8 @@ class TestBleTurnSignals(TestCase):
         now = BASE
         if condition == "off":
           enabled = False
+        if condition == "disabled":
+          obj.enabled = False
         if condition == "invalid":
           cs.canValid = False
         if condition == "old":
@@ -103,13 +115,13 @@ class TestBleTurnSignals(TestCase):
         if condition == "bad_crc":
           obj.observe_frame(BASE, 0x249, bytes(4), 1)
         if condition == "wrong_bus":
-          obj = TeslaBleTurnSignals(True, PEER)
-        if condition == "peer":
-          obj.observe_intent("left", BASE, "00:00:00:00:00:00", True)
+          obj = TeslaChTurnSignals(True)
+        if condition == "rejected":
+          obj.reject()
         self.assertEqual(obj.update(cs, enabled, now), [])
     obj = controller()
     self.assertEqual(len(obj.update(self.cs, True, BASE)), 1)
-    obj.observe_intent("none", BASE + 50_000_000, PEER, False)
+    obj.reject()
     obj.observe_frame(BASE + 60_000_000, 0x249, stock(6), 1)
     self.assertEqual(obj.update(self.cs, True, BASE + 60_000_000), [])
 
@@ -118,8 +130,8 @@ class TestBleTurnSignals(TestCase):
     self.assertEqual(len(obj.update(self.cs, True, BASE)), 1)
     obj.observe_frame(BASE + 50_000_000, 0x249, stock(), 1)
     self.assertEqual(obj.update(self.cs, True, BASE + 50_000_000), [])
-    obj.observe_intent("none", BASE + 500_000_000, PEER, True)
-    obj.observe_intent("right", BASE + 600_000_000, PEER, True)
+    obj.observe_intent("none", BASE + 500_000_000)
+    obj.observe_intent("right", BASE + 600_000_000)
     obj.observe_frame(BASE + 600_000_000, 0x249, stock(6), 1)
     self.assertEqual(obj.update(self.cs, True, BASE + 600_000_000), [])
 
@@ -128,7 +140,7 @@ class TestBleTurnSignals(TestCase):
     obj.observe_frame(BASE, 0x249, stock(turn=2), 1)
     self.assertEqual(obj.update(self.cs, True, BASE), [])
     obj.observe_frame(BASE + 50_000_000, 0x249, stock(6), 1)
-    obj.observe_intent("left", BASE + 50_000_000, PEER, True)
+    obj.observe_intent("left", BASE + 50_000_000)
     self.assertEqual(obj.update(self.cs, True, BASE + 50_000_000), [])
     obj = controller()
     obj.observe_frame(BASE, 0x311, warning(4), 0)
@@ -136,8 +148,8 @@ class TestBleTurnSignals(TestCase):
 
   def test_current_intent_can_wait_for_stock_but_future_timestamp_is_rejected(self):
     obj = controller()
-    obj.observe_intent("none", BASE + 3_000_000_000, PEER, True)
-    obj.observe_intent("right", BASE + 3_050_000_000, PEER, True)
+    obj.observe_intent("none", BASE + 3_000_000_000)
+    obj.observe_intent("right", BASE + 3_050_000_000)
     self.assertEqual(obj.update(self.cs, True, BASE + 3_050_000_000), [])
     obj.observe_frame(BASE + 3_100_000_000, 0x249, stock(6), 1)
     obj.observe_frame(BASE + 3_100_000_000, 0x311, warning(), 0)

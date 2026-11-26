@@ -1491,14 +1491,6 @@ msgstr "关闭后不启动 DM 进程。只能停车时修改，下次驾驶生�
 msgid "When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, check before starting only."
 msgstr "开启：变道开始后，目标侧盲区或所选 CH 障碍物原因出现时撤回变道意图；关闭：只在开始前检查。"
 
-#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bluetooth.py
-msgid "CH CAN turn signals"
-msgstr "CH CAN 转向灯"
-
-#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bluetooth.py
-msgid "Connect one ESP32 CH CAN device, then enable. Takes effect on the next drive."
-msgstr "先连接一个 ESP32 CH CAN 设备，再开启。下次驾驶生效。"
-
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
 msgid "Offroad"
 msgstr "未启动"
@@ -1554,3 +1546,31 @@ msgstr "手机的 IP 地址或主机名。留空则在 Wi-Fi 上自动发现。"
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
 msgid "Video bitrate sent to the phone. Higher is sharper but needs a stronger Wi-Fi link."
 msgstr "发送给手机的视频码率。越高越清晰，但需要更好的 Wi-Fi 连接。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "CH CAN Frames (Bus 1)"
+msgstr "CH CAN 报文（Bus 1）"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "Use stock Chassis CAN frames that a CAN gateway forwards to Panda bus 1: 0x24A turn intent, 0x247 lane change availability and 0x399 obstacles. Only 8-byte frames on bus 1 are used; other lengths and buses are ignored. Shows CH CAN debug info on the driving screen."
+msgstr "使用 CAN 网关转发到 Panda bus 1 的原车底盘 CAN 报文：0x24A 转向意图、0x247 变道可用、0x399 障碍。仅使用 bus 1 上 8 字节的帧，其他长度或总线一律忽略。开启后驾驶界面显示 CH CAN 调试信息。"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "CH CAN Turn Signals"
+msgstr "CH CAN 转向灯"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
+msgid "When 0x24A requests a lane change, send one turn-stalk pulse (0x249) while sunnypilot is engaged. Requires CH CAN Frames. Takes effect on the next drive."
+msgstr "0x24A 请求变道时，在 sunnypilot 接管状态下发送一次拨杆脉冲（0x249）。需要先开启 CH CAN 报文。下次驾驶生效。"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "fresh"
+msgstr "新鲜"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "stale"
+msgstr "过期"
+
+#: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
+msgid "missing"
+msgstr "缺失"

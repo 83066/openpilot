@@ -1,42 +1,29 @@
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from openpilot.cereal import messaging
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
-from openpilot.sunnypilot.selfdrive.car.tesla import ble_turn_intentd
-from openpilot.sunnypilot.selfdrive.car.tesla.ble_turn_intent import decode_notification
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CHECK_BITS, describe_lane_gate, disabled_check_keys
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import auto_frame, lane_frame
 
-PEER = '11:22:33:44:55:66'
 STAMP = 1_000_000_000
 
-class SM(dict):
-  updated = {'bleTurnIntent': True}
-  valid = {'bleTurnIntent': True}
 
-
-def packet(address, value, stamp=STAMP, flags=0, dlc=8):
-  import struct
-  raw = struct.pack('<IBB8sBBI', address, dlc, flags, value.to_bytes(8, 'little'), 0, 0, 1000)
-  return {**decode_notification(raw), 'received_ns': stamp}
+def ch_adapter(*frames, stamp=STAMP):
+  """Adapter fed one bus 1 CAN batch, as card receives it."""
+  adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+  adapter.ambient = Mock()
+  adapter.configure_ch(True, False)
+  adapter.observe_can([(stamp, list(frames))])
+  return adapter
 
 
 def reason_text(state):
   return '\n'.join(reason for side in ('Left', 'Right') for reasons in describe_lane_gate(state.teslaLaneGate, side)
                    for reason in reasons)
-
-
-def publish_frames(frames):
-  publisher = Mock()
-  with patch.object(ble_turn_intentd, 'Params') as params, \
-       patch.object(ble_turn_intentd.messaging, 'PubMaster', return_value=publisher), \
-       patch.object(ble_turn_intentd, 'receive', return_value=iter(frames)):
-    params.return_value.get.return_value = PEER
-    ble_turn_intentd.main()
-  return [c.args[1] for c in publisher.send.call_args_list]
 
 
 class TestObstaclePath(OpenpilotTestCase):
@@ -47,13 +34,9 @@ class TestObstaclePath(OpenpilotTestCase):
       (0, 14, False, True), (0, 22, True, False), (0, 24, False, True),
       (20, 24, True, True), (21, 14, False, True),
     ):
-      frames = publish_frames([packet(0x247, (10 << 50) | (req << 40)),
-                               packet(0x399, alc << 46), packet(0x331, 0, STAMP + 1)])
-      # The latest unrelated notification must retain both independently timestamped states.
-      sm = SM(bleTurnIntent=frames[-2].bleTurnIntent)
-      adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)
-      adapter.turn_signals.set_ble_peer(True, PEER)
-      adapter.update_context()
+      adapter = ch_adapter(lane_frame(10, req), auto_frame(alc))
+      # A later unrelated bus 1 frame must retain both independently timestamped states.
+      adapter.observe_can([(STAMP + 1, [(0x331, bytes(8), 1)])])
       state = messaging.new_message('carStateSP').carStateSP
       adapter.publish_state(state, STAMP + 1)
       assert (state.laneChangeLeftAllowed, state.laneChangeRightAllowed) == (not left_blocked, not right_blocked)
@@ -87,20 +70,15 @@ class TestObstaclePath(OpenpilotTestCase):
           dh.lane_change_state = LaneChangeState.laneChangeStarting
           dh.update(cs, True, 1., left_obstacle=left_blocked, right_obstacle=right_blocked)
           assert dh.lane_change_state == LaneChangeState.laneChangeStarting
-      # Disconnection revokes cached reasons; without explicit CH data nothing blocks.
-      sm['bleTurnIntent'] = frames[-1].bleTurnIntent
-      adapter.update_context()
+      # Turning CH CAN off revokes cached reasons; without explicit CH data nothing blocks.
+      adapter.configure_ch(False, False)
       adapter.publish_state(state, STAMP + 2)
       assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
       assert not state.laneChangeLeftObstacle and not state.laneChangeRightObstacle
       assert '0x247 no valid data received' in reason_text(state)
 
   def test_availability_reasons_and_expiry(self):
-    frames = publish_frames([packet(0x247, (8 << 50) | (21 << 40)), packet(0x399, 14 << 46)])
-    sm = SM(bleTurnIntent=frames[-2].bleTurnIntent)
-    adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)
-    adapter.turn_signals.set_ble_peer(True, PEER)
-    adapter.update_context()
+    adapter = ch_adapter(lane_frame(8, 21), auto_frame(14))
     state = messaging.new_message('carStateSP').carStateSP
     adapter.publish_state(state, STAMP + 1)
     assert len(describe_lane_gate(state.teslaLaneGate, 'Right')[0]) == 3
@@ -116,9 +94,9 @@ class TestObstaclePath(OpenpilotTestCase):
     adapter.publish_state(state, STAMP + 750_000_001)
     assert state.laneChangeRightAllowed and describe_lane_gate(state.teslaLaneGate, 'Right') == ([], ['0x247 data is stale'])
     assert describe_lane_gate(state.teslaLaneGate, 'Right', tr_fn=lambda text: f'<{text}>')[1] == ['<0x247 data is stale>']
-    sm['bleTurnIntent'].sourceAddress = 'wrong-peer'
-    adapter.update_context()
-    adapter.publish_state(state, STAMP + 1)
+    later = STAMP + 1_000_000_000  # same IDs on the party/autopilot buses never renew expired CH data
+    adapter.observe_can([(later, [lane_frame(8, 21, src=0), auto_frame(14, src=2)])])
+    adapter.publish_state(state, later)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     assert not state.laneChangeLeftObstacle and not state.laneChangeRightObstacle
 
@@ -149,16 +127,15 @@ class TestObstaclePath(OpenpilotTestCase):
   def test_invalid_frames_and_no_false_obstacles(self):
     for req in range(32):
       for alc in range(32):
-        frames = publish_frames([packet(0x247, (10 << 50) | (req << 40)), packet(0x399, alc << 46)])
-        sm = SM(bleTurnIntent=frames[-2].bleTurnIntent)
-        adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)
-        adapter.turn_signals.set_ble_peer(True, PEER)
-        adapter.update_context()
+        adapter = ch_adapter(lane_frame(10, req), auto_frame(alc))
         state = messaging.new_message('carStateSP').carStateSP
         adapter.publish_state(state, STAMP + 1)
         assert state.laneChangeLeftObstacle == (req == 20 or alc in (11, 13, 22))
         assert state.laneChangeRightObstacle == (req == 21 or alc in (12, 14, 24))
-    for invalid in (packet(0x399, 14 << 46, flags=2), packet(0x399, 14 << 46, dlc=7)):
-      frames = publish_frames([packet(0x247, 10 << 50), packet(0x399, 14 << 46), invalid])
-      assert frames[-2].bleTurnIntent.autoLaneChangeReceivedNanos == 0
-      assert frames[-2].bleTurnIntent.laneChangeReceivedNanos == STAMP
+    # A short same-ID frame neither replaces, renews nor revokes the cached 8-byte CH state.
+    for invalid in (auto_frame(0, dlc=3), auto_frame(0, dlc=7), lane_frame(1, dlc=7)):
+      adapter = ch_adapter(lane_frame(10), auto_frame(14))
+      adapter.observe_can([(STAMP + 1, [invalid])])
+      gate = adapter.lane_gate
+      assert (gate.lane_status, gate.lane_status_ns, gate.auto_lane_status, gate.auto_lane_status_ns) == (10, STAMP, 14, STAMP)
+      assert gate.rejected_frames == 1

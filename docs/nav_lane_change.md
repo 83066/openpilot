@@ -25,7 +25,7 @@ The Tesla adapter requires lateral control, valid CAN, no steering/gas/brake
 intervention, fresh model intent (200 ms), no existing blinker or lane change,
 a fresh neutral vehicle-bus stalk template (300 ms), and no fresh (750 ms) explicit CH
 block on the requested side. The pulse lasts at
-most 600 ms. BLE wins while it is signalling; a fresh (2 s) BLE request that is
+most 600 ms. The bus 1 CH 0x24A intent wins while it is signalling; a fresh (2 s) CH request that is
 blocked only blocks navigation signalling in the opposite direction (and ends
 such a pulse), never the same direction. Actual vehicle blinker feedback
 starts the existing SP lane-change state machine. Both navigation-triggered and
@@ -35,7 +35,7 @@ and states 0/2/3/4 do not block; only fresh explicit CH blocks stop initiation.
 ## CH availability gate
 
 `TeslaLanePermissionCheck` checks `0x247.DAS_laneChangeState`, little-endian
-bits 50–55, received from the selected ESP32 CH source:
+bits 50–55, read by card from 8-byte 0x247 frames on Panda bus 1 (CH gateway, `TeslaChCan` on):
 
 | Value | Initiation permission |
 |---|---|
@@ -86,11 +86,11 @@ that the opposite side is available.
 
 ## Validation scope
 
-Host checks cover all 64 CH states, source/freshness rejection, cached state
-across unrelated CH frames, BOOT/disconnect revocation, initiation in both
-directions, preserved blindspot recheck, and settings persistence. The existing
-BLE end-to-end check uses isolated IPC and the compiled Panda safety library,
-with no real CAN output. Real vehicle availability and maneuver behavior still
+Host checks cover all 64 CH states, bus/length/freshness rejection, cached state
+across unrelated CH frames, revocation when `TeslaChCan` is turned off, initiation in both
+directions, preserved blindspot recheck, and settings persistence. The CH CAN
+end-to-end check (`tests/ch_can_e2e.py`) sends serialized `can` messages through IPC to the
+card adapter and the compiled Panda safety library, with no real CAN output. Real vehicle availability and maneuver behavior still
 require validation; source changes alone do not establish deployment.
 
 ## Onroad diagnostics
@@ -98,7 +98,10 @@ require validation; source changes alone do not establish deployment.
 The C3 standard SP HUD shows left/right initiation restrictions continuously,
 including every simultaneous CH reason with address, field category and numeric value,
 0x247 availability (missing/expired shown as skipped) and existing 0x39B rear blindspot blockers.
-The panel consumes card's published reasons rather than re-decoding raw BLE frames.
+The panel consumes card's published reasons rather than re-decoding raw CH frames.
+With `TeslaChCan` on, the panel also shows raw CH CAN debug lines (0x24A intent, armed/pending,
+TX switch, 0x247/0x399 values with fresh/stale/missing, and the count of wrong-length frames)
+even without Developer UI.
 “报文检查通过” describes only these checks; SP mode, delay, road-edge and other
 conditions may still prevent a lane change. The panel does not imply permission
 to drive or that these reverse-engineered states have been validated on-road.

@@ -1,4 +1,6 @@
-"""Tesla CH (BLE) 0x247 / 0x399 lane-change permission, obstacle and junction-turn veto gate.
+"""Tesla CH 0x247 / 0x399 lane-change permission, obstacle and junction-turn veto gate.
+
+The frames come from Panda bus 1, where a CAN gateway forwards the stock Chassis bus; only 8-byte frames are CH frames.
 
 carStateSP carries the raw inputs (teslaLaneGate) plus boolean verdicts at 100 Hz. Reason text is never built there:
 describe_lane_gate() derives it on demand from the same reason codes that decide the verdicts.
@@ -8,6 +10,7 @@ from types import SimpleNamespace
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, TURN_LEFT, TURN_RIGHT
 
 CH_FRESH_NS = 750_000_000
+LANE_ADDRESS, AUTO_LANE_ADDRESS = 0x247, 0x399
 NAV_STATE_FRESH_NS = 500_000_000
 
 CHECK_BITS = {"TeslaLanePermissionCheck": 1, "TeslaLaneRequestCheck": 2, "TeslaLaneSideCheck": 4,
@@ -102,24 +105,26 @@ class TeslaChLaneGate:
     self.request_status = 0
     self.auto_lane_status = 0
     self.auto_lane_status_ns = 0
+    self.enabled = False  # TeslaChCan: consume bus 1 CH frames
+    self.rejected_frames = 0  # bus 1 CH IDs with a length other than 8
 
   def service_params(self, params) -> None:
     for key in CHECK_KEYS:
       self.checks[key] = params.get(key, return_default=True)
 
-  def observe_intent(self, intent, valid: bool, peer: str) -> None:
-    """Cache independently timestamped 0x247 / 0x399 states from the paired CH peer; anything else revokes them."""
-    if valid and intent.sourceAddress == peer and intent.laneChangeReceivedNanos >= self.lane_status_ns:
-      self.lane_status = intent.laneChangeState
-      self.lane_status_ns = intent.laneChangeReceivedNanos
-      self.request_status = intent.requestedBehaviorStatus
-    else:
-      self.lane_status_ns = 0
-    if valid and intent.sourceAddress == peer and intent.autoLaneChangeReceivedNanos >= self.auto_lane_status_ns:
-      self.auto_lane_status = intent.autoLaneChangeState
-      self.auto_lane_status_ns = intent.autoLaneChangeReceivedNanos
-    else:
-      self.auto_lane_status_ns = 0
+  def reset(self) -> None:
+    self.lane_status_ns = self.auto_lane_status_ns = 0
+
+  def observe_status(self, address: int, data: bytes, now_ns: int) -> None:
+    """Cache an 8-byte bus 1 0x247 / 0x399 frame; each keeps its own timestamp, so other frames never renew it."""
+    value = int.from_bytes(data, "little")
+    if address == LANE_ADDRESS and now_ns >= self.lane_status_ns:
+      self.lane_status = (value >> 50) & 0x3F
+      self.request_status = (value >> 40) & 0x1F
+      self.lane_status_ns = now_ns
+    elif address == AUTO_LANE_ADDRESS and now_ns >= self.auto_lane_status_ns:
+      self.auto_lane_status = (value >> 46) & 0x1F
+      self.auto_lane_status_ns = now_ns
 
   def _lane_fresh(self, now_ns: int) -> bool:
     return 0 < self.lane_status_ns <= now_ns and now_ns - self.lane_status_ns <= CH_FRESH_NS
@@ -164,6 +169,8 @@ class TeslaChLaneGate:
     gate.autoLaneStatus = self.auto_lane_status
     gate.disabledChecksMask = sum(bit for key, bit in CHECK_BITS.items() if not self.checks[key])
     gate.navOwned = nav_owned
+    gate.chEnabled = self.enabled
+    gate.rejectedFrames = self.rejected_frames & 0xFFFFFFFF
     left, _ = _side_codes(gate, "Left")
     right, _ = _side_codes(gate, "Right")
     state_sp.laneChangeLeftAllowed = not left

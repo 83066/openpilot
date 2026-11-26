@@ -7,37 +7,25 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneCha
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import lane_frame
 
-PEER = "11:22:33:44:55:66"
 STAMP = 1_000_000_000
 
-class SM(dict):
-  updated = {'bleTurnIntent': True}
-  valid = {'bleTurnIntent': True}
 
 class TestLanePermission(OpenpilotTestCase):
   def test_ch_availability_all_states_expiry_and_source(self):
-    message = messaging.new_message('bleTurnIntent', valid=True)
-    intent = message.bleTurnIntent
-    intent.sourceAddress = PEER
-    intent.receivedNanos = STAMP
-    sm = SM(bleTurnIntent=intent)
-    sm.valid = {'bleTurnIntent': True}
-    adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)
-    adapter.turn_signals.set_ble_peer(True, PEER)
+    adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+    adapter.ambient = Mock()
+    adapter.configure_ch(True, False)
     state = messaging.new_message('carStateSP').carStateSP
     for status in range(64):
-      intent.laneChangeState = status
-      intent.laneChangeReceivedNanos = STAMP + status
-      adapter.update_context()
+      adapter.observe_can([(STAMP + status, [lane_frame(status)])])
       adapter.publish_state(state, STAMP + 100)
       # The stock speed, lane-line, and same-side in-progress states do not add an openpilot restriction.
       assert state.laneChangeLeftAllowed == (status in (0, 2, 3, 4, 8, 10, 27)), status
       assert state.laneChangeRightAllowed == (status in (0, 2, 3, 4, 9, 10, 28)), status
-    # Only an explicit, fresh CH status may block: no/expired/foreign/invalid data leaves lane changes allowed.
-    intent.laneChangeState = 1
-    intent.laneChangeReceivedNanos = STAMP + 100
-    adapter.update_context()
+    # Only an explicit, fresh bus 1 CH status may block: no/expired/foreign/short data leaves lane changes allowed.
+    adapter.observe_can([(STAMP + 100, [lane_frame(1)])])
     adapter.publish_state(state, STAMP + 101)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
     adapter.publish_state(state, STAMP + 750_000_101)
@@ -46,20 +34,18 @@ class TestLanePermission(OpenpilotTestCase):
     assert not blocks and '0x247 data is stale' in ignored[0]
     adapter.publish_state(state, STAMP - 1)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-    intent.sourceAddress = 'wrong-peer'
-    adapter.update_context()
-    adapter.publish_state(state, STAMP + 101)
+    later = STAMP + 800_000_000
+    adapter.observe_can([(later, [lane_frame(1, src=0), lane_frame(1, src=2), lane_frame(1, dlc=7)])])
+    adapter.publish_state(state, later)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-    intent.sourceAddress = PEER
-    adapter.update_context()
-    adapter.publish_state(state, STAMP + 101)
+    adapter.observe_can([(later, [lane_frame(1)])])
+    adapter.publish_state(state, later)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
-    sm.valid['bleTurnIntent'] = False
-    adapter.update_context()
-    adapter.publish_state(state, STAMP + 101)
+    adapter.configure_ch(False, False)
+    adapter.publish_state(state, later)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-    sm.valid['bleTurnIntent'] = True
-    adapter.update_context()
+    adapter.configure_ch(True, False)
+    adapter.observe_can([(STAMP + 100, [lane_frame(1)])])
     adapter.lane_gate.checks['TeslaLanePermissionCheck'] = False
     adapter.publish_state(state, STAMP + 101)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
@@ -121,6 +107,7 @@ class TestLanePermission(OpenpilotTestCase):
     adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
     adapter.ambient = Mock()
     adapter.lighting_parser = None
+    adapter.configure_ch(True, False)
     adapter.observe_can([(STAMP, [(0x39b, bytes(8), 2)])])
     state = messaging.new_message('carStateSP').carStateSP
     adapter.publish_state(state, STAMP + 1)

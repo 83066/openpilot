@@ -1,7 +1,7 @@
-"""CH BLE intent to a bounded stalk pulse on C3's VEHICLE bus."""
+"""Bus 1 CH CAN 0x24A intent to a bounded stalk pulse on C3's VEHICLE bus."""
 from opendbc.car.can_definitions import CanData
 
-PEER_PARAM = "TeslaBleTurnSignalDevice"
+INTENT_NAMES = ("none", "none", "left", "right")  # 0x24A data[7] & 3
 INTENT_FRESH_NS = 2_000_000_000
 STOCK_FRESH_NS = 250_000_000
 WARNING_FRESH_NS = 500_000_000
@@ -79,12 +79,17 @@ class StalkFrames:
     return [CanData(0x249, data, 1)]
 
 
-class TeslaBleTurnSignals:
-  def __init__(self, enabled: bool, peer: str, stalk: StalkFrames | None = None):
-    self.enabled = enabled
-    self.peer = peer
+def decode_intent(data: bytes) -> str:
+  """Direction of an 8-byte CH 0x24A frame; the caller checks bus and length."""
+  return INTENT_NAMES[data[7] & 3]
+
+
+class TeslaChTurnSignals:
+  def __init__(self, enabled: bool = False, stalk: StalkFrames | None = None):
+    self.enabled = enabled  # 0x24A may start a 0x249 pulse
     self.stalk = stalk if stalk is not None else StalkFrames()
     self.received_ns = 0
+    self.direction = "none"  # last observed 0x24A intent
     self.armed = False
     self.pending = "none"
     self.pending_ns = 0
@@ -95,15 +100,23 @@ class TeslaBleTurnSignals:
     self.armed = False
     self.pending = self.pulse = "none"
 
-  def observe_intent(self, direction: str, received_ns: int, peer: str, valid: bool):
-    if not valid or peer != self.peer or received_ns < self.received_ns:
+  def reject(self):
+    """A bus 1 0x24A that is not an 8-byte CH frame: never parsed, never renews, requires a new neutral."""
+    self._disarm()
+
+  def reset(self):
+    self._disarm()
+    self.received_ns = 0
+    self.direction = "none"
+
+  def observe_intent(self, direction: str, received_ns: int):
+    # Every 0x24A frame is a sample; frames in one CAN batch share received_ns and are applied in order.
+    if received_ns < self.received_ns:
       self._disarm()
       return
-    if received_ns == self.received_ns:
-      return  # Other CH frames republish this sample; they must not renew or revoke it.
     if received_ns - self.received_ns > INTENT_FRESH_NS:
       self._disarm()
-    self.received_ns = received_ns
+    self.received_ns, self.direction = received_ns, direction
     if direction != "none" and self.pulse not in ("none", direction):
       self._disarm()
     if direction == "none":

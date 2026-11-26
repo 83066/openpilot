@@ -6,7 +6,9 @@ from openpilot.cereal import messaging
 
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ble_turn_signals import BASE, PEER, controller, stock, warning
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import intent_frame, lane_frame, auto_frame
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, controller, stock, warning
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import TeslaChTurnSignals
 
 
 class State(dict):
@@ -16,11 +18,8 @@ class State(dict):
 class TestTurnSignalPriority(TestCase):
   def setUp(self):
     self.sm = State(modelDataV2SP=SimpleNamespace(navLaneChange=1, navigationActive=True, navigationModel=True),
-                    modelV2=SimpleNamespace(meta=SimpleNamespace(laneChangeState="off")),
-                    bleTurnIntent=messaging.new_message("bleTurnIntent").bleTurnIntent)
-    self.sm["bleTurnIntent"].receivedNanos = BASE
-    self.sm["bleTurnIntent"].sourceAddress = PEER
-    self.sm.valid = {"modelDataV2SP": True, "bleTurnIntent": True, "navStateSP": False}
+                    modelV2=SimpleNamespace(meta=SimpleNamespace(laneChangeState="off")))
+    self.sm.valid = {"modelDataV2SP": True, "navStateSP": False}
     self.sm.updated = {"modelDataV2SP": True}
     self.sm.logMonoTime = {"modelDataV2SP": BASE}
     self.adapter = TeslaCardAdapter("tesla", SimpleNamespace(CS=None), self.sm)
@@ -28,8 +27,9 @@ class TestTurnSignalPriority(TestCase):
     self.adapter.ambient.take_can_sends.side_effect = lambda _: []
     self.arbiter = self.adapter.turn_signals
     self.arbiter.nav_enabled = True
-    self.arbiter.ble = controller(stalk=self.arbiter.stalk)  # also supplies the shared 0x249/0x311 frames
-    self.arbiter.ble.observe_intent("none", BASE, PEER, True)
+    self.adapter.configure_ch(True, True)
+    self.arbiter.ch = controller(stalk=self.arbiter.stalk)  # also supplies the shared 0x249/0x311 frames
+    self.arbiter.ch.observe_intent("none", BASE)
     self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = 10, BASE  # fresh CH 0x247: both sides available
     self.cs = SimpleNamespace(canValid=True, vEgo=25., leftBlinker=False, rightBlinker=False,
                               leftBlindspot=False, rightBlindspot=False, steeringPressed=False,
@@ -39,46 +39,43 @@ class TestTurnSignalPriority(TestCase):
   def send(self, now=BASE):
     return self.adapter.control_sends(self.cs, self.cc, now)
 
-  def test_neutral_ble_allows_navigation_and_continues_pulse(self):
+  def test_neutral_ch_allows_navigation_and_continues_pulse(self):
     self.assertEqual(self.send()[0].dat[2] & 15, 2)
     self.arbiter.observe_frame(BASE + 50_000_000, 0x249, stock(6), 1)
     self.assertEqual(self.send(BASE + 50_000_000)[0].dat[2] & 15, 2)
 
-  def test_ble_wins_conflict(self):
-    self.arbiter.ble = controller(stalk=self.arbiter.stalk)
-    self.sm["bleTurnIntent"].direction = "left"
+  def test_ch_wins_conflict(self):
+    self.arbiter.ch = controller(stalk=self.arbiter.stalk)
     sends = self.send()
     self.assertEqual(len(sends), 1)
     self.assertEqual(sends[0].dat[2] & 15, 6)
     self.assertEqual(self.arbiter.nav_turn, 0)
 
-  def test_blocked_ble_does_not_fall_back(self):
-    self.arbiter.ble = controller(stalk=self.arbiter.stalk)
-    self.sm["bleTurnIntent"].direction = "left"
+  def test_blocked_ch_does_not_fall_back(self):
+    self.arbiter.ch = controller(stalk=self.arbiter.stalk)
     self.cs.brakePressed = True
     self.assertEqual(self.send(), [])
 
-  def test_invalid_or_stale_ble_allows_navigation(self):
-    for condition in ("invalid", "stale", "wrong_peer"):
+  def test_disabled_stale_or_foreign_ch_allows_navigation(self):
+    for condition in ("disabled", "stale", "bus0", "short"):
       with self.subTest(condition=condition):
         self.setUp()
-        self.sm["bleTurnIntent"].direction = "left"
-        if condition == "invalid":
-          self.sm.valid["bleTurnIntent"] = False
+        self.arbiter.ch = TeslaChTurnSignals(True, self.arbiter.stalk)
+        if condition == "disabled":
+          self.adapter.observe_can([(BASE, [intent_frame("left")])])
+          self.adapter.configure_ch(False, True)
         if condition == "stale":
-          self.sm["bleTurnIntent"].receivedNanos = BASE - 3_000_000_000
-        if condition == "wrong_peer":
-          self.sm["bleTurnIntent"].sourceAddress = "00:00:00:00:00:00"
+          self.adapter.observe_can([(BASE - 3_000_000_000, [intent_frame("left")])])
+        if condition == "bus0":
+          self.adapter.observe_can([(BASE, [intent_frame("left", src=0)])])
+        if condition == "short":
+          self.adapter.observe_can([(BASE, [intent_frame("left", dlc=1)])])
         self.assertEqual(self.send()[0].dat[2] & 15, 2)
 
-  def test_ble_preempts_navigation_without_immediate_reverse(self):
+  def test_ch_preempts_navigation_without_immediate_reverse(self):
     self.assertEqual(len(self.send()), 1)
     now = BASE + 100_000_000
-    self.sm["bleTurnIntent"].direction = "left"
-    self.sm["bleTurnIntent"].receivedNanos = now
-    self.arbiter.ble.observe_intent("left", now, PEER, True)
-    self.arbiter.observe_frame(now, 0x249, stock(6), 1)
-    self.arbiter.observe_frame(now, 0x311, warning(), 0)
+    self.adapter.observe_can([(now, [intent_frame("left"), (0x249, stock(6), 1), (0x311, warning(), 0)])])
     self.assertEqual(self.send(now), [])
     self.assertEqual(self.arbiter.nav_turn, 0)
 
@@ -103,12 +100,14 @@ class TestTurnSignalPriority(TestCase):
         else:
           self.assertEqual(self.send(), [])
 
-  def test_blocked_ble_only_blocks_opposite_navigation(self):
-    # The controller saw a neutral intent, so the fresh BLE request below is blocked (it sends nothing).
-    self.sm["bleTurnIntent"].direction = "right"
+  def test_blocked_ch_only_blocks_opposite_navigation(self):
+    # A request without a preceding neutral is blocked (it sends nothing) but stays a fresh CH intent.
+    self.arbiter.ch = TeslaChTurnSignals(True, self.arbiter.stalk)
+    self.adapter.observe_can([(BASE, [intent_frame("right")])])
     self.assertEqual(self.send()[0].dat[2] & 15, 2)  # same direction: navigation still signals
     self.setUp()
-    self.sm["bleTurnIntent"].direction = "left"
+    self.arbiter.ch = TeslaChTurnSignals(True, self.arbiter.stalk)
+    self.adapter.observe_can([(BASE, [intent_frame("left")])])
     self.assertEqual(self.send(), [])  # opposite direction: blocked
     self.assertEqual(self.arbiter.nav_turn, 0)
 
@@ -119,26 +118,24 @@ class TestTurnSignalPriority(TestCase):
     self.arbiter.observe_frame(BASE, 0x249, bytes(4), 1)  # bad CRC: no template to clone
     self.assertEqual(self.send(), [])
 
-  def test_recent_ble_pulse_does_not_delay_navigation(self):
+  def test_recent_ch_pulse_does_not_delay_navigation(self):
     self.arbiter.stalk.last_started_ns = BASE - 1_000_000_000
     self.assertEqual(self.send()[0].dat[2] & 15, 2)
 
-  def test_ble_signals_before_blindspot_clears(self):
-    self.arbiter.ble = controller(stalk=self.arbiter.stalk)
-    self.sm["bleTurnIntent"].direction = "left"
+  def test_ch_signals_before_blindspot_clears(self):
+    self.arbiter.ch = controller(stalk=self.arbiter.stalk)
     self.cs.leftBlindspot = True
     sends = self.send()
     self.assertEqual(len(sends), 1)
     self.assertEqual(sends[0].dat[2] & 15, 6)
 
-  def test_raw_ch_updates_do_not_disarm_a_cached_intent(self):
-    self.sm.updated["bleTurnIntent"] = True
-    self.assertTrue(self.arbiter.ble.armed)
-    self.adapter.update_context()
-    self.assertTrue(self.arbiter.ble.armed)
-    self.sm.valid["bleTurnIntent"] = False
-    self.adapter.update_context()
-    self.assertFalse(self.arbiter.ble.armed)
+  def test_other_ch_frames_do_not_disarm_a_cached_intent(self):
+    self.assertTrue(self.arbiter.ch.armed)
+    self.adapter.observe_can([(BASE + 1, [(0x331, bytes(8), 1), lane_frame(10), auto_frame(0), intent_frame("left", src=2)])])
+    self.assertTrue(self.arbiter.ch.armed)
+    self.assertEqual(self.arbiter.ch.received_ns, BASE)
+    self.adapter.observe_can([(BASE + 2, [intent_frame("left", dlc=1)])])
+    self.assertFalse(self.arbiter.ch.armed)
 
   def test_navigation_tap_blocks_only_on_fresh_explicit_ch_block(self):
     # Missing/stale data and non-blocking states (0/2/3/4/9/10/28) allow a right navigation tap.
@@ -174,10 +171,10 @@ class TestTurnSignalPriority(TestCase):
           self.adapter.publish_state(state, BASE)
           self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
 
-  def test_navigation_signal_lane_change_fails_open_when_ble_ch_lost(self):
+  def test_navigation_signal_lane_change_fails_open_when_ch_lost(self):
     state = messaging.new_message("carStateSP").carStateSP
     self.assertEqual(len(self.send()), 1)
-    self.adapter.lane_gate.lane_status_ns = 0  # BLE CH data lost after the tap: fail open
+    self.adapter.lane_gate.lane_status_ns = 0  # CH data lost after the tap: fail open
     self.adapter.publish_state(state, BASE + 10_000_000)
     self.assertTrue(state.laneChangeRightAllowed)
     self.assertTrue(state.laneChangeLeftAllowed)

@@ -98,7 +98,7 @@ _services: dict[str, tuple] = {
   "trafficRadarState": (True, 20., 5, QueueSize.SMALL),
   "navStateSP": (True, 20., 10),
   "bigModelReply": (False, 0., None, QueueSize.BIG),
-  "bleTurnIntent": (True, 0., 1),
+  "bleTurnIntent": (True, 0., 1),  # retired: no publisher; kept so old logs replay
   "gpsLocationSP": (True, 20., 20),
 
   # debug

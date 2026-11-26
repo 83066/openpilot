@@ -307,9 +307,8 @@ class TestAutoLaneChangeController(OpenpilotTestCase):
     ("left", -1, "none", False),
     ("left", 0, "none", False),
   ])
-  def test_ble_blinker_uses_selected_lane_change_mode(self, direction, mode, blocker, expected):
+  def test_blinker_uses_selected_lane_change_mode(self, direction, mode, blocker, expected):
     params = Params()
-    params.put("TeslaBleTurnSignalDevice", "B8:1F:3F:D1:DC:C9", block=True)
     params.put("AutoLaneChangeTimer", mode, block=True)
     dh = DesireHelper()
     left = direction == "left"

@@ -11,7 +11,7 @@ from typing import Any
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import TeslaChLaneGate
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import TurnSignalArbiter
-from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import PEER_PARAM
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, decode_intent
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ambient_lighting import AmbientLightingController
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import snapshot_as_dict
@@ -26,7 +26,14 @@ CONTEXT_STALE_S = 0.2
 LIGHTING_STALE_NS = 2_000_000_000
 LIGHTING_MESSAGE = "ID3F5VCFRONT_lighting"
 DISPLAY_MESSAGE = "UI_status2"
-CONTEXT_SERVICES = ("selfdriveStateSP", "modelV2", "modelDataV2SP", "bleTurnIntent", "navStateSP")
+CONTEXT_SERVICES = ("selfdriveStateSP", "modelV2", "modelDataV2SP", "navStateSP")
+# Stock Chassis bus frames a CAN gateway forwards to Panda bus 1. Vehicle-bus frames with the same IDs are
+# shorter (0x24A 1 byte, 0x399 3 bytes) or remapped by the gateway, so only 8-byte frames are CH frames.
+CH_BUS = 1
+CH_DLC = 8
+CH_INTENT_ADDRESS = 0x24A
+CH_ADDRESSES = (CH_INTENT_ADDRESS, 0x247, 0x399)
+DIRECTION_CODES = {"none": 0, "left": 1, "right": 2}
 
 
 def longitudinal_context(sm, now: float) -> tuple[int, bool, bool, float, bool, bool, bool, float, bool, float, bool]:
@@ -125,6 +132,8 @@ class TeslaCardAdapter:
 
     for mono_time, frames in can_list:
       for address, data, source in frames:
+        if source == CH_BUS and address in CH_ADDRESSES:
+          self._observe_ch(mono_time, address, data)
         self.turn_signals.observe_frame(mono_time, address, data, source)
         if self.ambient is not None:
           self.ambient.observe_frame(mono_time, address, data, source)
@@ -133,6 +142,27 @@ class TeslaCardAdapter:
 
     now_nanos = time.monotonic_ns()
     return self.ambient.take_can_sends(now_nanos)
+
+  def _observe_ch(self, mono_time: int, address: int, data: bytes) -> None:
+    if not self.lane_gate.enabled:
+      return
+    if len(data) != CH_DLC:
+      self.lane_gate.rejected_frames += 1
+      if address == CH_INTENT_ADDRESS:
+        self.turn_signals.ch.reject()
+      return  # never parsed; 0x247 / 0x399 keep their own timestamps and expire on their own
+    if address == CH_INTENT_ADDRESS:
+      self.turn_signals.ch.observe_intent(decode_intent(data), mono_time)
+    else:
+      self.lane_gate.observe_status(address, data, mono_time)
+
+  def configure_ch(self, enabled: bool, turn_signal: bool) -> None:
+    """TeslaChCan selects bus 1 CH frames; 0x24A may also pulse 0x249 when the CH_TURN_SIGNAL CarParamsSP flag is set."""
+    if not enabled and self.lane_gate.enabled:
+      self.lane_gate.reset()
+      self.turn_signals.ch.reset()
+    self.lane_gate.enabled = enabled
+    self.turn_signals.ch.enabled = enabled and turn_signal
 
   def control_sends(self, car_state, car_control, now_nanos: int) -> list:
     if not self.enabled:
@@ -150,17 +180,9 @@ class TeslaCardAdapter:
       self.turn_signals.nav_enabled = params.get_bool("NavLaneChange")
       self.lane_gate.service_params(params)
       if self.enabled:
-        peer = params.get(PEER_PARAM, return_default=True) or ""
-        current_peer = self.turn_signals.ble.peer if self.turn_signals.ble is not None else ""
-        if peer != current_peer:
-          self.lane_gate.lane_status_ns = 0
-          self.lane_gate.auto_lane_status_ns = 0
-          if peer:
-            cp_sp = getattr(self.car_interface, "CP_SP", None)
-            has_vehicle_bus = bool(cp_sp.flags & TeslaFlagsSP.HAS_VEHICLE_BUS) if cp_sp is not None else False
-            self.turn_signals.set_ble_peer(has_vehicle_bus, peer)
-          else:
-            self.turn_signals.ble = None
+        cp_sp = getattr(self.car_interface, "CP_SP", None)
+        turn_signal = cp_sp is not None and bool(cp_sp.flags & TeslaFlagsSP.CH_TURN_SIGNAL)
+        self.configure_ch(params.get_bool("TeslaChCan"), turn_signal)
       self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
       update_config = getattr(getattr(self.car_interface, "CS", None), "update_config", None)
@@ -176,17 +198,18 @@ class TeslaCardAdapter:
       return
     now = time.monotonic_ns() if now_ns is None else now_ns
     self.lane_gate.publish(state_sp, now, self.turn_signals.nav_owned, self.turn_signals.nav_turn_signal_pulse)
+    ch, gate = self.turn_signals.ch, state_sp.teslaLaneGate
+    gate.turnSignalEnabled = ch.enabled
+    gate.turnIntent = DIRECTION_CODES[ch.direction]
+    gate.turnIntentFresh = 0 < ch.received_ns <= now and now - ch.received_ns <= INTENT_FRESH_NS
+    gate.turnArmed = ch.armed
+    gate.turnPending = DIRECTION_CODES[ch.pulse if ch.pulse != "none" else ch.pending]
     publish_tesla_traffic_control(
       state_sp,
       self.traffic_control_observer.snapshot(now),
     )
 
   def update_context(self, now: float | None = None) -> None:
-    ble = self.turn_signals.ble
-    if ble is not None and self.sm.updated['bleTurnIntent']:
-      intent = self.sm['bleTurnIntent']
-      self.lane_gate.observe_intent(intent, self.sm.valid['bleTurnIntent'], ble.peer)
-      ble.observe_intent(str(intent.direction), intent.receivedNanos, intent.sourceAddress, self.sm.valid['bleTurnIntent'])
     state = getattr(self.car_interface, "CS", None)
     update_longitudinal = getattr(state, "update_longitudinal_context", None)
     if not self.enabled or update_longitudinal is None:

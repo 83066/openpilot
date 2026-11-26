@@ -70,7 +70,7 @@ def test_tesla_stalk_pulse():
   sm.updated = {'modelDataV2SP': True}
   sm.valid = {'modelDataV2SP': True, 'navStateSP': False}
   sm.logMonoTime = {'modelDataV2SP': 1_000_000_000}
-  a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)  # no BLE peer: navigation still signals
+  a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), sm)  # CH CAN off: navigation still signals
   a.ambient = Mock()
   a.ambient.take_can_sends.side_effect = lambda now: []
   a.turn_signals.nav_enabled = True

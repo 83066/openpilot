@@ -512,6 +512,14 @@ struct TeslaLaneGate {
   autoLaneStatus @5 :UInt8;
   disabledChecksMask @6 :UInt8;  # ch_lane_gate.CHECK_BITS
   navOwned @7 :Bool;
+  # Panda bus 1 CH CAN (TeslaChCan) debug state; direction codes are 0 none, 1 left, 2 right.
+  chEnabled @8 :Bool;
+  turnSignalEnabled @9 :Bool;  # 0x24A may pulse 0x249 (CarParamsSP CH_TURN_SIGNAL)
+  turnIntent @10 :UInt8;  # last 8-byte 0x24A data[7] & 3
+  turnIntentFresh @11 :Bool;
+  turnArmed @12 :Bool;  # a neutral 0x24A was seen; the next request may pulse
+  turnPending @13 :UInt8;  # requested or pulsing direction
+  rejectedFrames @14 :UInt32;  # bus 1 0x24A / 0x247 / 0x399 frames whose length is not 8
 }
 
 struct TeslaRoadContext {
@@ -688,6 +696,7 @@ struct BigModelReply @0xc2243c65e0340384 {
   stages @3 :ModelDataV2SP.BigStageTimes;
 }
 
+# Retired ESP32 BLE CH bridge: no publisher since card reads CH frames from Panda bus 1. Kept for old-log replay.
 struct BleTurnIntent @0x9ccdc8676701b412 {
   direction @0 :Direction;
   receivedNanos @1 :UInt64;

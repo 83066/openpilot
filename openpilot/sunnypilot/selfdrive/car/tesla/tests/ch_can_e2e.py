@@ -1,0 +1,134 @@
+"""Offline Params -> CarParamsSP -> bus 1 CH CAN over IPC -> card adapter -> Panda safety. No vehicle or radio I/O.
+
+python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ch_can_e2e
+"""
+import time
+from types import SimpleNamespace
+
+from opendbc.car.structs import CarParams
+from opendbc.car.tesla.values import CAR
+from opendbc.safety.tests.common import CANPackerSafety
+from opendbc.safety.tests.libsafety import libsafety_py
+from opendbc.sunnypilot.car.interfaces import _initialize_tesla_ch_turn_signal
+from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP, TeslaSafetyFlagsSP
+from openpilot.cereal import messaging
+from openpilot.common.params import Params
+from openpilot.common.prefix import OpenpilotPrefix
+from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
+from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CONTEXT_SERVICES, TeslaCardAdapter
+from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import initialization_snapshot
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import auto_frame, intent_frame, lane_frame
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import create_stalk_frame, stalk_checksum
+
+
+def car_params(params):
+  snapshot = {k: v for entry in initialization_snapshot(params) for k, v in entry.items()}
+  cp = SimpleNamespace(carFingerprint=CAR.TESLA_MODEL_Y, brand="tesla")
+  cp_sp = SimpleNamespace(flags=0, safetyParam=0)  # gateway car: no 0x3DF fingerprint, so no HAS_VEHICLE_BUS
+  _initialize_tesla_ch_turn_signal(cp, cp_sp, snapshot)
+  return cp, cp_sp
+
+
+def main():
+  with OpenpilotPrefix():
+    params = Params()
+    assert not params.get_bool("TeslaChCan") and not params.get_bool("TeslaChTurnSignal"), "both switches default off"
+    params.put_bool("TeslaChCan", True)
+    params.put_bool("TeslaChTurnSignal", True)
+    cp, cp_sp = car_params(params)
+    assert cp_sp.flags == TeslaFlagsSP.CH_TURN_SIGNAL and cp_sp.safetyParam == TeslaSafetyFlagsSP.CH_TURN_SIGNAL
+
+    sock = messaging.sub_sock("can", timeout=1000)
+    pm = messaging.PubMaster(["can"])
+    time.sleep(.1)  # let the subscriber connect before the first publish
+    sm = messaging.SubMaster(list(CONTEXT_SERVICES))
+    adapter = TeslaCardAdapter("tesla", SimpleNamespace(CP=cp, CP_SP=cp_sp, CS=None), sm, params)
+    assert adapter.lane_gate.enabled and adapter.turn_signals.ch.enabled
+
+    packer = CANPackerSafety("tesla_model3_party_legacy_generated")
+    safety = libsafety_py.libsafety
+    safety.init_tests()
+    safety.set_current_safety_param_sp(cp_sp.safetyParam)
+    safety.set_safety_hooks(CarParams.SafetyModel.tesla, 0)
+    safety.set_timer(1_000_000)
+    safety.safety_rx_hook(packer.make_can_msg_safety("DI_state", 0, {"DI_cruiseState": 0, "DI_autoparkState": 0}))
+    safety.set_controls_allowed(True)
+    warning_packet = packer.make_can_msg_safety("UI_warning", 0, {"leftBlinkerBlinking": 0, "rightBlinkerBlinking": 0})
+    warning = (0x311, bytes(warning_packet[0].data[0:7]), 0)
+    safety.safety_rx_hook(warning_packet)
+
+    cs = SimpleNamespace(steeringPressed=False, gasPressed=False, brakePressed=False, canValid=True,
+                         leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False)
+    cc = SimpleNamespace(enabled=True, latActive=True)
+    stalk = bytearray((0, 0xA5, 0xB0, 0xC7))
+
+    def can(*frames):
+      pm.send("can", can_list_to_can_capnp(list(frames)))
+      strings = messaging.drain_sock_raw(sock, wait_for_one=True)
+      assert strings, "can IPC did not arrive"
+      adapter.observe_can(can_capnp_to_list(strings))
+      return adapter.control_sends(cs, cc, time.monotonic_ns())
+
+    def stock():
+      stalk[1] = 0xA0 | ((stalk[1] + 1) & 15)
+      stalk[0] = stalk_checksum(stalk)
+      assert safety.safety_rx_hook(libsafety_py.make_CANPacket(0x249, 1, stalk))
+      return (0x249, bytes(stalk), 1)
+
+    def gate():
+      state = messaging.new_message("carStateSP").carStateSP
+      adapter.publish_state(state)
+      return state
+
+    assert can(stock(), warning, intent_frame("left")) == [], "first request must wait for a neutral"
+    assert can(intent_frame("none")) == []
+    misparse = (intent_frame("left", dlc=1), intent_frame("left", src=0), intent_frame("left", src=2),
+                auto_frame(14, dlc=3), lane_frame(1, 21, dlc=7))
+    assert can(*misparse) == [] and can(stock(), warning) == [], "short or foreign 0x24A must not trigger"
+    assert adapter.turn_signals.ch.direction == "none"
+    state = gate()
+    assert state.teslaLaneGate.rejectedFrames == 3 and state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+    assert can(intent_frame("left")) == [], "a rejected 0x24A requires a new neutral"
+
+    assert can(intent_frame("none")) == []
+    assert can(intent_frame("left")) == []
+    sends = can(stock(), warning)
+    assert len(sends) == 1 and sends[0].address == 0x249 and sends[0].src == 1 and sends[0].dat[2] & 15 == 6, sends
+    assert safety.safety_tx_hook(libsafety_py.make_CANPacket(sends[0].address, sends[0].src, sends[0].dat)), \
+      "Panda must accept the clone with CH_TURN_SIGNAL and without HAS_VEHICLE_BUS"
+
+    assert can(lane_frame(9), auto_frame(0)) == []
+    state = gate()
+    assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+    assert state.teslaLaneGate.chEnabled and state.teslaLaneGate.turnSignalEnabled
+    time.sleep(.8)
+    state = gate()
+    assert state.laneChangeLeftAllowed and not state.teslaLaneGate.laneStatusFresh, "0x247 must expire after 750 ms"
+
+    params.put_bool("TeslaChCan", False)
+    adapter.nav_param_ns = 0
+    adapter.service_params(params)
+    assert not adapter.lane_gate.enabled and not adapter.turn_signals.ch.enabled
+    can(lane_frame(1))
+    state = gate()
+    assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed and not state.teslaLaneGate.laneStatusSeen
+
+    stock()  # fresh template, so only the missing engagement rejects the clone
+    safety.set_controls_allowed(False)
+    assert not safety.safety_tx_hook(libsafety_py.make_CANPacket(0x249, 1, create_stalk_frame(bytes(stalk), "right")))
+    safety.set_current_safety_param_sp(0)
+    safety.set_safety_hooks(CarParams.SafetyModel.tesla, 0)
+    safety.set_controls_allowed(True)
+    assert safety.safety_rx_hook(libsafety_py.make_CANPacket(0x249, 1, stalk))
+    assert not safety.safety_tx_hook(libsafety_py.make_CANPacket(0x249, 1, create_stalk_frame(bytes(stalk), "right"))), \
+      "without HAS_VEHICLE_BUS and CH_TURN_SIGNAL Panda must reject 0x249"
+
+    params.put_bool("TeslaChCan", True)
+    params.put_bool("TeslaChTurnSignal", False)
+    _, cp_sp_off = car_params(params)
+    assert cp_sp_off.flags == 0 and cp_sp_off.safetyParam == 0
+    print("CH_CAN_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_OK", sends[0].dat.hex())
+
+
+if __name__ == "__main__":
+  main()

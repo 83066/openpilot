@@ -106,3 +106,51 @@ def test_settings_switches_reach_adapter():
       a.nav_param_ns = 0
       a.service_params(params)
       assert not a.lane_gate.checks[key]
+    for key in ('TeslaChCan', 'TeslaChTurnSignal'):
+      assert not params.get_bool(key)  # both default off
+    page._feature_toggles['TeslaChCan'].action_item.toggle._handle_mouse_release(MousePos(0, 0))
+    deadline = time.monotonic() + 1
+    while not params.get_bool('TeslaChCan') and time.monotonic() < deadline:
+      time.sleep(.01)
+    a.nav_param_ns = 0
+    a.service_params(params)
+    assert a.lane_gate.enabled
+    assert not a.turn_signals.ch.enabled  # 0x249 also needs CarParamsSP CH_TURN_SIGNAL from the next drive
+
+
+def test_ch_debug_lines_and_overlay():
+  state = messaging.new_message('carStateSP').carStateSP
+  gate = state.teslaLaneGate
+  assert hud.ch_debug_lines(gate) == []  # CH CAN off: no debug lines
+  gate.chEnabled = gate.turnSignalEnabled = gate.turnIntentFresh = True
+  gate.turnIntent, gate.turnPending, gate.turnArmed = 1, 1, False
+  gate.laneStatusSeen = gate.laneStatusFresh = True
+  gate.laneStatus, gate.requestStatus, gate.autoLaneStatus, gate.rejectedFrames = 10, 21, 12, 3
+  text = '\n'.join(hud.ch_debug_lines(gate))
+  for part in ('0x24A=left (fresh)', 'armed=no', 'pending=left', 'TX=on', '0x247 lane=10 req=21 (fresh)',
+               '0x399 auto=12 (stale)', 'bad DLC=3'):
+    assert part in text, (part, text)
+  gate.laneStatusFresh = gate.turnIntentFresh = False
+  gate.laneStatusSeen = False
+  gate.turnIntent, gate.turnPending, gate.turnSignalEnabled = 2, 0, False
+  text = '\n'.join(hud.ch_debug_lines(gate))
+  for part in ('0x24A=right (stale)', 'pending=none', 'TX=off', '(missing)'):
+    assert part in text, (part, text)
+
+  class SM(dict):
+    recv_frame = {'carStateSP': 1}
+    def all_checks(self, names): return True
+  sm = SM({'carState': SimpleNamespace(leftBlindspot=False, rightBlindspot=False), 'carStateSP': state})
+  # CH CAN on shows the overlay without Developer UI, with the CH lines on top.
+  ui = SimpleNamespace(CP=SimpleNamespace(brand='tesla'), sm=sm, started_frame=0, developer_ui=0)
+  with patch.object(hud, 'ui_state', ui), patch.object(hud.gui_app, 'font', return_value=rl.Font()), \
+       patch.object(hud, 'wrap_text', side_effect=lambda font, line, size, width: [line]), \
+       patch.object(hud.rl, 'draw_rectangle_rec') as box, patch.object(hud.rl, 'draw_text_ex') as draw:
+    hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 1080))
+    assert box.called
+    drawn = [call.args[1] for call in draw.call_args_list]
+    assert drawn[0].startswith('CH CAN 0x24A=right'), drawn
+    gate.chEnabled = False
+    box.reset_mock()
+    hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 1080))
+    assert not box.called

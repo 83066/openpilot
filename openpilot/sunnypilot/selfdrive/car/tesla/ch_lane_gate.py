@@ -1,7 +1,7 @@
 """Tesla CH 0x247 / 0x399 lane-change permission, obstacle and junction-turn veto gate.
 
 The frames come from Panda bus 1, where a CAN gateway forwards the stock Chassis bus; only 8-byte frames are CH frames.
-0x24A / 0x5D9 / 0x389 and the extra 0x247 fields are read-only diagnostics: they are published but never block.
+0x5D9 mux 4 can optionally veto a lane-change start. The other diagnostic fields are read-only.
 
 carStateSP carries the raw inputs (teslaLaneGate) plus boolean verdicts at 100 Hz. Reason text is never built there:
 describe_lane_gate() derives it on demand from the same reason codes that decide the verdicts.
@@ -17,9 +17,11 @@ VISUAL_DEBUG_ADDRESS, CAR_LOG_ADDRESS, STATUS2_ADDRESS = 0x24A, 0x5D9, 0x389
 # Other 0x5D9 muxes are valid frames that are not decoded.
 DIAGNOSTIC_KEYS = (LANE_ADDRESS, VISUAL_DEBUG_ADDRESS, STATUS2_ADDRESS, (CAR_LOG_ADDRESS, 0), (CAR_LOG_ADDRESS, 4))
 NAV_STATE_FRESH_NS = 500_000_000
+NEAR_SIDE_TARGET_NS = 1_500_000_000
+NEAR_SIDE_DX_RAW = 48  # 3 m from the front fascia, in 1/16 m units
 
 CHECK_BITS = {"TeslaLanePermissionCheck": 1, "TeslaLaneRequestCheck": 2, "TeslaLaneSideCheck": 4,
-              "TeslaLaneFrontCheck": 8, "TeslaLaneTtcCheck": 16}
+              "TeslaLaneFrontCheck": 8, "TeslaLaneTtcCheck": 16, "TeslaLaneNearSideCheck": 32}
 CHECK_KEYS = tuple(CHECK_BITS)
 
 LANE_STATE_REASONS = {
@@ -86,7 +88,10 @@ def _side_codes(gate, side: str) -> tuple[list, list]:
     (ignored if mask & CHECK_BITS[REQUEST_CHECKS[gate.requestStatus]] else blocks).append(("request", gate.requestStatus))
   if gate.autoLaneStatusFresh and gate.autoLaneStatus in obstacles:
     (ignored if mask & CHECK_BITS[OBSTACLE_CHECKS[gate.autoLaneStatus]] else blocks).append(("auto", gate.autoLaneStatus))
-  # Only an explicit, fresh 0x247 status blocks; missing/expired data and states 0/2/3/4 stay visible as skipped.
+  near_target = gate.nearSideTargetLeft if side == "Left" else gate.nearSideTargetRight
+  if near_target:
+    (ignored if mask & CHECK_BITS["TeslaLaneNearSideCheck"] else blocks).append(("near_side",))
+  # Missing/expired 0x247 data and states 0/2/3/4 stay visible as skipped.
   if not gate.laneStatusFresh:
     ignored.insert(0, ("stale",) if gate.laneStatusSeen else ("missing",))
   elif gate.laneStatus not in available:
@@ -103,6 +108,8 @@ def _reason_text(code, side: str, tr) -> str:
     return f"{tr('0x399 lane change status')}={code[1]}: {tr(OBSTACLE_REASONS[code[1]])}"
   if kind == "availability":
     return f"{tr('0x247 availability')}={code[1]}: {tr(LANE_STATE_REASONS.get(code[1], 'Undefined state'))}"
+  if kind == "near_side":
+    return f"0x5D9 {tr('Front-side target nearby')}"
   return tr(FIXED_REASONS[kind])
 
 
@@ -117,12 +124,14 @@ class TeslaChLaneGate:
   def __init__(self, sm):
     self.sm = sm
     self.checks = dict.fromkeys(CHECK_KEYS, True)
+    self.checks["TeslaLaneNearSideCheck"] = False
     self.lane_status = 0
     self.lane_status_ns = 0
     self.request_status = 0
     self.auto_lane_status = 0
     self.auto_lane_status_ns = 0
-    self.diagnostics = {}  # read-only frames: address, or (0x5D9, mux) -> (value, logMonoTime)
+    self.diagnostics = {}  # address or (0x5D9, mux) -> (value, logMonoTime)
+    self.near_side_target_ns = {}
     self.enabled = False  # TeslaChCan: consume bus 1 CH frames
     self.rejected_frames = 0  # bus 1 CH IDs with a length other than 8
 
@@ -133,6 +142,7 @@ class TeslaChLaneGate:
   def reset(self) -> None:
     self.lane_status_ns = self.auto_lane_status_ns = 0
     self.diagnostics.clear()
+    self.near_side_target_ns.clear()
 
   def observe_status(self, address: int, data: bytes, now_ns: int) -> None:
     """Cache an 8-byte bus 1 CH frame; each ID (and 0x5D9 mux) keeps its own timestamp, so other frames never renew it."""
@@ -145,8 +155,16 @@ class TeslaChLaneGate:
       self.auto_lane_status = (value >> 46) & 0x1F
       self.auto_lane_status_ns = now_ns
     key = (address, value & 0xF) if address == CAR_LOG_ADDRESS else address
-    if key in DIAGNOSTIC_KEYS and now_ns >= self.diagnostics.get(key, (0, 0))[1]:
+    previous, previous_ns = self.diagnostics.get(key, (0, 0))
+    if key == (CAR_LOG_ADDRESS, 4) and previous_ns < now_ns and _fresh(previous_ns, now_ns, NEAR_SIDE_TARGET_NS):
+      for side, shift in (("Left", 28), ("Right", 40)):
+        if 0 < ((previous >> shift) & 0xFFF) <= NEAR_SIDE_DX_RAW and 0 < ((value >> shift) & 0xFFF) <= NEAR_SIDE_DX_RAW:
+          self.near_side_target_ns[side] = now_ns
+    if key in DIAGNOSTIC_KEYS and now_ns >= previous_ns:
       self.diagnostics[key] = (value, now_ns)
+
+  def _near_side_target(self, side: str, now_ns: int) -> bool:
+    return _fresh(self.near_side_target_ns.get(side, 0), now_ns, NEAR_SIDE_TARGET_NS)
 
   def _diagnostic(self, key, now_ns: int, window: int = CH_FRESH_NS) -> tuple[int | None, bool]:
     """(raw value or None if never seen since reset, fresh)."""
@@ -168,6 +186,8 @@ class TeslaChLaneGate:
       autoLaneStatus=self.auto_lane_status,
       disabledChecksMask=sum(bit for key, bit in CHECK_BITS.items() if not self.checks[key]),
       navOwned=False,
+      nearSideTargetLeft=self._near_side_target("Left", now_ns),
+      nearSideTargetRight=self._near_side_target("Right", now_ns),
     )
     blocks, _ = _side_codes(gate, side)
     return not blocks
@@ -202,6 +222,8 @@ class TeslaChLaneGate:
     gate.chEnabled = self.enabled
     gate.rejectedFrames = self.rejected_frames & 0xFFFFFFFF
     self._publish_diagnostics(gate, now_ns)
+    gate.nearSideTargetLeft = self._near_side_target("Left", now_ns)
+    gate.nearSideTargetRight = self._near_side_target("Right", now_ns)
     left, _ = _side_codes(gate, "Left")
     right, _ = _side_codes(gate, "Right")
     state_sp.laneChangeLeftAllowed = not left
@@ -215,7 +237,7 @@ class TeslaChLaneGate:
     state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, now_ns, nav_turn_signal)
 
   def _publish_diagnostics(self, gate, now_ns: int) -> None:
-    """Read-only fields; stale values stay readable next to their fresh flags. 0x247 extras share laneStatusFresh."""
+    """Stale values stay readable next to their fresh flags. 0x247 extras share laneStatusFresh."""
     visual, gate.visualDebugFresh = self._diagnostic(VISUAL_DEBUG_ADDRESS, now_ns)
     gate.plannerState = ((visual or 0) >> 28) & 0xF
     gate.offsetSide = ((visual or 0) >> 14) & 0x3

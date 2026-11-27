@@ -50,7 +50,7 @@ class TestLanePermission(OpenpilotTestCase):
     adapter.publish_state(state, STAMP + 101)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     assert describe_lane_gate(state.teslaLaneGate, 'Left')[1] == ['0x247 availability=1: Road not suitable']
-    assert disabled_check_keys(state.teslaLaneGate.disabledChecksMask) == ['TeslaLanePermissionCheck']
+    assert disabled_check_keys(state.teslaLaneGate.disabledChecksMask) == ['TeslaLanePermissionCheck', 'TeslaLaneNearSideCheck']
     # Reason text is built on demand only: the 100 Hz message carries no strings.
     assert not any(len(getattr(state, f)) for f in ('laneChangeLeftBlockReasons', 'laneChangeRightBlockReasons',
                                                     'laneChangeLeftIgnoredReasons', 'laneChangeRightIgnoredReasons',

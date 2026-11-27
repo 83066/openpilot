@@ -5,6 +5,7 @@ import pyray as rl
 from openpilot.cereal import messaging
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import BASE, MS, car_log_frame, make_adapter
 from openpilot.selfdrive.ui.sunnypilot.onroad import lane_change_status as hud
 
 
@@ -41,6 +42,43 @@ def test_each_obstacle_switch_both_sides():
     a.lane_gate.lane_status = 1  # explicit "road not suitable"; 0/4 no longer block
     a.publish_state(state, 1_000_000_001)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
+
+
+def test_mux4_near_side_blocks_only_lane_change_start_and_shows_reason():
+  adapter = make_adapter()
+  cs = SimpleNamespace(leftBlindspot=False, rightBlindspot=False)
+  state = messaging.new_message('carStateSP').carStateSP
+  close_left = car_log_frame(4, left_raw=48, right_raw=49)
+
+  def update(now, *frames):
+    adapter.observe_can([(now, list(frames))])
+    adapter.publish_state(state, now)
+
+  update(BASE, close_left, close_left)
+  update(BASE + 400 * MS, car_log_frame(4, left_raw=32, src=2), car_log_frame(4, left_raw=32, dlc=7), car_log_frame(0))
+  assert state.laneChangeLeftAllowed
+
+  update(BASE + 700 * MS, close_left)
+  assert state.laneChangeLeftAllowed
+  assert any('Left: Skipped' in line and '0x5D9' in line for line in hud.lane_change_lines(cs, state, True))
+  adapter.lane_gate.service_params(SimpleNamespace(get=lambda key, return_default: True))
+  adapter.publish_state(state, BASE + 700 * MS)
+  assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+  assert not state.laneTurnLeftBlocked and not state.laneChangeLeftObstacle
+  assert adapter.lane_gate.ch_available(1, BASE + 700 * MS)
+  assert not adapter.lane_gate.ch_available(-1, BASE + 700 * MS)
+  assert any('Left: Blocked' in line and '0x5D9' in line for line in hud.lane_change_lines(cs, state, True))
+
+  update(BASE + 1_300 * MS, car_log_frame(4, right_raw=32))
+  assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+  update(BASE + 1_900 * MS, car_log_frame(4, right_raw=32))
+  assert not state.laneChangeRightAllowed and not state.laneChangeRightObstacle and not state.laneTurnRightBlocked
+  update(BASE + 2_201 * MS)
+  assert state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
+  adapter.configure_ch(False, False)
+  adapter.configure_ch(True, False)
+  update(BASE + 2_202 * MS, car_log_frame(4, right_raw=32))
+  assert state.laneChangeRightAllowed
 
 
 def test_ignored_reason_is_visible_and_font_does_not_shrink():
@@ -102,14 +140,15 @@ def test_settings_switches_reach_adapter():
     a._startup_configured = True
     a.ambient = None
     for key in tuple(a.lane_gate.checks):
-      assert params.get(key, return_default=True)
+      enabled = key != "TeslaLaneNearSideCheck"
+      assert params.get(key, return_default=True) == enabled
       page._feature_toggles[key].action_item.toggle._handle_mouse_release(MousePos(0, 0))
       deadline = time.monotonic() + 1
-      while params.get(key, return_default=True) and time.monotonic() < deadline:
+      while params.get(key, return_default=True) == enabled and time.monotonic() < deadline:
         time.sleep(.01)
       a.nav_param_ns = 0
       a.service_params(params)
-      assert not a.lane_gate.checks[key]
+      assert a.lane_gate.checks[key] != enabled
     for key in ('TeslaChCan', 'TeslaChTurnSignal'):
       assert not params.get_bool(key)  # both default off
     page._feature_toggles['TeslaChCan'].action_item.toggle._handle_mouse_release(MousePos(0, 0))

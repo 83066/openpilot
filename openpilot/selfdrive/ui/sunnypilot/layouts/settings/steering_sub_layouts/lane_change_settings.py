@@ -17,7 +17,8 @@ from openpilot.system.ui.widgets import Widget
 
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 
-CAN_CHECK_KEYS = ("TeslaLanePermissionCheck", "TeslaLaneRequestCheck", "TeslaLaneSideCheck", "TeslaLaneFrontCheck", "TeslaLaneTtcCheck")
+CAN_CHECK_KEYS = ("TeslaLanePermissionCheck", "TeslaLaneRequestCheck", "TeslaLaneSideCheck", "TeslaLaneFrontCheck",
+                  "TeslaLaneTtcCheck", "TeslaLaneNearSideCheck")
 
 
 class LaneChangeSettingsLayout(Widget):
@@ -91,6 +92,9 @@ class LaneChangeSettingsLayout(Widget):
       ("TeslaLaneTtcCheck", tr_noop("0x399 Time-to-Collision Check"),
        tr_noop("Left 22/23 / right 24/25. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
                "is shown as skipped. Takes about one second. Change while parked.")),
+      ("TeslaLaneNearSideCheck", tr_noop("0x5D9 Front-Side Target Check (Trial)"),
+       tr_noop("When CH CAN is on, two recent same-side targets within 3 m longitudinally can delay the start of a lane change. " +
+               "Off by default. Change while parked.")),
       ("LaneChangeRecheck", tr_noop("Recheck Obstacles During Lane Change"),
        tr_noop("When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, "
                "check before starting only.")),
@@ -133,4 +137,6 @@ class LaneChangeSettingsLayout(Widget):
       visible = show_can_checks if key in CAN_CHECK_KEYS else (ui_state.CP is None or is_tesla)
       item.set_visible(visible)
       self._separators[item].set_visible(visible)
-    self._feature_toggles["TeslaChTurnSignal"].action_item.set_enabled(ui_state.params.get_bool("TeslaChCan"))
+    ch_enabled = ui_state.params.get_bool("TeslaChCan")
+    self._feature_toggles["TeslaChTurnSignal"].action_item.set_enabled(ch_enabled)
+    self._feature_toggles["TeslaLaneNearSideCheck"].action_item.set_enabled(ch_enabled)

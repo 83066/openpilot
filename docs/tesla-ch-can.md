@@ -14,7 +14,7 @@
 | `0x24A` | 10 Hz | `data[7] & 3`：2 左、3 右、0/1 无；只读诊断 `plannerState = (val >> 28) & 0xF`（5 等待侧方障碍、6 等待前方障碍），`offsetSide = (val >> 14) & 0x3`（0 无、1 右侧物体、2 左侧物体、3 两侧） |
 | `0x247` | 10 Hz | `val = int.from_bytes(data, "little")`；`laneChangeState = (val >> 50) & 0x3F`，`requestedBehaviorStatus = (val >> 40) & 0x1F`；只读诊断 `alcInternalState = (val >> 12) & 0xF`，`behaviorReport = (val >> 16) & 0x7F` |
 | `0x399` | ~3.6 Hz | `autoLaneChangeState = (val >> 46) & 0x1F` |
-| `0x5D9` | ~5 Hz（5 个 mux 轮换，单个 mux 约 1 Hz） | 只读诊断。`mux = val & 0xF`。mux 4：`leftLaneTargetDx = ((val >> 28) & 0xFFF) * 0.0625`，`rightLaneTargetDx = ((val >> 40) & 0xFFF) * 0.0625`（m，0 为 NO_TARGET）。mux 0：`carLogAlcAbortReason = (val >> 11) & 0xF`，`carLogAlcState = (val >> 15) & 0x7`（实车样本 `10 03 03 00 00 00 00 00` 为 6/0）。其他 mux 忽略 |
+| `0x5D9` | ~5 Hz（5 个 mux 轮换，单个 mux 约 1 Hz） | `mux = val & 0xF`。mux 4：`leftLaneTargetDx = ((val >> 28) & 0xFFF) * 0.0625`，`rightLaneTargetDx = ((val >> 40) & 0xFFF) * 0.0625`（m，0 为 NO_TARGET）。mux 0：`carLogAlcAbortReason = (val >> 11) & 0xF`，`carLogAlcState = (val >> 15) & 0x7`（实车样本 `10 03 03 00 00 00 00 00` 为 6/0）。其他 mux 忽略 |
 | `0x389` | ~2.5–3.6 Hz | 只读诊断。`ppOffsetDesiredM = (((val >> 40) & 0xFF) - 128) * 0.01`（原始值 128 为 0.00 m，无偏移） |
 
 防误解析：
@@ -41,8 +41,7 @@
   不需要开 Developer UI。运行中切换约 1 秒内生效；关闭时立即清空缓存的 CH 状态。
 - `TeslaChTurnSignal`（CH CAN 转向灯，默认关，依赖 `TeslaChCan`）：允许 `0x24A` 触发 `0x249` 拨杆脉冲。
   它在指纹识别时写入 `CarParamsSP.flags` 的 `CH_TURN_SIGNAL` 和 Panda `safetyParam` 的 `CH_TURN_SIGNAL = 4096`，下次驾驶生效。
-- 5 个门控开关（`TeslaLanePermissionCheck`、`TeslaLaneRequestCheck`、`TeslaLaneSideCheck`、`TeslaLaneFrontCheck`、
-  `TeslaLaneTtcCheck`）保持原样。
+- 高级控制中的 `TeslaLaneNearSideCheck`（0x5D9 车头侧方目标检查）默认关闭，依赖 `TeslaChCan`。
 
 ## Panda
 
@@ -78,8 +77,11 @@ CH 请求受阻时不回退到导航来绕过限制，CH 请求会打断导航�
 `laneTurn*Blocked`；慢车 20/21 只计入 `laneChange*Obstacle`。关闭对应开关后，原因显示为已跳过。
 缺失或过期数据放行，HUD 显示为已跳过（missing/stale）。
 
-`0x24A` / `0x5D9` / `0x389` 和 `0x247` 的 `alcInternalState` / `behaviorReport` 只读：发布到 `teslaLaneGate` 并显示在 HUD，
-不影响任何变道或转弯判定。
+开启车头侧方目标检查后，同侧连续两帧 `0x5D9 mux4` 在 1.5 秒内均报告 `0 < Dx ≤ 3 m`，会暂缓该侧变道起步及导航变道拨杆请求。
+最近一次确认后最多保持 1.5 秒，避免单帧目标丢失立刻解除。该检查只参与变道起步，路口转弯和变道中的障碍复检沿用现有判定。
+HUD 会按侧显示 `0x5D9 车头侧方有近距离目标`，并注明已阻止或已跳过。Dx 是从前保险杠量起的纵向距离。
+
+`0x24A` 规划字段、`0x5D9 mux0`、`0x389` 以及 `0x247` 的 `alcInternalState` / `behaviorReport` 继续作为诊断信息显示。
 
 ## 调试信息
 
@@ -87,6 +89,7 @@ CH 请求受阻时不回退到导航来绕过限制，CH 请求会打断导航�
 `turnIntentFresh`、`turnArmed`、`turnPending`、`rejectedFrames`（@8–@14），以及只读诊断（@15–@27）：
 `plannerState`、`offsetSide`、`visualDebugFresh`、`alcInternalState`、`behaviorReport`、`leftLaneTargetDx`、`rightLaneTargetDx`、
 `carLogMux4Fresh`、`carLogAlcState`、`carLogAlcAbortReason`、`carLogMux0Fresh`、`ppOffsetDesiredM`、`status2Fresh`。
+`nearSideTargetLeft`（@28）和 `nearSideTargetRight`（@29）记录门控使用的同侧近目标确认状态。
 过期值保留可读，旁边的 fresh 标志说明是否新鲜；从未收到 `0x389` 时 `ppOffsetDesiredM` 为 0。HUD 顶部三行：
 
 ```
@@ -119,6 +122,13 @@ bus 0/2 的 AP-PARTY `0x39B`，以及 `carState`（vEgo、转向灯、盲区、c
 
 `bleTurnIntent`（Event 槽 138）和 `services.py` 里的同名服务保留，但已经没有发布者，只用于回放旧日志。
 用新代码重跑旧 BLE 日志不会复现当时的 CH 行为，因为那些日志的 bus 1 上没有 CH 帧。
+
+### 11 月 27 日 C3XL 日志回放
+
+以 `c109a8056` 为基线，将 73 个完整 rlog 分片的原始 CH 帧和记录中的变道状态对齐。
+关闭试验开关时，106,134 个回放检查点的门控判定与基线一致。开启后有 2 个近目标确认窗口，
+均未与同侧变道请求重叠。日志中有 13 次已开始的变道和 6 次导航变道请求，新增拦截为 0。
+样本缺少侧视画面和同侧近目标下的实车变道请求，无法测量该场景的误拦率。
 
 ## 检查
 

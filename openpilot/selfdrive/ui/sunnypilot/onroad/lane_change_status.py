@@ -17,7 +17,8 @@ def _localize_reason(reason: str) -> str:
 
 
 CHECK_LABELS = {'TeslaLanePermissionCheck': 'Availability', 'TeslaLaneRequestCheck': 'Slow target vehicle',
-                'TeslaLaneSideCheck': 'Side obstacle', 'TeslaLaneFrontCheck': 'Front obstacle', 'TeslaLaneTtcCheck': 'Time to collision'}
+                'TeslaLaneSideCheck': 'Side obstacle', 'TeslaLaneFrontCheck': 'Front obstacle', 'TeslaLaneTtcCheck': 'Time to collision',
+                'TeslaLaneNearSideCheck': 'Front-side target'}
 
 
 def _lane_gate(state):
@@ -57,7 +58,7 @@ def ch_debug_lines(gate):
     f"pending={direction(gate.turnPending)} TX={'on' if gate.turnSignalEnabled else 'off'}",
     f"0x247 lane={gate.laneStatus} req={gate.requestStatus} ({age(gate.laneStatusFresh, gate.laneStatusSeen)}) " +
     f"0x399 auto={gate.autoLaneStatus} ({age(gate.autoLaneStatusFresh)}) bad DLC={gate.rejectedFrames}",
-    # Read-only diagnostics; -- is stale/missing (or NO_TARGET for Dx). alc/rep share laneStatusFresh, so logs without @18/@19 show 0.
+    # -- is stale/missing (or NO_TARGET for Dx). alc/rep share laneStatusFresh, so logs without @18/@19 show 0.
     f"0x5D9 L={dx(gate.leftLaneTargetDx)} R={dx(gate.rightLaneTargetDx)} " +
     f"m0={shown(gate.carLogMux0Fresh, f'{gate.carLogAlcState}/{gate.carLogAlcAbortReason}')} " +
     f"0x24A plan={shown(gate.visualDebugFresh, gate.plannerState)} off={shown(gate.visualDebugFresh, gate.offsetSide)} " +

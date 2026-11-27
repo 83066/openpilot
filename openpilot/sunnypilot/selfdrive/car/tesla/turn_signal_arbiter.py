@@ -48,7 +48,9 @@ class TurnSignalArbiter:
     sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
     allowed = (car_control.enabled and car_control.latActive and
                not (cs.steeringPressed or cs.gasPressed or cs.brakePressed))
-    ch_sends = self.ch.update(cs, allowed, now_ns)
+    # An explicit fresh CH block on the requested side holds the 0x24A request; its fresh intent still forbids opposite navigation.
+    ch_sends = self.ch.update(cs, allowed, now_ns,
+                              lambda name: ch_available(LEFT if name == "left" else RIGHT, now_ns))
     # CH wins while it signals. A fresh but blocked CH request only blocks navigation in the opposite direction.
     if ch_sends or self.ch.pulse != "none":
       self._release_nav()

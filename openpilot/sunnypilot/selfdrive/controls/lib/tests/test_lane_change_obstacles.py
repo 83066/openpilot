@@ -78,7 +78,7 @@ class TestObstaclePath(OpenpilotTestCase):
       assert '0x247 no valid data received' in reason_text(state)
 
   def test_availability_reasons_and_expiry(self):
-    adapter = ch_adapter(lane_frame(8, 21), auto_frame(14))
+    adapter = ch_adapter(lane_frame(30, 21), auto_frame(14))
     state = messaging.new_message('carStateSP').carStateSP
     adapter.publish_state(state, STAMP + 1)
     assert len(describe_lane_gate(state.teslaLaneGate, 'Right')[0]) == 3
@@ -95,7 +95,7 @@ class TestObstaclePath(OpenpilotTestCase):
     assert state.laneChangeRightAllowed and describe_lane_gate(state.teslaLaneGate, 'Right') == ([], ['0x247 data is stale'])
     assert describe_lane_gate(state.teslaLaneGate, 'Right', tr_fn=lambda text: f'<{text}>')[1] == ['<0x247 data is stale>']
     later = STAMP + 1_000_000_000  # same IDs on the party/autopilot buses never renew expired CH data
-    adapter.observe_can([(later, [lane_frame(8, 21, src=0), auto_frame(14, src=2)])])
+    adapter.observe_can([(later, [lane_frame(30, 21, src=0), auto_frame(14, src=2)])])
     adapter.publish_state(state, later)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     assert not state.laneChangeLeftObstacle and not state.laneChangeRightObstacle
@@ -124,7 +124,7 @@ class TestObstaclePath(OpenpilotTestCase):
         assert state.teslaLaneGate.disabledChecksMask == CHECK_BITS['TeslaLaneNearSideCheck'] | (0 if enabled else CHECK_BITS[key])
       # A second independent blocker still wins when this one is disabled.
       gate.checks[key] = False
-      gate.lane_status = 1  # explicit "road not suitable"; 0/4 no longer block
+      gate.lane_status = 14  # explicit "blind spot occupied"; non-explicit states such as 1 never block
       adapter.publish_state(state, STAMP + 1)
       assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
 

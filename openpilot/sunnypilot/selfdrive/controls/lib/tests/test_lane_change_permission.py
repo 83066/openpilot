@@ -21,11 +21,15 @@ class TestLanePermission(OpenpilotTestCase):
     for status in range(64):
       adapter.observe_can([(STAMP + status, [lane_frame(status)])])
       adapter.publish_state(state, STAMP + 100)
-      # The stock speed, lane-line, and same-side in-progress states do not add an openpilot restriction.
-      assert state.laneChangeLeftAllowed == (status in (0, 2, 3, 4, 8, 10, 27)), status
-      assert state.laneChangeRightAllowed == (status in (0, 2, 3, 4, 9, 10, 28)), status
+      # Only the explicit blind-spot / side-blocked states restrict; every other state stays visible as skipped.
+      assert state.laneChangeLeftAllowed == (status not in (14, 29, 36)), status
+      assert state.laneChangeRightAllowed == (status not in (14, 30, 36)), status
+      for side, available in (('Left', (8, 10, 27)), ('Right', (9, 10, 28))):
+        blocks, ignored = describe_lane_gate(state.teslaLaneGate, side)
+        shown = [r for r in blocks + ignored if r.startswith(f'0x247 availability={status}:')]
+        assert len(shown) == (status not in available), (status, side, blocks, ignored)
     # Only an explicit, fresh bus 1 CH status may block: no/expired/foreign/short data leaves lane changes allowed.
-    adapter.observe_can([(STAMP + 100, [lane_frame(1)])])
+    adapter.observe_can([(STAMP + 100, [lane_frame(14)])])
     adapter.publish_state(state, STAMP + 101)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
     adapter.publish_state(state, STAMP + 750_000_101)
@@ -35,21 +39,21 @@ class TestLanePermission(OpenpilotTestCase):
     adapter.publish_state(state, STAMP - 1)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     later = STAMP + 800_000_000
-    adapter.observe_can([(later, [lane_frame(1, src=0), lane_frame(1, src=2), lane_frame(1, dlc=7)])])
+    adapter.observe_can([(later, [lane_frame(14, src=0), lane_frame(14, src=2), lane_frame(14, dlc=7)])])
     adapter.publish_state(state, later)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-    adapter.observe_can([(later, [lane_frame(1)])])
+    adapter.observe_can([(later, [lane_frame(14)])])
     adapter.publish_state(state, later)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
     adapter.configure_ch(False, False)
     adapter.publish_state(state, later)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     adapter.configure_ch(True, False)
-    adapter.observe_can([(STAMP + 100, [lane_frame(1)])])
+    adapter.observe_can([(STAMP + 100, [lane_frame(14)])])
     adapter.lane_gate.checks['TeslaLanePermissionCheck'] = False
     adapter.publish_state(state, STAMP + 101)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-    assert describe_lane_gate(state.teslaLaneGate, 'Left')[1] == ['0x247 availability=1: Road not suitable']
+    assert describe_lane_gate(state.teslaLaneGate, 'Left')[1] == ['0x247 availability=14: Canceled: blind spot occupied']
     assert disabled_check_keys(state.teslaLaneGate.disabledChecksMask) == ['TeslaLanePermissionCheck', 'TeslaLaneNearSideCheck']
     # Reason text is built on demand only: the 100 Hz message carries no strings.
     assert not any(len(getattr(state, f)) for f in ('laneChangeLeftBlockReasons', 'laneChangeRightBlockReasons',

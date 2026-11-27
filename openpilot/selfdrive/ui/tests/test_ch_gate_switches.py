@@ -39,7 +39,7 @@ def test_each_obstacle_switch_both_sides():
       assert (f'{side}: Skipped' in rendered) == (not enabled)
     # A second independent blocker still wins when this one is disabled.
     a.lane_gate.checks[key] = False
-    a.lane_gate.lane_status = 1  # explicit "road not suitable"; 0/4 no longer block
+    a.lane_gate.lane_status = 14  # explicit "blind spot occupied"; non-explicit states such as 1 never block
     a.publish_state(state, 1_000_000_001)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
 
@@ -216,14 +216,14 @@ def test_ch_debug_lines_and_overlay():
   gate.chEnabled = gate.turnIntentFresh = True
   gate.turnIntent = 1
   gate.laneStatusSeen = gate.laneStatusFresh = gate.autoLaneStatusFresh = True
-  gate.laneStatus, gate.autoLaneStatus = 8, 14
+  gate.laneStatus, gate.autoLaneStatus = 29, 14
   from pathlib import Path
   from openpilot.system.ui.lib.multilang import load_translations
   translations, _ = load_translations(Path('openpilot/selfdrive/ui/translations/app_zh-CHS.po'))
   with patch.object(hud, 'tr', side_effect=lambda key: translations.get(key, key)):
     lines = hud.ch_debug_lines(gate)
     assert lines[0] == '0x24A: 请求向左变道'
-    assert lines[1] == '0x247: ' + translations['Only left lane change available']
+    assert lines[1] == '0x247: ' + translations.get('Left side blocked', 'Left side blocked')
     assert lines[2] == '0x399: ' + translations['Waiting for right-front obstacle to clear']
     assert lines[3] == '0x5D9: 等待报文'
     assert lines[4] == 'CH GPS: 等待报文'
@@ -233,7 +233,7 @@ def test_ch_debug_lines_and_overlay():
   gate.carLogMux4Fresh = gate.nearSideTargetLeft = True
   gate.leftLaneTargetDx, gate.rightLaneTargetDx = 1.25, 0.0
   lines = hud.ch_debug_lines(gate)
-  assert lines[1] == '0x247: Only left lane change available', lines  # a skipped request never hides the active right block
+  assert lines[1] == '0x247: Left side blocked', lines  # a skipped request never hides the active left block
   gate.disabledChecksMask = 1 | 2 | 32
   lines = hud.ch_debug_lines(gate)
   assert lines[1].endswith('Left target vehicle too slow · Skipped')

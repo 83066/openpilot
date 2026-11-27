@@ -138,15 +138,16 @@ class TestTurnSignalPriority(TestCase):
     self.assertFalse(self.arbiter.ch.armed)
 
   def test_navigation_tap_blocks_only_on_fresh_explicit_ch_block(self):
-    # Missing/stale data and non-blocking states (0/2/3/4/9/10/28) allow a right navigation tap.
-    for status, stamp in ((10, 0), (10, BASE - 800_000_000), (2, BASE - 800_000_000), (3, BASE - 800_000_000),
-                          (0, BASE), (4, BASE), (9, BASE), (10, BASE), (28, BASE)):
+    # Missing/stale data and every non-explicit state allow a right navigation tap.
+    for status, stamp in ((10, 0), (10, BASE - 800_000_000), (30, BASE - 800_000_000), (2, BASE - 800_000_000),
+                          (0, BASE), (1, BASE), (4, BASE), (5, BASE), (6, BASE), (7, BASE), (8, BASE), (9, BASE), (10, BASE),
+                          (16, BASE), (27, BASE), (28, BASE), (29, BASE), (63, BASE)):
       with self.subTest(allow_status=status, stamp=stamp):
         self.setUp()
         self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = status, stamp
         self.assertEqual(self.send()[0].dat[2] & 15, 2)
-    # Explicit fresh CH blocks (left-only, road unsuitable, right blocked, blind spot) stop the right tap.
-    for status in (1, 8, 14, 16, 27, 30, 36):
+    # Only explicit fresh CH blocks (blind spot occupied, right blocked, blind-spot restriction) stop the right tap.
+    for status in (14, 30, 36):
       with self.subTest(block_status=status):
         self.setUp()
         self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = status, BASE
@@ -158,6 +159,55 @@ class TestTurnSignalPriority(TestCase):
     self.setUp()
     self.adapter.lane_gate.auto_lane_status, self.adapter.lane_gate.auto_lane_status_ns = 12, BASE
     self.assertEqual(self.send(), [])
+
+  def ch_left_pulse(self, **gate):
+    """Confirmed CH left request with navigation asking right; returns the 0x249 turn nibbles sent."""
+    self.setUp()
+    self.arbiter.ch = controller(stalk=self.arbiter.stalk)
+    lane_gate = self.adapter.lane_gate
+    for key, value in gate.items():
+      if key in lane_gate.checks:
+        lane_gate.checks[key] = value
+      else:
+        setattr(lane_gate, key, value)
+    return [send.dat[2] & 15 for send in self.send()]
+
+  def test_ch_pulse_blocked_only_by_explicit_ch_block(self):
+    for status in range(64):
+      with self.subTest(lane_status=status):
+        blocked = status in (14, 29, 36)
+        self.assertEqual(self.ch_left_pulse(lane_status=status), [] if blocked else [6])
+        ch = self.arbiter.ch
+        if blocked:
+          # Held without 0x249; the fresh left intent still forbids the right navigation tap.
+          self.assertEqual((ch.pending, ch.pulse, ch.armed, self.arbiter.nav_turn), ("none", "none", True, 0))
+    for request in range(32):
+      with self.subTest(request=request):
+        self.assertEqual(self.ch_left_pulse(request_status=request), [] if request in (7, 8, 10, 20) else [6])
+    for auto in range(32):
+      with self.subTest(auto=auto):
+        self.assertEqual(self.ch_left_pulse(auto_lane_status=auto, auto_lane_status_ns=BASE),
+                         [] if auto in (11, 13, 15, 22, 23) else [6])
+    # 0x5D9 mux 4 near-side target: blocks only when its opt-in switch is on.
+    self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}), [6])
+    self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}, TeslaLaneNearSideCheck=True), [])
+    self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Right": BASE}, TeslaLaneNearSideCheck=True), [6])
+    # Stale or switched-off explicit blocks no longer stop 0x24A.
+    self.assertEqual(self.ch_left_pulse(lane_status=29, lane_status_ns=BASE - 800_000_000), [6])
+    self.assertEqual(self.ch_left_pulse(lane_status=29, TeslaLanePermissionCheck=False), [6])
+    self.assertEqual(self.ch_left_pulse(auto_lane_status=11, auto_lane_status_ns=BASE, TeslaLaneSideCheck=False), [6])
+
+  def test_blocked_ch_pulse_signals_after_block_clears(self):
+    self.assertEqual(self.ch_left_pulse(lane_status=29), [])
+    ch = self.arbiter.ch
+    self.adapter.lane_gate.lane_status = 10  # block cleared; the 0x24A left intent continues at 10 Hz
+    for k in range(1, 8):
+      now = BASE + k * 100_000_000
+      self.adapter.lane_gate.lane_status_ns = now
+      self.adapter.observe_can([(now, [intent_frame("left"), (0x249, stock(5 + k), 1), (0x311, warning(), 0)])])
+      sends = self.send(now)
+      self.assertEqual([send.dat[2] & 15 for send in sends], [6] if k == 7 else [], k)  # re-confirmed 0.6 s after the window reopened
+    self.assertEqual(ch.pulse, "left")
 
   def test_navigation_ignores_speed_and_lane_line_status(self):
     for status in (2, 3):

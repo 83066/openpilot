@@ -3,6 +3,10 @@ from opendbc.car.can_definitions import CanData
 
 INTENT_NAMES = ("invalid", "none", "left", "right")  # 0x24A data[7] & 3: 0 unavailable, 1 in-lane (the only neutral)
 INTENT_FRESH_NS = 2_000_000_000
+# 0x24A runs at 10 Hz: a request needs >= 0.6 s of continuous same-direction intent (one frame above 0.5 s),
+# with no inter-frame gap above 350 ms, before it may start a 0x249 pulse.
+INTENT_CONFIRM_NS = 600_000_000
+INTENT_CONFIRM_GAP_NS = 350_000_000
 STOCK_FRESH_NS = 250_000_000
 WARNING_FRESH_NS = 500_000_000
 PULSE_NS = 350_000_000
@@ -85,9 +89,13 @@ def decode_intent(data: bytes) -> str:
 
 
 class TeslaChTurnSignals:
-  def __init__(self, enabled: bool = False, stalk: StalkFrames | None = None):
+  def __init__(self, enabled: bool = False, stalk: StalkFrames | None = None, confirm_ns: int = INTENT_CONFIRM_NS):
     self.enabled = enabled  # 0x24A may start a 0x249 pulse
     self.stalk = stalk if stalk is not None else StalkFrames()
+    self.confirm_ns = confirm_ns
+    self.candidate_dir = "none"  # direction being confirmed while armed
+    self.candidate_start_ns = 0
+    self.candidate_last_ns = 0
     self.received_ns = 0
     self.direction = "none"  # last observed 0x24A intent
     self.armed = False
@@ -99,6 +107,20 @@ class TeslaChTurnSignals:
   def _disarm(self):
     self.armed = False
     self.pending = self.pulse = "none"
+    self.candidate_dir = "none"
+
+  def _confirm(self, direction: str, received_ns: int):
+    """Latch pending only after confirm_ns of continuous same-direction samples."""
+    if self.confirm_ns > 0:
+      if self.candidate_dir != direction or received_ns - self.candidate_last_ns > INTENT_CONFIRM_GAP_NS:
+        # First sample, a flip, or a gap: start a new window.
+        self.candidate_dir, self.candidate_start_ns, self.candidate_last_ns = direction, received_ns, received_ns
+        return
+      self.candidate_last_ns = received_ns
+      if received_ns - self.candidate_start_ns < self.confirm_ns:
+        return
+    self.armed, self.candidate_dir = False, "none"
+    self.pending, self.pending_ns = direction, received_ns
 
   def reject(self):
     """A bus 1 0x24A that is not an 8-byte CH frame: never parsed, never renews, requires a new neutral."""
@@ -119,19 +141,18 @@ class TeslaChTurnSignals:
     self.received_ns, self.direction = received_ns, direction
     if direction == "none":
       self.armed = True
-      self.pending = self.pulse = "none"
+      self.pending = self.pulse = self.candidate_dir = "none"
     elif direction == "invalid" or self.pulse not in ("none", direction) or self.pending not in ("none", direction):
       self._disarm()  # unavailable or reversed: the next request needs a fresh valid neutral
-    elif self.armed:
-      self.armed = False
-      if self.pulse == "none":
-        self.pending, self.pending_ns = direction, received_ns
+    elif self.armed and self.pulse == "none" and self.pending == "none":
+      self._confirm(direction, received_ns)
 
   def observe_frame(self, now_ns: int, address: int, data: bytes, source: int):
     if not self.stalk.observe_frame(now_ns, address, data, source):
       self._disarm()
 
-  def update(self, car_state, controls_enabled: bool, now_ns: int) -> list[CanData]:
+  def update(self, car_state, controls_enabled: bool, now_ns: int, start_allowed=None) -> list[CanData]:
+    """start_allowed(direction) -> bool: an explicit CH lane gate; False holds the request without sending 0x249."""
     if (not self.enabled or not controls_enabled or not car_state.canValid or
         not 0 <= now_ns - self.received_ns <= INTENT_FRESH_NS):
       self._disarm()
@@ -146,6 +167,10 @@ class TeslaChTurnSignals:
     if self.pulse == "none":
       if now_ns - self.pending_ns > STOCK_FRESH_NS or now_ns - self.stalk.last_started_ns < MIN_GAP_NS:
         self._disarm()
+        return []
+      if start_allowed is not None and not start_allowed(direction):
+        # Blocked: drop the request but stay armed, so continued intent re-confirms once the block clears.
+        self.pending, self.armed = "none", True
         return []
       if not stock_fresh or not warning_fresh or self.stalk.template_ns < self.pending_ns:
         return []

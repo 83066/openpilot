@@ -2,8 +2,10 @@
 
 Also covers the 0.6 s 0x24A confirmation, explicit-block-only 0x247 / 0x399 gating of the 0x249 pulse, 0x399 checksum and
 rolling-counter rejection, the 0x247 side-obstacle codes, the read-only 0x24A / 0x5D9 / 0x389 diagnostics and auto-overtake (0x239 lanes +
-a slow 0x5D9 lead held 3 s -> one left 0x249 pulse that Panda accepts). Runs twice: once with
-CLOCK_BOOTTIME == CLOCK_MONOTONIC and once with the can clock 10 s ahead, as pandad's CLOCK_BOOTTIME is after a suspend.
+a slow 0x5D9 lead held 3 s with a fresh modelV2 and a raw 0x399 blind-spot clear -> one left 0x249 pulse that Panda accepts),
+and that every 0x249 card sends survives pandad's sendcan age check (nanos_since_boot() - logMonoTime < 1 s) over msgq.
+Runs twice: once with CLOCK_BOOTTIME == CLOCK_MONOTONIC and once with the can clock 10 s ahead, as pandad's CLOCK_BOOTTIME
+is after a suspend.
 
 python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ch_can_e2e
 """
@@ -19,7 +21,7 @@ from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP, TeslaSafetyFlagsSP
 from openpilot.cereal import log, messaging
 from openpilot.common.params import Params
 from openpilot.common.prefix import OpenpilotPrefix
-from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
+from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp, pandad_api_impl
 from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CONTEXT_SERVICES, TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import initialization_snapshot
@@ -27,7 +29,7 @@ from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import (auto_fra
                                                                        status2_frame, visual_frame)
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_tesla_ch_overtake import lanes_frame, mux4_frame
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS, PULSE_NS, create_stalk_frame, stalk_checksum
-from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import OVERTAKE_CONFIRM_NS, OvertakeState
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import OVERTAKE_CONFIRM_NS, OvertakeReason, OvertakeState
 
 
 def car_params(params):
@@ -39,8 +41,9 @@ def car_params(params):
 
 
 def run(suspend_ns: int):
-  # pandad stamps can with CLOCK_BOOTTIME; emulate BOOTTIME = MONOTONIC + suspend_ns for both the stamps and the adapter.
-  card_adapter.can_now_ns = lambda: time.monotonic_ns() + suspend_ns
+  # pandad stamps can with CLOCK_BOOTTIME; emulate BOOTTIME = MONOTONIC + suspend_ns for the stamps, the adapter and sendcan.
+  boottime_ns = lambda: time.monotonic_ns() + suspend_ns  # noqa: E731
+  card_adapter.can_now_ns = pandad_api_impl.boottime_ns = boottime_ns
   with OpenpilotPrefix():
     params = Params()
     assert not params.get_bool("TeslaChCan") and not params.get_bool("TeslaChTurnSignal"), "both switches default off"
@@ -52,8 +55,9 @@ def run(suspend_ns: int):
     cp, cp_sp = car_params(params)
     assert cp_sp.flags == TeslaFlagsSP.CH_TURN_SIGNAL and cp_sp.safetyParam == TeslaSafetyFlagsSP.CH_TURN_SIGNAL
 
-    pm = messaging.PubMaster(["can"])  # msgq: a publisher created after the subscriber evicts it
+    pm = messaging.PubMaster(["can", "sendcan", "modelV2"])  # msgq: a publisher created after the subscriber evicts it
     sock = messaging.sub_sock("can", timeout=1000)
+    sendcan_sock = messaging.sub_sock("sendcan", timeout=1000)
     sm = messaging.SubMaster(list(CONTEXT_SERVICES))
     adapter = TeslaCardAdapter("tesla", SimpleNamespace(CP=cp, CP_SP=cp_sp, CS=None), sm, params)
     assert adapter.lane_gate.enabled and adapter.turn_signals.ch.enabled
@@ -75,6 +79,25 @@ def run(suspend_ns: int):
     cc = SimpleNamespace(enabled=True, latActive=True)
     stalk = bytearray((0, 0xA5, 0xB0, 0xC7))
 
+    def model():
+      msg = messaging.new_message("modelV2", valid=True)
+      msg.modelV2.meta.laneChangeState = "off"
+      msg.modelV2.action.desiredCurvature = 0.0
+      pm.send("modelV2", msg)
+      sm.update(100)
+      assert sm.updated["modelV2"] and sm.valid["modelV2"], "modelV2 IPC did not arrive"
+
+    def sendcan(sends):
+      """card.py's sendcan over msgq, checked exactly like pandad.cc can_send_thread()."""
+      pm.send("sendcan", can_list_to_can_capnp([(s.address, s.dat, s.src) for s in sends], msgtype="sendcan"))
+      strings = messaging.drain_sock_raw(sendcan_sock, wait_for_one=True)
+      assert strings, "sendcan IPC did not arrive"
+      with log.Event.from_bytes(strings[-1]) as event:
+        age_ns = boottime_ns() - event.logMonoTime  # pandad: nanos_since_boot() - event.getLogMonoTime()
+        assert 0 <= age_ns < 1e9, f"pandad would drop this sendcan as too old: {age_ns / 1e9:.3f} s"
+        assert [(f.address, bytes(f.dat), f.src) for f in event.sendcan] == [(s.address, s.dat, s.src) for s in sends]
+      return age_ns
+
     def can(*frames):
       with log.Event.from_bytes(can_list_to_can_capnp(list(frames))) as reader:
         event = reader.as_builder()
@@ -83,7 +106,10 @@ def run(suspend_ns: int):
       strings = messaging.drain_sock_raw(sock, wait_for_one=True)
       assert strings, "can IPC did not arrive"
       adapter.observe_can(can_capnp_to_list(strings))
-      return adapter.control_sends(cs, cc, sm_now_ns=time.monotonic_ns())  # card.py: can clock + SubMaster clock
+      sends = adapter.control_sends(cs, cc, sm_now_ns=time.monotonic_ns())  # card.py: can clock + SubMaster clock
+      if sends:
+        sendcan(sends)
+      return sends
 
     def stock():
       stalk[1] = 0xA0 | ((stalk[1] + 1) & 15)
@@ -177,13 +203,23 @@ def run(suspend_ns: int):
     lg = gate().teslaLaneGate
     assert not (lg.visualDebugFresh or lg.status2Fresh) and lg.carLogMux4Fresh and lg.carLogMux0Fresh, "0x5D9 uses 2.5 s"
 
+    # The old CLOCK_MONOTONIC sendcan stamp is exactly what pandad drops after a >= 1 s suspend.
+    with log.Event.from_bytes(can_list_to_can_capnp([], msgtype="sendcan", log_mono_time=time.monotonic_ns())) as stale:
+      assert (boottime_ns() - stale.logMonoTime >= 1e9) == (suspend_ns >= 1e9), "the suspend emulation is not effective"
+
     # Auto-overtake: both 0x239 lanes and a 0x5D9 lead 40 m ahead closing at 5 m/s, held 3 s -> one left 0x249 pulse.
+    # Self-initiated: it also needs a fresh valid modelV2 and a fresh raw 0x399 blind-spot clear (0) on the passing side.
     overtake = adapter.turn_signals.auto_overtake
     assert overtake.enabled, "TeslaAutoOvertake needs TeslaChCan and CH_TURN_SIGNAL"
     safety.set_timer(2_000_000)  # 1 s after the 0x24A clone, so Panda's 50 ms 0x249 TX rate limit allows the next one
     start, evaluating_since, sends = time.monotonic(), None, []
+    model()
+    assert can(intent_frame("none"), lanes_frame(), lane_frame(10), auto_frame(8), mux4_frame(40.0, 52.0, vx=-5.0), stock(),
+               warning) == [] and overtake.reason == OvertakeReason.LANE_BLOCKED, "raw 0x399 SNA (3) is not a clear blind spot"
     while time.monotonic() - start < 8 and not sends:
-      sends = can(intent_frame("none"), lanes_frame(), lane_frame(10), mux4_frame(40.0, 52.0, vx=-5.0), stock(), warning)
+      model()
+      sends = can(intent_frame("none"), lanes_frame(), lane_frame(10), auto_frame(8, blindspot=(0, 0)),
+                  mux4_frame(40.0, 52.0, vx=-5.0), stock(), warning)
       if sends:
         break
       # The pulse may start one cycle after the trigger (the stock counter can repeat the last clone's), so keep the
@@ -203,8 +239,10 @@ def run(suspend_ns: int):
     assert (lg.autoOvertakeState, lg.autoOvertakeDirection, lg.autoOvertakeReason) == (2, 1, 10), lg
     first, later = time.monotonic(), []
     while time.monotonic() - first < 1.0:
+      model()
       later += [(time.monotonic() - first, send) for send in can(intent_frame("none"), lanes_frame(), lane_frame(10),
-                                                                 mux4_frame(40.0, vx=-5.0), stock(), warning)]
+                                                                 auto_frame(8, blindspot=(0, 0)), mux4_frame(40.0, vx=-5.0),
+                                                                 stock(), warning)]
       time.sleep(.05)
     assert all(t < PULSE_NS / 1e9 + 0.06 and send.dat[2] & 15 == 6 for t, send in later), later  # bounded pulse, then cooldown
 
@@ -232,16 +270,17 @@ def run(suspend_ns: int):
     params.put_bool("TeslaChTurnSignal", False, block=True)
     _, cp_sp_off = car_params(params)
     assert cp_sp_off.flags == 0 and cp_sp_off.safetyParam == 0
-    print("CH_CAN_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_DIAG_OVERTAKE_OK", f"suspend={suspend_ns // 1_000_000_000}s", sends[0].dat.hex())
+    print("CH_CAN_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_DIAG_OVERTAKE_SENDCAN_OK", f"suspend={suspend_ns // 1_000_000_000}s",
+          sends[0].dat.hex())
 
 
 def main():
-  original = card_adapter.can_now_ns
+  original = card_adapter.can_now_ns, pandad_api_impl.boottime_ns
   try:
     for suspend_ns in (0, 10_000_000_000):
       run(suspend_ns)
   finally:
-    card_adapter.can_now_ns = original
+    card_adapter.can_now_ns, pandad_api_impl.boottime_ns = original
 
 
 if __name__ == "__main__":

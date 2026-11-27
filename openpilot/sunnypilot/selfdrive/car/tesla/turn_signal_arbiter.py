@@ -1,17 +1,21 @@
 """Single owner of the C3 VEHICLE-bus 0x249 stalk: bus 1 CH 0x24A intent wins over navigation taps, which win over auto-overtake."""
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import nav_state_fresh, sm_fresh
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, MIN_GAP_NS, PULSE_NS, StalkFrames, TeslaChTurnSignals
-from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import TeslaAutoOvertake
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import MODEL_FRESH_NS, TeslaAutoOvertake
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT, SPACING_NS, TurnSignal
 
 NAV_OWN_HOLD_NS = 1_000_000_000  # a navigation tap owns the blinker until it has been off this long
-MODEL_FRESH_NS = 200_000_000
 DIRECTION_NAMES = {LEFT: "left", RIGHT: "right"}
 
 
+def driver_input(cs) -> bool:
+  return bool(cs.steeringPressed or cs.gasPressed or cs.brakePressed)
+
+
 class TurnSignalArbiter:
-  def __init__(self, sm):
+  def __init__(self, sm, prefer_log_time: bool = False):
     self.sm = sm
+    self.prefer_log_time = prefer_log_time  # replay: model/nav freshness on logMonoTime, see sm_fresh
     self.stalk = StalkFrames()
     self.ch = TeslaChTurnSignals(False, self.stalk)
     self.nav_enabled = False
@@ -28,7 +32,25 @@ class TurnSignalArbiter:
     self.overtake_pulse_ns = 0
 
   def observe_frame(self, now_ns: int, address: int, data: bytes, source: int) -> None:
-    self.ch.observe_frame(now_ns, address, data, source)
+    # An invalid 0x249 (the driver moved the stalk) or 0x311, or a 0x311 showing the other side or hazards, ends any
+    # navigation or auto-overtake pulse at once instead of at the next update.
+    if not self.ch.observe_frame(now_ns, address, data, source):
+      self._cancel_overtake()
+      self.nav_turn = 0
+    elif (address, source) == (0x311, 0):
+      if self.overtake_turn and self._status_conflict(self.overtake_turn):
+        self._cancel_overtake()
+      if self.nav_turn and self._status_conflict(self.nav_turn):
+        self.nav_turn = 0
+
+  def _status_conflict(self, direction: int) -> bool:
+    own_status, opposite_status = self.stalk.blinker_status(DIRECTION_NAMES[direction])
+    return opposite_status != 0 or own_status == 3
+
+  def _cancel_overtake(self) -> None:
+    if self.overtake_turn:
+      self.overtake_turn = 0
+      self.auto_overtake.abort()
 
   def _start_nav(self, direction: int, now_ns: int, turn_signal: bool) -> None:
     self.nav_turn, self.nav_pulse_ns, self.nav_turn_signal_pulse = direction, now_ns, turn_signal
@@ -51,24 +73,29 @@ class TurnSignalArbiter:
     return (self.stalk.template_fresh(now_ns) and self.stalk.warning_fresh(now_ns) and
             now_ns - self.stalk.last_started_ns >= MIN_GAP_NS and self.stalk.blinkers & 15 == 0)
 
-  def _update_overtake(self, cs, car_control, now_ns: int, ch_available, gate, ch_conflict: int, nav_active: bool) -> list:
+  def _update_overtake(self, cs, car_control, now_ns: int, ch_available, gate, ch_conflict: int, nav_active: bool,
+                       sm_now_ns: int) -> list:
     if not self.overtake_turn:
       ready = self._stalk_ready(now_ns)
       direction = self.auto_overtake.update(cs, car_control, gate, self.sm, now_ns,
-                                            lambda side, t: ready and ch_available(side, t), ch_conflict, nav_active)
+                                            lambda side, t: ready and ch_available(side, t), ch_conflict, nav_active,
+                                            sm_now_ns, self.prefer_log_time)
       if not direction:
         return []
       self.overtake_turn, self.overtake_pulse_ns = direction, now_ns
       self.stalk.last_started_ns = self.nav_last_tap = now_ns  # shares the stalk start gap and the navigation tap spacing
+    if now_ns - self.overtake_pulse_ns >= PULSE_NS:
+      self.overtake_turn = 0  # completed: the HUD keeps showing it
+      return []
     name = DIRECTION_NAMES[self.overtake_turn]
     left = name == "left"
-    own_status, opposite_status = self.stalk.blinker_status(name)
-    allowed = (car_control.enabled and car_control.latActive and cs.canValid and
-               not (cs.steeringPressed or cs.gasPressed or cs.brakePressed))
-    # Driver input, the opposite blinker, 0x311 hazards / opposite side, a stale 0x311, navigation or 0x24A abort the pulse.
-    if (not allowed or now_ns - self.overtake_pulse_ns >= PULSE_NS or (cs.rightBlinker if left else cs.leftBlinker) or
-        not self.stalk.warning_fresh(now_ns) or opposite_status != 0 or own_status == 3 or nav_active or ch_conflict):
-      self.overtake_turn = 0
+    # Rechecked before every frame: TeslaAutoOvertake off, driver input, the opposite blinker, a same-side blind spot, a new
+    # explicit CH block, 0x311 hazards / opposite side, a stale 0x311, navigation or 0x24A abort the pulse.
+    if (not self.auto_overtake.enabled or not (car_control.enabled and car_control.latActive and cs.canValid) or
+        driver_input(cs) or (cs.rightBlinker if left else cs.leftBlinker) or (cs.leftBlindspot if left else cs.rightBlindspot) or
+        not ch_available(self.overtake_turn, now_ns) or not self.stalk.warning_fresh(now_ns) or
+        self._status_conflict(self.overtake_turn) or nav_active or ch_conflict):
+      self._cancel_overtake()
       return []
     return self.stalk.send(name, now_ns)
 
@@ -77,8 +104,7 @@ class TurnSignalArbiter:
     now_ns is the can clock (CH and stalk frames); sm_now_ns the SubMaster clock for model/nav freshness (defaults to now_ns).
     gate: TeslaChLaneGate.snapshot() for auto-overtake, None while it is off."""
     sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
-    allowed = (car_control.enabled and car_control.latActive and
-               not (cs.steeringPressed or cs.gasPressed or cs.brakePressed))
+    allowed = car_control.enabled and car_control.latActive and not driver_input(cs)
     # An explicit fresh CH block on the requested side holds the 0x24A request; its fresh intent still forbids opposite navigation.
     ch_sends = self.ch.update(cs, allowed, now_ns,
                               lambda name: ch_available(LEFT if name == "left" else RIGHT, now_ns))
@@ -93,9 +119,8 @@ class TurnSignalArbiter:
     ch_conflict = self._ch_conflict(now_ns)
 
     model = self.sm['modelDataV2SP']
-    safe = (self.nav_enabled and cs.canValid and car_control.latActive and
-            not (cs.steeringPressed or cs.gasPressed or cs.brakePressed))
-    fresh = sm_fresh(self.sm, 'modelDataV2SP', sm_now_ns, MODEL_FRESH_NS)
+    safe = self.nav_enabled and cs.canValid and car_control.latActive and not driver_input(cs)
+    fresh = sm_fresh(self.sm, 'modelDataV2SP', sm_now_ns, MODEL_FRESH_NS, self.prefer_log_time)
     direction = model.navLaneChange if self.sm.updated['modelDataV2SP'] and fresh else 0
     if (safe and direction in (LEFT, RIGHT) and direction != ch_conflict and not self.nav_turn and
         now_ns - self.nav_last_tap >= SPACING_NS and model.navigationActive and model.navigationModel and
@@ -103,7 +128,8 @@ class TurnSignalArbiter:
         ch_available(direction, now_ns)):
       self._start_nav(direction, now_ns, False)
       self.nav_last_tap = now_ns
-    elif (not self.nav_turn and self.nav_enabled and cs.canValid and car_control.enabled and nav_state_fresh(self.sm, sm_now_ns)):
+    elif (not self.nav_turn and self.nav_enabled and cs.canValid and car_control.enabled and not driver_input(cs) and
+          nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)):
       # Navigation turn signal (xpilot): below lane-change speed, no lateral/model gates; panda still needs engagement.
       turn = self.nav_turn_signal.update(self.sm['navStateSP'], cs.vEgo, cs.leftBlinker or cs.rightBlinker, ch_conflict)
       if turn:
@@ -120,14 +146,14 @@ class TurnSignalArbiter:
 
     pulse_over = now_ns - self.nav_pulse_ns >= PULSE_NS
     if self.nav_turn_signal_pulse:
-      stop = not self.nav_enabled or not car_control.enabled or pulse_over
+      stop = not self.nav_enabled or not car_control.enabled or driver_input(cs) or pulse_over
     else:
       stop = not safe or not fresh or not model.navigationActive or not model.navigationModel or pulse_over
     if stop or self.nav_turn == ch_conflict:
       self.nav_turn = 0
     # Auto-overtake only while 0x24A has nothing pending and navigation neither requests, signals nor owns the blinker.
     nav_active = bool(self.nav_turn or self.nav_owned or direction in (LEFT, RIGHT) or self.ch.pending != "none")
-    overtake_sends = self._update_overtake(cs, car_control, now_ns, ch_available, gate, ch_conflict, nav_active)
+    overtake_sends = self._update_overtake(cs, car_control, now_ns, ch_available, gate, ch_conflict, nav_active, sm_now_ns)
     if not self.nav_turn:
       return overtake_sends
     name = DIRECTION_NAMES[self.nav_turn]

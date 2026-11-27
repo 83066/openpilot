@@ -23,6 +23,7 @@ NAV_STATE_FRESH_NS = 500_000_000
 GPS_FRESH_NS = 1_500_000_000
 NEAR_SIDE_TARGET_NS = 1_500_000_000
 NEAR_SIDE_MIN_M, NEAR_SIDE_MAX_M = 1, 8
+BLINDSPOT_CLEAR, BLINDSPOT_SNA = 0, 3  # 0x399 DAS_blindSpotRear{Left,Right}: 1/2 = warning levels
 
 CHECK_BITS = {"TeslaLanePermissionCheck": 1, "TeslaLaneRequestCheck": 2, "TeslaLaneSideCheck": 4,
               "TeslaLaneFrontCheck": 8, "TeslaLaneTtcCheck": 16, "TeslaLaneNearSideCheck": 32}
@@ -65,19 +66,21 @@ FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data
                  "nav": "Navigation lane change: 0x247 has not confirmed availability"}
 
 
-def sm_fresh(sm, service: str, sm_now_ns: int, window: int) -> bool:
-  """Valid and received within window of sm_now_ns (CLOCK_MONOTONIC, the SubMaster clock, never the can clock).
-  logMonoTime is CLOCK_BOOTTIME for C++ publishers and runs ahead after a suspend, so SubMaster.recv_time is used
-  (replay feeds it log time); stubs without it fall back to logMonoTime."""
+def sm_fresh(sm, service: str, sm_now_ns: int, window: int, prefer_log_time: bool = False) -> bool:
+  """Valid and received within window of sm_now_ns.
+  Live (prefer_log_time False): sm_now_ns is CLOCK_MONOTONIC, the SubMaster clock, never the can clock. logMonoTime is
+  CLOCK_BOOTTIME for C++ publishers and runs ahead after a suspend, so SubMaster.recv_time is used; stubs without it fall
+  back to logMonoTime. Replay (prefer_log_time True): sm_now_ns is recorded log time and recv_time is host time, so
+  logMonoTime is used."""
   if not sm.valid[service]:
     return False
-  recv_time = getattr(sm, "recv_time", {}).get(service, 0)
+  recv_time = 0 if prefer_log_time else getattr(sm, "recv_time", {}).get(service, 0)
   stamp = int(recv_time * 1e9) if recv_time > 0 else sm.logMonoTime[service]
   return 0 <= sm_now_ns - stamp <= window
 
 
-def nav_state_fresh(sm, sm_now_ns: int) -> bool:
-  return sm_fresh(sm, "navStateSP", sm_now_ns, NAV_STATE_FRESH_NS)
+def nav_state_fresh(sm, sm_now_ns: int, prefer_log_time: bool = False) -> bool:
+  return sm_fresh(sm, "navStateSP", sm_now_ns, NAV_STATE_FRESH_NS, prefer_log_time)
 
 
 def disabled_check_keys(mask: int) -> list[str]:
@@ -134,9 +137,16 @@ def describe_lane_gate(gate, side: str, *, tr_fn=None) -> tuple[list[str], list[
   return [_reason_text(code, side, tr) for code in blocks], [_reason_text(code, side, tr) for code in ignored]
 
 
+def blindspot_clear(raw: int | None, cs_level: int | None) -> bool:
+  """Affirmative clear: a fresh raw 0x399 reading of 0 and no warning from CarState's level. CarState's level cannot
+  confirm a clear, since opendbc folds raw 3 (SNA) into 0, so it only vetoes."""
+  return raw == BLINDSPOT_CLEAR and cs_level not in (1, 2)
+
+
 class TeslaChLaneGate:
-  def __init__(self, sm):
+  def __init__(self, sm, prefer_log_time: bool = False):
     self.sm = sm
+    self.prefer_log_time = prefer_log_time  # replay: navStateSP freshness on logMonoTime, see sm_fresh
     self.checks = dict.fromkeys(CHECK_KEYS, True)
     self.checks["TeslaLaneNearSideCheck"] = False
     self.lane_status = 0
@@ -145,11 +155,13 @@ class TeslaChLaneGate:
     self.auto_lane_status = 0
     self.auto_lane_status_ns = 0
     self.auto_lane_counter: int | None = None  # 0x399 data[6] >> 4 rolling counter of the last accepted frame
+    self.auto_lane_value = 0  # last accepted raw 0x399
+    self.gps_position_seq = 0  # accepted 0x309 frames; never reset, so a consumer always sees a new frame as a change
     self.diagnostics = {}  # address or (0x5D9, mux) -> (value, logMonoTime)
     self.near_side_target_ns = {}
     self.near_side_distance_raw = 3 * 16
     self.enabled = False  # TeslaChCan: consume bus 1 CH frames
-    self.rejected_frames = 0  # bus 1 CH frames with a length other than 8, or a 0x399 with a bad checksum / repeated counter
+    self.rejected_frames = 0  # bus 1 CH frames with a length other than 8, or a 0x399 with a bad checksum / non-forward counter
 
   @staticmethod
   def read_params(params) -> tuple[dict, int]:
@@ -181,15 +193,19 @@ class TeslaChLaneGate:
       self.request_status = (value >> 40) & 0x1F
       self.lane_status_ns = now_ns
     elif address == AUTO_LANE_ADDRESS:
-      # A corrupt or replayed 0x399 must never renew or clear a fresh obstacle veto.
+      # A corrupt, repeated or delayed 0x399 must never renew or clear a fresh obstacle veto. While fresh, only a forward
+      # modulo-16 step of 1..7 (normal +1, the 15 -> 0 wrap, up to 6 lost frames) is accepted; 0 is a repeat and 8..15 is
+      # a frame from the past (4 -> 5 -> 4 is a step of 15). A stale gate resyncs on any frame with a valid checksum.
       counter = (data[6] >> 4) & 0xF
-      if not valid_tesla_checksum(address, data) or (_fresh(self.auto_lane_status_ns, now_ns) and counter == self.auto_lane_counter):
+      fresh = _fresh(self.auto_lane_status_ns, now_ns) and self.auto_lane_counter is not None
+      if not valid_tesla_checksum(address, data) or (fresh and not 1 <= (counter - self.auto_lane_counter) & 0xF <= 7):
         self.rejected_frames += 1
         return
       if now_ns >= self.auto_lane_status_ns:
         self.auto_lane_status = (value >> 46) & 0x1F
         self.auto_lane_status_ns = now_ns
         self.auto_lane_counter = counter
+        self.auto_lane_value = value
     key = (address, value & 0xF) if address == CAR_LOG_ADDRESS else address
     previous, previous_ns = self.diagnostics.get(key, (0, 0))
     if key == (CAR_LOG_ADDRESS, 4) and previous_ns < now_ns and _fresh(previous_ns, now_ns, NEAR_SIDE_TARGET_NS):
@@ -199,6 +215,8 @@ class TeslaChLaneGate:
           self.near_side_target_ns[side] = now_ns
     if key in DIAGNOSTIC_KEYS and now_ns >= previous_ns:
       self.diagnostics[key] = (value, now_ns)
+      if key == GPS_POSITION_ADDRESS:
+        self.gps_position_seq += 1  # every frame, even a stationary repeat with identical coordinates
 
   def _near_side_target(self, side: str, now_ns: int) -> bool:
     return _fresh(self.near_side_target_ns.get(side, 0), now_ns, NEAR_SIDE_TARGET_NS)
@@ -246,7 +264,7 @@ class TeslaChLaneGate:
                 not mask & CHECK_BITS[OBSTACLE_CHECKS[self.auto_lane_status]]))
     if nav_turn_signal:
       nav = self.sm["navStateSP"]
-      blocked |= not (nav_state_fresh(self.sm, sm_now_ns) and
+      blocked |= not (nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time) and
                       nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and
                       nav.navState.maneuverType in (TURN_LEFT if side == "Left" else TURN_RIGHT))
     return blocked
@@ -281,12 +299,18 @@ class TeslaChLaneGate:
     state_sp.laneTurnLeftBlocked = self._turn_blocked("Left", gate, sm_now_ns, nav_turn_signal)
     state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, sm_now_ns, nav_turn_signal)
 
-  def snapshot(self, now_ns: int) -> SimpleNamespace:
-    """The decoded teslaLaneGate fields auto-overtake reads, built on the card thread without a carStateSP message."""
+  def snapshot(self, now_ns: int, cs_blindspot_levels: tuple = (None, None)) -> SimpleNamespace:
+    """The decoded teslaLaneGate fields auto-overtake reads, built on the card thread without a carStateSP message.
+    cs_blindspot_levels: CarState tesla_blindspot_{left,right}_level, None when the CarState has none."""
+    auto_fresh = _fresh(self.auto_lane_status_ns, now_ns)
+    raw_left = (self.auto_lane_value >> 4) & 3 if auto_fresh else None
+    raw_right = (self.auto_lane_value >> 6) & 3 if auto_fresh else None
     gate = SimpleNamespace(chEnabled=self.enabled, laneStatusFresh=self._lane_fresh(now_ns), laneStatus=self.lane_status,
-                           requestStatus=self.request_status, autoLaneStatusFresh=_fresh(self.auto_lane_status_ns, now_ns),
+                           requestStatus=self.request_status, autoLaneStatusFresh=auto_fresh,
                            autoLaneStatus=self.auto_lane_status, leftLaneExists=False, rightLaneExists=False, virtualLaneWidth=0.0,
-                           virtualLaneViewRange=0, virtualLaneC0=0.0, leftLineUsage=0, rightLineUsage=0, leftFork=0, rightFork=0)
+                           virtualLaneViewRange=0, virtualLaneC0=0.0, leftLineUsage=0, rightLineUsage=0, leftFork=0, rightFork=0,
+                           blindSpotClearLeft=blindspot_clear(raw_left, cs_blindspot_levels[0]),
+                           blindSpotClearRight=blindspot_clear(raw_right, cs_blindspot_levels[1]))
     self._publish_diagnostics(gate, now_ns)
     return gate
 
@@ -323,6 +347,8 @@ class TeslaChLaneGate:
       gate.leftFork, gate.rightFork = (lanes >> 52) & 0x3, (lanes >> 54) & 0x3
 
     gate.gpsPositionAgeMs = self._age_ms(GPS_POSITION_ADDRESS, now_ns)
+    gate.gpsPositionSeq = self.gps_position_seq & 0xFFFFFFFF
+    gate.gpsPositionMonoTime = self.diagnostics.get(GPS_POSITION_ADDRESS, (None, 0))[1]  # can logMonoTime (CLOCK_BOOTTIME)
     gate.gpsMotionAgeMs = self._age_ms(GPS_MOTION_ADDRESS, now_ns)
     position, position_fresh = self._diagnostic(GPS_POSITION_ADDRESS, now_ns, GPS_FRESH_NS)
     position = position or 0

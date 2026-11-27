@@ -128,7 +128,7 @@ class Car:
       self.CI, self.CP, self.CP_SP = CI, CI.CP, CI.CP_SP
       self.RI = RI
 
-    self.tesla_adapter = TeslaCardAdapter(self.CP.brand, self.CI, self.sm, self.params)
+    self.tesla_adapter = TeslaCardAdapter(self.CP.brand, self.CI, self.sm, self.params, prefer_log_time=REPLAY)
 
     self.CP.alternativeExperience = 0
     # mads

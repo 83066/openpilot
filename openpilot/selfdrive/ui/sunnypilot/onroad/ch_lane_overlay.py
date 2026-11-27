@@ -7,6 +7,7 @@ ModelRenderer path stays byte-for-byte unchanged otherwise.
 import numpy as np
 import pyray as rl
 
+from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import car_state_sp_fresh
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr, tr_noop
@@ -24,7 +25,7 @@ OVERTAKE_LABELS = {1: tr_noop("Overtake: Evaluating"), 2: tr_noop("Overtaking le
 
 
 def _gate(sm, is_tesla: bool, started_frame: int):
-  if not is_tesla or not sm.all_checks(['carStateSP']) or sm.recv_frame['carStateSP'] < started_frame:
+  if not is_tesla or not car_state_sp_fresh(sm, started_frame):
     return None
   gate = sm['carStateSP'].teslaLaneGate
   return gate if gate.chEnabled else None

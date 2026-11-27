@@ -1,4 +1,6 @@
 """Show the same OEM blockers that card publishes to the lane-change controller."""
+import time
+
 import pyray as rl
 
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -8,6 +10,15 @@ from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CHECK_BITS, L
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.wrap_text import wrap_text
+
+
+def car_state_sp_fresh(sm, started_frame: int, max_age_s: float = 0.5) -> bool:
+  """carStateSP valid, alive, from this drive and at most max_age_s old. Not sm.all_checks(['carStateSP']): the UI updates
+  its SubMaster at 20 FPS on C3XL, so the 100 Hz service always fails the average-frequency check there."""
+  if not (sm.valid['carStateSP'] and sm.alive['carStateSP'] and sm.recv_frame['carStateSP'] >= started_frame):
+    return False
+  recv_time = getattr(sm, 'recv_time', {}).get('carStateSP', 0)
+  return recv_time <= 0 or 0.0 <= time.monotonic() - recv_time <= max_age_s  # recv_time 0: stub without a clock
 
 
 def _localize_reason(reason: str) -> str:
@@ -135,7 +146,7 @@ def draw_lane_change_status(rect):
   if ui_state.CP is None or ui_state.CP.brand != 'tesla':
     return
   sm = ui_state.sm
-  fresh = sm.all_checks(['carStateSP']) and sm.recv_frame['carStateSP'] >= ui_state.started_frame
+  fresh = car_state_sp_fresh(sm, ui_state.started_frame)
   lines = ch_debug_lines(sm['carStateSP'].teslaLaneGate) if fresh else []
   compact = bool(lines)
   if compact:

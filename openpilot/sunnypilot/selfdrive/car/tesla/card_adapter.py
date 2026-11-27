@@ -84,7 +84,8 @@ class TeslaCardAdapter:
   SPEED_BUTTON_ADDRESS = 0x3C2
   VEHICLE_BUS = 1
 
-  def __init__(self, brand: str, car_interface: Any, submaster: Any, params=None):
+  def __init__(self, brand: str, car_interface: Any, submaster: Any, params=None, prefer_log_time: bool = False):
+    """prefer_log_time: replay, where the SubMaster clock passed in is recorded log time (see sm_fresh)."""
     self.enabled = brand == "tesla"
     self.car_interface = car_interface
     self.sm = submaster
@@ -93,9 +94,9 @@ class TeslaCardAdapter:
     self.speed_limit_assist_configured: bool | None = None
     self.ambient = AmbientLightingController() if self.enabled else None
 
-    self.lane_gate = TeslaChLaneGate(submaster)
+    self.lane_gate = TeslaChLaneGate(submaster, prefer_log_time)
     self.nav_param_ns = 0
-    self.turn_signals = TurnSignalArbiter(submaster)
+    self.turn_signals = TurnSignalArbiter(submaster, prefer_log_time)
     self._startup_configured = False
     # The params thread only publishes an immutable snapshot; the card thread applies it (no reset mid-update).
     self._pending_ch_config: tuple | None = None
@@ -188,11 +189,12 @@ class TeslaCardAdapter:
       sm_now_ns = time.monotonic_ns() if now_nanos is None else now_nanos
     now_nanos = can_now_ns() if now_nanos is None else now_nanos
     state = getattr(self.car_interface, "CS", None)
-    left_level = int(getattr(state, "tesla_blindspot_left_level", 2 if getattr(car_state, "leftBlindspot", False) else 0))
-    right_level = int(getattr(state, "tesla_blindspot_right_level", 2 if getattr(car_state, "rightBlindspot", False) else 0))
+    cs_levels = (getattr(state, "tesla_blindspot_left_level", None), getattr(state, "tesla_blindspot_right_level", None))
+    left_level = int(cs_levels[0] if cs_levels[0] is not None else 2 if getattr(car_state, "leftBlindspot", False) else 0)
+    right_level = int(cs_levels[1] if cs_levels[1] is not None else 2 if getattr(car_state, "rightBlindspot", False) else 0)
     self.ambient.update_blindspot(left_level, right_level, self._night_mode(now_nanos), now_nanos)
     sends = self.ambient.take_can_sends(now_nanos)
-    gate = self.lane_gate.snapshot(now_nanos) if self.turn_signals.auto_overtake.enabled else None
+    gate = self.lane_gate.snapshot(now_nanos, cs_levels) if self.turn_signals.auto_overtake.enabled else None
     return sends + self.turn_signals.update(car_state, car_control, now_nanos, self.lane_gate.ch_available, sm_now_ns, gate)
 
   def _apply_pending_config(self) -> None:

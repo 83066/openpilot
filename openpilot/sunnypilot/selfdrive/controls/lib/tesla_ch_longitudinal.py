@@ -3,6 +3,8 @@
 Strictly conservative: limit_accel() returns min(base_a_target, cap), so it never adds acceleration and never weakens
 stronger braking. 0x5D9 mux 4 repeats at only ~1 Hz, so the cap moves at a bounded jerk instead of stepping on each update.
 """
+import math
+
 from opendbc.car.interfaces import ACCEL_MAX
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
@@ -29,8 +31,9 @@ def comfort_cap(gate, v_ego: float) -> float:
   second_dx = gate.secondLeadTargetDx
   if lead_dx > 0.0 and lead_dx < second_dx < lead_dx + COMPRESSION_GAP_M and vx_valid and vx_rel < COMPRESSION_VX_REL:
     cap = min(cap, 0.0)  # traffic bunching ahead of a closing lead: stop adding speed
-  if ((0.0 < gate.leftLaneTargetDx < SIDE_TARGET_M and gate.offsetSide in (2, 3)) or
-      (0.0 < gate.rightLaneTargetDx < SIDE_TARGET_M and gate.offsetSide in (1, 3)) or
+  offset_side = gate.offsetSide if gate.visualDebugFresh else 0  # a stale 0x24A keeps its last offsetSide readable
+  if ((0.0 < gate.leftLaneTargetDx < SIDE_TARGET_M and offset_side in (2, 3)) or
+      (0.0 < gate.rightLaneTargetDx < SIDE_TARGET_M and offset_side in (1, 3)) or
       (gate.status2Fresh and abs(gate.ppOffsetDesiredM) >= OFFSET_M)):
     cap = min(cap, SIDE_CAP)  # a close side target or a path offset: keep acceleration gentle
   return cap
@@ -57,8 +60,8 @@ class TeslaChLongitudinalAssist:
       self.enabled = self.params.get_bool("TeslaChLongAssist")
 
   def limit_accel(self, sm, v_ego: float, base_a_target: float, reset: bool = False) -> float:
-    if not self.tesla:
-      return base_a_target
+    if not self.tesla or not (math.isfinite(v_ego) and math.isfinite(base_a_target)):
+      return base_a_target  # never let a NaN / inf input poison the jerk-limited cap
     if reset:
       self.accel_cap, self.raw_cap, self.active = ACCEL_MAX, ACCEL_MAX, False
       return base_a_target

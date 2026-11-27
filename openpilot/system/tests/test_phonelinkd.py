@@ -13,7 +13,7 @@ import pytest
 from openpilot.system import phonelinkd
 from openpilot.sunnypilot.system.ch_gps_xlink import ChGpsBridge
 from openpilot.sunnypilot.system.tests.test_ch_gps_xlink import LAT, LON, Car, motion_frame, position_frame
-from openpilot.system.phonelinkd import FRESH_S, WINDOW_S, SampleBuffer, is_bgm1_peer, telemetry
+from openpilot.system.phonelinkd import FRESH_S, WINDOW_S, SampleBuffer, is_bgm1_peer, is_gps_authorized, telemetry
 
 MS = 1_000_000
 GPS_NOW_NS = 100_200 * MS
@@ -99,8 +99,8 @@ def server(monkeypatch):
   buf = SampleBuffer()
   monkeypatch.setattr(phonelinkd, "time", SimpleNamespace(monotonic=lambda: 100.2, monotonic_ns=lambda: GPS_NOW_NS,
                                                           clock_gettime=lambda _: 110.2, CLOCK_BOOTTIME=7))
-  monkeypatch.setattr(phonelinkd, "is_bgm1_peer", lambda ip: ip == "127.0.0.1")
-  srv = phonelinkd.make_server(buf, "127.0.0.1", 0)
+  monkeypatch.setattr(phonelinkd, "is_bgm1_peer", lambda ip, *_: ip == "127.0.0.1")
+  srv = phonelinkd.make_server(buf, "127.0.0.1", 0, ch_gps=ChGpsBridge(lambda: GPS_NOW_NS))
   srv.test_car = Car()
   thread = threading.Thread(target=srv.serve_forever, daemon=True)
   thread.start()
@@ -143,9 +143,9 @@ def test_http_gps(server):
 
 @pytest.fixture
 def live_server(monkeypatch):
-  monkeypatch.setattr(phonelinkd, "is_bgm1_peer", lambda ip: False)
+  monkeypatch.setattr(phonelinkd, "is_bgm1_peer", lambda ip, *_: False)
   monkeypatch.setattr(phonelinkd, "SSE_KEEPALIVE_S", 0.3)
-  srv = phonelinkd.make_server(SampleBuffer(), "127.0.0.1", 0)
+  srv = phonelinkd.make_server(SampleBuffer(), "127.0.0.1", 0, ch_gps=ChGpsBridge(time.monotonic_ns))
   thread = threading.Thread(target=srv.serve_forever, daemon=True)
   thread.start()
   yield srv
@@ -206,22 +206,104 @@ def test_gps_stream_sends_current_fix_on_connect_and_survives_client_disconnect(
   assert json.loads(urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/gps", timeout=5).read())["seq"] == 1
 
 
-def test_sample_loop_ingests_car_state_gps(monkeypatch):
-  car, bridge = Car(), ChGpsBridge()
-  car.can(GPS_NOW_NS - 40 * MS, position_frame())
-  gate = car.gate(GPS_NOW_NS - 10 * MS)
-  sm = Mock()
-  sm.update.side_effect = [None, StopIteration]
-  sm.updated = {"modelDataV2SP": False, "carStateSP": True}
-  sm.valid = {"modelDataV2SP": False, "carStateSP": False}  # offroad / invalid carStateSP still carries the GPS
-  sm.__getitem__ = Mock(return_value=SimpleNamespace(teslaLaneGate=gate))
-  created = {}
-  monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: created.update(args=args, kwargs=kwargs) or sm)
-  monkeypatch.setattr(phonelinkd, "time", SimpleNamespace(monotonic=lambda: 100.2, monotonic_ns=lambda: GPS_NOW_NS))
-  with pytest.raises(StopIteration):
-    phonelinkd.sample_loop(SampleBuffer(), bridge)
-  assert created["args"] == (["modelDataV2SP", "carStateSP"],)
-  assert created["kwargs"] == {"ignore_alive": ["carStateSP"], "ignore_avg_freq": ["carStateSP"]}
-  assert sm.update.call_args.args == (100,)
-  # 30 ms old when card published; anchored at the receive time (IPC latency is not counted).
-  assert (bridge.snapshot().seq, bridge.snapshot().fix_received_ns) == (1, GPS_NOW_NS - 30 * MS)
+def test_sample_loop_ingests_only_valid_car_state_gps(monkeypatch):
+  for valid in (False, True):
+    car, bridge = Car(), ChGpsBridge(lambda: GPS_NOW_NS)
+    car.can(GPS_NOW_NS - 40 * MS, position_frame())
+    gate = car.gate(GPS_NOW_NS - 10 * MS)
+    sm = Mock()
+    sm.update.side_effect = [None, StopIteration]
+    sm.updated = {"modelDataV2SP": False, "carStateSP": True}
+    sm.valid = {"modelDataV2SP": False, "carStateSP": valid}
+    sm.__getitem__ = Mock(return_value=SimpleNamespace(teslaLaneGate=gate))
+    created = {}
+    monkeypatch.setattr(phonelinkd.messaging, "SubMaster",
+                        lambda *args, created=created, sm=sm, **kwargs: created.update(args=args, kwargs=kwargs) or sm)
+    monkeypatch.setattr(phonelinkd, "time", SimpleNamespace(monotonic=lambda: 100.2))
+    with pytest.raises(StopIteration):
+      phonelinkd.sample_loop(SampleBuffer(), bridge)
+    assert created["args"] == (["modelDataV2SP", "carStateSP"],)
+    assert created["kwargs"] == {"ignore_alive": ["carStateSP"], "ignore_avg_freq": ["carStateSP"]}
+    assert sm.update.call_args.args == (100,)
+    if not valid:
+      assert bridge.snapshot().seq == 0  # an invalid carStateSP is never a fix
+    else:
+      # The true 0x309 can arrival 40 ms ago: card's 30 ms plus the 10 ms in transit both count.
+      assert (bridge.snapshot().seq, bridge.snapshot().fix_received_ns) == (1, GPS_NOW_NS - 40 * MS)
+
+
+def test_is_gps_authorized(tmp_path):
+  path = proc_tcp(tmp_path, ("1401A8C0:1B9E", "01"), ("1501A8C0:1B9E", "06"))
+  assert is_gps_authorized("192.168.1.20", path)  # BGM1 peer
+  assert not is_gps_authorized("192.168.1.21", path)  # TIME_WAIT: not an active peer
+  assert not is_gps_authorized("192.168.1.99", path)
+  assert is_gps_authorized("192.168.1.99", path, configured_host="192.168.1.99")
+  assert not is_gps_authorized("192.168.1.99", path, configured_host="192.168.1.98")
+  assert is_gps_authorized("127.0.0.1", path) and is_gps_authorized("::1", path)
+  assert not is_gps_authorized("not-an-ip", path, configured_host="not-an-ip")
+
+
+@pytest.mark.parametrize("path", ["/gps", "/gps/stream"])
+def test_gps_unauthorized_peer_gets_403_without_coordinates(live_server, monkeypatch, path):
+  srv, car = live_server, Car()
+  now = time.monotonic_ns()
+  car.can(now, position_frame())
+  srv.ch_gps.ingest(car.gate(now), now)
+  monkeypatch.setattr(phonelinkd, "is_gps_authorized", lambda *_: False)
+  conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+  conn.request("GET", path)
+  response = conn.getresponse()
+  body = response.read()
+  assert response.status == 403 and json.loads(body) == {"error": "unauthorized_peer"}
+  assert b"lat" not in body and str(LAT).encode() not in body
+  conn.close()
+  assert get(f"http://127.0.0.1:{srv.server_address[1]}/")["service"] == "phone-inference-link"  # others stay open
+
+
+def test_gps_stream_closes_when_peer_disconnects(live_server, monkeypatch):
+  srv, car = live_server, Car()
+  allowed = [True]
+  checked = []
+  monkeypatch.setattr(phonelinkd, "is_gps_authorized", lambda ip, path, host: checked.append(ip) or allowed[0])
+  conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+  conn.request("GET", "/gps/stream")
+  response = conn.getresponse()
+  now = time.monotonic_ns()
+  car.can(now, position_frame())
+  srv.ch_gps.ingest(car.gate(now), now)
+  assert read_event(response)[0] == "event: gps"
+  allowed[0] = False  # bigmodeld's 7070 connection to the phone dropped
+  start = time.monotonic()
+  car.can(now + 100 * MS, position_frame(lat=LAT + 1e-5))
+  srv.ch_gps.ingest(car.gate(now + 100 * MS), now + 100 * MS)
+  assert read_event(response) is None  # closed before pushing the next fix
+  assert time.monotonic() - start < 1.5 and len(checked) >= 2
+  conn.close()
+
+
+def test_main_stops_pusher_and_server_on_exit(monkeypatch):
+  events = []
+
+  class Server:
+    stopping = SimpleNamespace(set=lambda: events.append("stopping"))
+    def __enter__(self): return self
+    def __exit__(self, *_): events.append("close")
+    def serve_forever(self): pass
+    def shutdown(self): events.append("shutdown")
+
+  class Pusher:
+    def __init__(self, *args): pass
+    def run(self, stop): pass
+    def stop(self): events.append("pusher.stop")
+
+  publisher = Mock()
+  monkeypatch.setattr(phonelinkd, "make_server", lambda *args, **kwargs: Server())
+  monkeypatch.setattr(phonelinkd, "XlinkCompanionGpsPusher", Pusher)
+  monkeypatch.setattr(phonelinkd, "Params", Mock)
+  monkeypatch.setattr(phonelinkd.subprocess, "Popen", lambda *args, **kwargs: publisher)
+  monkeypatch.setattr(phonelinkd.signal, "signal", lambda *args: None)
+  monkeypatch.setattr(phonelinkd, "sample_loop", Mock(side_effect=SystemExit(0)))  # SIGTERM -> sys.exit(0)
+  with pytest.raises(SystemExit):
+    phonelinkd.main()
+  assert events[:2] == ["pusher.stop", "shutdown"] and events[-1] == "close"
+  publisher.terminate.assert_called_once()

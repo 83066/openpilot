@@ -13,8 +13,9 @@ import pytest
 from openpilot.cereal import messaging
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import make_adapter
 from openpilot.sunnypilot.system import ch_gps_xlink
-from openpilot.sunnypilot.system.ch_gps_xlink import (WS_GUID, ChGpsBridge, XlinkCompanionGpsPusher, companion_peer,
-                                                      companion_token, find_bgm1_peers, ws_connect, ws_frame, ws_read_frame)
+from openpilot.sunnypilot.system.ch_gps_xlink import (COMPANION_MAX_AGE_MS, MAX_WS_FRAME_BYTES, WS_GUID, ChGpsBridge,
+                                                      XlinkCompanionGpsPusher, companion_peer, companion_token, find_bgm1_peers,
+                                                      ws_connect, ws_frame, ws_read_frame)
 
 MS = 1_000_000
 BASE = 50_000_000_000
@@ -65,6 +66,52 @@ def test_new_fix_only_on_new_0x309_and_true_age():
   assert (bridge.snapshot().seq, bridge.snapshot().fix_received_ns) == (2, BASE + 1_004 * MS - 4 * MS)
   car.can(BASE + 2_000 * MS, position_frame(lat=LAT + 1e-5))
   assert bridge.ingest(car.gate(BASE + 2_000 * MS), BASE + 2_000 * MS) and bridge.snapshot().seq == 3
+
+
+def test_delayed_consumption_counts_transit_time():
+  # card published the 0x309 at once (age 0), but carStateSP sat 800 ms in a queue before phonelinkd read it.
+  car, bridge = Car(), ChGpsBridge()
+  car.can(BASE, position_frame(), motion_frame())
+  gate = car.gate(BASE)
+  assert gate.gpsPositionAgeMs == 0 and gate.gpsPositionMonoTime == BASE
+  assert bridge.ingest(gate, BASE + 800 * MS)
+  assert bridge.snapshot().fix_received_ns == BASE  # the CAN arrival, not the read time
+  assert bridge.http_payload(BASE + 800 * MS, True, "c3")["fix_age_ms"] >= 800
+  message = bridge.companion_gps_message(BASE + 800 * MS)
+  assert message["fix_age_ms"] >= 800 and not message["valid"] and message["fix_age_ms"] >= COMPANION_MAX_AGE_MS
+
+
+def test_stationary_identical_fixes_each_advance_seq():
+  car, bridge = Car(), ChGpsBridge()
+  for k in range(3):  # parked: three 0x309 frames with identical coordinates, each read right away (age 0)
+    now = BASE + k * 100 * MS
+    car.can(now, position_frame())
+    gate = car.gate(now)
+    assert gate.gpsPositionSeq == k + 1 and gate.gpsPositionAgeMs == 0
+    assert bridge.ingest(gate, now), k
+    assert not bridge.ingest(car.gate(now + 10 * MS), now + 10 * MS)  # 100 Hz carStateSP between frames: no new fix
+  assert bridge.snapshot().seq == 3 and bridge.snapshot().fix_received_ns == BASE + 200 * MS
+
+
+def test_stale_or_invalid_motion_reports_no_heading_or_speed():
+  for name, frames in (("0x2F8 stale", [(BASE, (position_frame(), motion_frame())), (BASE + 1_600 * MS, (position_frame(),))]),
+                       ("0x2F8 invalid", [(BASE + 1_600 * MS, (position_frame(), motion_frame(flags=1)))]),
+                       ("0x2F8 never seen", [(BASE + 1_600 * MS, (position_frame(),))])):
+    car, bridge = Car(), ChGpsBridge()
+    for t, batch in frames:
+      car.can(t, *batch)
+    bridge.ingest(car.gate(BASE + 1_600 * MS), BASE + 1_600 * MS)
+    data = bridge.http_payload(BASE + 1_610 * MS, True, "c3")
+    assert data["valid"] and not data["motion_valid"], name
+    assert (data["bearing_deg"], data["speed_mps"], data["speed_kph"], data["hdop"]) == (None, None, None, None), (name, data)
+    message = bridge.companion_gps_message(BASE + 1_610 * MS)
+    assert (message["bearing_deg"], message["speed_mps"]) == (None, None), name
+  # Fresh motion that ages out after it was read also stops being reported.
+  car, bridge = Car(), ChGpsBridge()
+  car.can(BASE, position_frame(), motion_frame())
+  bridge.ingest(car.gate(BASE), BASE)
+  assert bridge.http_payload(BASE + 1_500 * MS, True, "c3")["bearing_deg"] == 358.28125
+  assert bridge.http_payload(BASE + 1_501 * MS, True, "c3")["speed_mps"] is None
 
 
 def test_payload_formats_and_validity():
@@ -204,7 +251,7 @@ def run_pusher(server, bridge, token=None):
 
 @pytest.mark.parametrize("token", [None, "secret"])
 def test_pusher_sends_each_new_fix_to_mock_companion(token):
-  server, car, bridge = MockCompanionServer(ping=True), Car(), ChGpsBridge()
+  server, car, bridge = MockCompanionServer(ping=True), Car(), ChGpsBridge(time.monotonic_ns)
   pusher, stop, thread = run_pusher(server, bridge, token)
   try:
     if token:
@@ -260,7 +307,7 @@ def test_pusher_rejects_bad_handshake_and_backs_off(monkeypatch):
 
 
 def test_pusher_reconnects_when_the_peer_moves():
-  server, bridge = MockCompanionServer(), ChGpsBridge()
+  server, bridge = MockCompanionServer(), ChGpsBridge(time.monotonic_ns)
   peer = ["127.0.0.1"]
   stop = threading.Event()
   pusher = XlinkCompanionGpsPusher(bridge, lambda: peer[0], port=server.port)
@@ -292,3 +339,103 @@ def test_ws_frame_encoding_lengths():
       threading.Thread(target=a.sendall, args=(frame,), daemon=True).start()
       assert ws_read_frame(b) == (1, b"a" * n)
     assert frame[1] & 0x80 and struct.unpack("!B", frame[:1])[0] == 0x81
+
+
+def test_ws_read_rejects_oversized_malformed_masked_and_slow_frames():
+  def read(raw, **kw):
+    a, b = socket.socketpair()
+    with a, b:
+      a.sendall(raw)
+      return ws_read_frame(b, **kw)
+
+  assert read(bytes((0x81, 127)) + struct.pack("!Q", MAX_WS_FRAME_BYTES) + b"a" * MAX_WS_FRAME_BYTES)[1] == b"a" * MAX_WS_FRAME_BYTES
+  for name, raw, kw in (("too large", bytes((0x81, 127)) + struct.pack("!Q", MAX_WS_FRAME_BYTES + 1), {}),
+                        ("2^63 length", bytes((0x81, 127)) + struct.pack("!Q", 1 << 63), {}),
+                        ("RSV bit", bytes((0xC1, 0)), {}),
+                        ("unknown opcode", bytes((0x83, 0)), {}),
+                        ("fragmented ping", bytes((0x09, 0)), {}),
+                        ("long close", bytes((0x88, 126)) + struct.pack("!H", 200), {}),
+                        ("masked server frame", ws_frame(b"x"), {"from_server": True})):
+    with pytest.raises(ch_gps_xlink.WebSocketError):
+      read(raw, **kw)
+    assert name
+
+  a, b = socket.socketpair()  # a frame that trickles in byte by byte must still finish within the total deadline
+  with a, b:
+    a.sendall(bytes((0x81, 5)) + b"ab")
+    start = time.monotonic()
+    with pytest.raises(ch_gps_xlink.WebSocketError, match="deadline"):
+      ws_read_frame(b, timeout_s=0.2)
+    assert time.monotonic() - start < 0.5
+
+
+class RawServer:
+  """Replies to the WebSocket upgrade with fixed headers, then answers close / ping like a phone would."""
+
+  def __init__(self, headers=None, after=b""):
+    self.sock = socket.create_server(("127.0.0.1", 0))
+    self.port, self.headers, self.after, self.received = self.sock.getsockname()[1], headers, after, []
+    threading.Thread(target=self.serve, daemon=True).start()
+
+  def serve(self):
+    conn, _ = self.sock.accept()
+    with conn:
+      request = b""
+      while b"\r\n\r\n" not in request:
+        request += conn.recv(1024)
+      key = next(line.split(":", 1)[1].strip() for line in request.decode().split("\r\n") if line.lower().startswith("sec-websocket-key"))
+      accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+      headers = self.headers or ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade",
+                                 "Sec-WebSocket-Accept: {accept}"]
+      conn.sendall(("\r\n".join(h.format(accept=accept) for h in headers) + "\r\n\r\n").encode() + self.after)
+      try:
+        while True:
+          self.received.append(ws_read_frame(conn))
+      except OSError:
+        pass
+
+  def close(self):
+    self.sock.close()
+
+
+def test_ws_handshake_validation():
+  ok = ["HTTP/1.1 101 Switching Protocols", "Upgrade: WebSocket", "Connection: keep-alive, Upgrade", "Sec-WebSocket-Accept: {accept}"]
+  server = RawServer(ok)
+  ws_connect("127.0.0.1", server.port).close()
+  server.close()
+  for name, headers in (("status 200", ["HTTP/1.1 200 OK", *ok[1:]]),
+                        ("not HTTP/1.1", ["HTTP/1.0 101 Switching Protocols", *ok[1:]]),
+                        ("no upgrade", [ok[0], ok[2], ok[3]]),
+                        ("upgrade h2c", [ok[0], "Upgrade: h2c", ok[2], ok[3]]),
+                        ("no connection upgrade", [ok[0], ok[1], "Connection: keep-alive", ok[3]]),
+                        ("bad accept", [*ok[:3], "Sec-WebSocket-Accept: AAAA"])):
+    server = RawServer(headers)
+    with pytest.raises(ch_gps_xlink.WebSocketError):
+      ws_connect("127.0.0.1", server.port)
+    server.close()
+    assert name
+  stalled = socket.create_server(("127.0.0.1", 0))  # accepts, never answers: bounded by the total deadline
+  start = time.monotonic()
+  with pytest.raises(OSError):
+    ws_connect("127.0.0.1", stalled.getsockname()[1], timeout=0.3)
+  assert time.monotonic() - start < 1.0
+  stalled.close()
+
+
+def test_pusher_answers_close_and_leaves_on_oversized_frame():
+  for name, after, closes_with in (("close", bytes((0x88, 2)) + struct.pack("!H", 1000), (0x8, struct.pack("!H", 1000))),
+                                   ("oversized", bytes((0x81, 127)) + struct.pack("!Q", MAX_WS_FRAME_BYTES + 1), None)):
+    server = RawServer(after=after)
+    pusher = XlinkCompanionGpsPusher(ChGpsBridge(time.monotonic_ns), lambda: "127.0.0.1", port=server.port)
+    thread = threading.Thread(target=pusher.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 3
+    while not pusher.connects and time.monotonic() < deadline:
+      time.sleep(0.01)
+    time.sleep(1.3)  # the session drains control frames at least once a second
+    pusher.stop()
+    thread.join(3)
+    assert pusher.connects >= 1 and not thread.is_alive(), name
+    if closes_with:
+      assert server.received[:1] == [closes_with], (name, server.received)
+    server.close()

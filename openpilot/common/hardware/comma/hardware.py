@@ -305,7 +305,7 @@ class HardwareComma(HardwareBase):
     except Exception:
       return 0
 
-  def set_power_save(self, powersave_enabled):
+  def set_power_save(self, powersave_enabled, wifi: bool = True):
     # amplifier, 100mW at idle
     if self.amplifier is not None:
       self.amplifier.set_global_shutdown(amp_disabled=powersave_enabled)
@@ -339,7 +339,8 @@ class HardwareComma(HardwareBase):
       affine_irq(6, n)
 
     # *** Wi-Fi power save ***
-    self.ensure_wifi_power_save(powersave_enabled)
+    if wifi:
+      self.ensure_wifi_power_save(powersave_enabled)
 
   def ensure_wifi_power_save(self, powersave_enabled: bool, iface: str = "wlan0") -> bool:
     # NetworkManager may re-enable wlan0 power save when switching profiles (e.g. saved hotspot).

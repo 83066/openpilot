@@ -30,7 +30,14 @@
 - 每类错误长度帧都计入 `teslaLaneGate.rejectedFrames`，方便确认网关配置。
 - card 的 `can` 列表不带 IDE 位，所以 Python 无法区分标准帧和数值相同的扩展帧，只能依赖 bus + 长度。
 
-时间戳使用帧所属 `can` 消息的 `logMonoTime`（pandad 的 CLOCK_MONOTONIC，与 card 的 `time.monotonic_ns()` 同源）。
+时间戳使用帧所属 `can` 消息的 `logMonoTime`，即 pandad 的 `nanos_since_boot()`（`CLOCK_BOOTTIME`）。休眠期间它继续计时，
+`CLOCK_MONOTONIC` 不计时，所以休眠后它会领先 SubMaster 的 `time.monotonic_ns()`。CH 帧的年龄因此用同一时钟的 `can_now_ns()` 计算。
+card 发出的 `sendcan` 也用 `CLOCK_BOOTTIME` 打 `logMonoTime`：pandad 丢弃 `nanos_since_boot() - logMonoTime ≥ 1 s` 的 `sendcan`，
+用 `CLOCK_MONOTONIC` 打戳会在任何 ≥ 1 s 的休眠之后丢掉全部 `sendcan`。
+
+`0x399` 带校验和 `data[6] >> 4` 的 4 位滚动计数器。新鲜期内只接受模 16 的前进步长 1–7（正常 +1、`15 → 0` 回绕、网关最多漏 6 帧）；
+步长 0 是重复帧，8–15 是迟到的旧帧（例如 4 → 5 → 4 的步长是 15），都计入 `rejectedFrames`，不会续期也不会清掉障碍否决。
+过期后任何校验正确的帧都重新同步计数器。
 各类帧各自独立计时：`0x24A` 转向意图 2 s（`INTENT_FRESH_NS`）；`0x24A` 诊断、`0x247`、`0x399`、`0x389` 750 ms（`CH_FRESH_NS`）；
 `0x5D9` mux 0 和 mux 4 各自 2.5 s（`CAR_LOG_FRESH_NS`，因为每个 mux 约 1 Hz）。`0x247` 的诊断字段 `alcInternalState` /
 `behaviorReport` 没有单独的 fresh 标志，与 `laneStatus` / `requestStatus` 共用 `laneStatusFresh`。
@@ -64,8 +71,10 @@ checksum、≥50 ms 间隔、每 10 s 最多 30 帧。所以没有 `0x3DF` 指�
 
 先见到有效的无方向意图（原始值 1）才武装，再接受新的左/右边沿；原始值 0（无效）不武装并解除武装。等待新的 `0x249`
 模板期间方向反转会取消待发请求，必须重新见到无方向。意图超过 2 秒、错误长度的 `0x24A`、`TeslaChCan` 关闭、手动拨杆、相反方向灯、
-双闪或退出横向控制时停止请求。CH 帧时间戳是 pandad 的 `CLOCK_BOOTTIME`，休眠后会领先 `CLOCK_MONOTONIC`，所以 CH 新鲜度用
-`can_now_ns()` 计时，`modelDataV2SP` / `navStateSP` 新鲜度仍用 SubMaster 的单调时钟。必须有有效 CAN、原车中性拨杆模板（250 ms 内且在意图之后）和 UI_warning `0x311`（500 ms 内）。
+双闪或退出横向控制时停止请求。左/右意图必须以 10 Hz 连续保持至少 600 ms（相邻两帧间隔不超过 350 ms，否则重新计时）才确认，
+之后才可能发出 `0x249` 脉冲。CH 帧时间戳是 pandad 的 `CLOCK_BOOTTIME`，休眠后会领先 `CLOCK_MONOTONIC`，所以 CH 新鲜度用
+`can_now_ns()` 计时；`modelDataV2SP` / `navStateSP` 新鲜度实车用 SubMaster 的 `recv_time`（单调时钟），回放（`REPLAY`）时用
+`logMonoTime`，与回放的 CAN 日志时间同源。必须有有效 CAN、原车中性拨杆模板（250 ms 内且在意图之后）和 UI_warning `0x311`（500 ms 内）。
 
 只在 C3 enabled 且 latActive、没有踩踏板或手动转向时工作。脉冲最长 350 ms，发送间隔至少 50 ms，启动间隔至少 3 秒。
 新鲜的 CH 左右请求优先于导航打灯；CH 无方向或超过 2 秒未更新时，导航请求可以接替。
@@ -75,7 +84,9 @@ CH 请求受阻时不回退到导航来绕过限制，CH 请求会打断导航�
 ## CH 变道门控
 
 `0x247.laneChangeState` 放行值（`ch_lane_gate.py` 的 `SIDES`）：左侧 8（左侧可用）/ 10（双侧可用）/ 27（正在向左变道），
-右侧 9（右侧可用）/ 10 / 28（正在向右变道）；0、2、3、4 不阻止；其他新鲜值阻止该侧（`TeslaLanePermissionCheck`）。
+右侧 9（右侧可用）/ 10 / 28（正在向右变道）。只有显式阻挡值会阻止该侧（`TeslaLanePermissionCheck`）：14（盲区有车）、
+左 29 / 右 30（该侧受阻）和 36（盲区限制）。其他值（道路不适合、分叉、超声波、模式无效、未知等）只作为已跳过显示，从不阻止。
+`0x399` 同样只有下表的障碍值阻止。
 
 | 报文 | 左 | 右 | 开关 | 含义 |
 | --- | --- | --- | --- | --- |
@@ -174,13 +185,21 @@ CH GPS: 等待报文
 - `vEgo ≥ 60 km/h`，`0 < vCruise ≤ V_CRUISE_MAX` 且 `vCruise - vEgo ≥ 2.5 m/s`。
 - 慢前车：`0x5D9 mux 4` 新鲜，`0 < leadTargetDx ≤ 55 m`，VxRel 必须有效且 `≤ +1.0 m/s`（不超远离或速度未知的车），`vCruise - (vEgo + VxRel) ≥ 3 m/s`。
 - 曲率 `|modelV2.action.desiredCurvature| < 0.0025`；没有导航变道请求 / 导航打灯 / 导航占用转向灯，没有新鲜的 `0x24A` 左右意图或待发请求。
-- 目标车道（先左后右）：`lanesFresh` 且 `virtualLaneViewRange ≥ 25 m`；`0x239` 报告该侧车道存在且分叉不是 2；该侧盲区无车；
+- 输入都是有限值，`modelV2` 有效且 200 ms 内新鲜，曲率有限。
+- 新鲜的 `0x247` 或 `0x399` 至少有一个（两者都过期时无法判断实线和 CH 阻挡，不超车）。
+- 目标车道（先左后右）：`lanesFresh` 且 `virtualLaneViewRange ≥ 25 m`；`0x239` 报告该侧车道存在、该侧线使用状态是
+  1（AVAILABLE）或 2（FUSED，不接受 0 REJECTED_UNAVAILABLE 和 3 BLACKLISTED）且分叉不是 2；该侧盲区必须**明确无车**：新鲜 `0x399`
+  的原始 `blindSpotRear{Left,Right}`（位 4–5 / 6–7）为 0，且 CarState 的盲区等级不是 1/2、`*Blindspot` 为 False。原始值 3（SNA）
+  不算无车；CarState 的等级把 3 折算成 0，所以它只能否决、不能证明无车；
   `ch_available()` 放行（显式 CH 阻挡、近侧目标）；不是实线（新鲜 `0x247` `laneStatus == 16` 或请求状态左 11 / 右 16，
   新鲜 `0x399` 21 或左 26 / 右 27）；该侧 `0x5D9` 目标 Dx 为 0 或 `≥ max(前车 Dx + 15, 40) m`。
 
 触发后进入 15 s 冷却：前 5 s 显示「向左/右超车」，之后显示「冷却中」。拨杆脉冲复用 `StalkFrames`：需要新鲜 `0x249` 模板和 `0x311`、
 两侧灯状态为 0，并与 `0x24A`/导航共用 3 s 启动间隔和导航点按间隔；脉冲最长 350 ms，每个新 counter 一帧。驾驶员操作、退出横向、
-相反方向灯、`0x311` 双闪或对侧、`0x311` 过期、导航请求或 `0x24A` 意图都会立即中止。Panda 安全规则与 `0x24A` 脉冲完全相同。
+相反方向灯、`0x311` 双闪或对侧、`0x311` 过期、导航请求或 `0x24A` 意图都会立即中止。每一帧发送前都重新检查：开关仍开、
+enabled 且 latActive、`canValid`、无驾驶员操作、无相反方向灯、同侧盲区无车、`ch_available()` 仍放行；校验失败的 `0x249`
+（驾驶员拨动了拨杆）或显示对侧/双闪的 `0x311` 一到达就取消脉冲。中止的脉冲不再显示「向左/右超车」，冷却仍然生效。
+Panda 安全规则与 `0x24A` 脉冲完全相同。导航路口打灯在起步和脉冲期间也要求无转向/油门/刹车操作，驾驶员一操作就中止。
 拨杆脉冲只是打灯；之后的变道由 sunnypilot 的变道逻辑按现有设置完成。
 
 状态码（`autoOvertakeState`）：0 关、1 评估中、2 向左超车、3 向右超车、4 受阻、5 冷却。原因码（`autoOvertakeReason`）：0 无、1 未启用、
@@ -189,20 +208,28 @@ CH GPS: 等待报文
 
 ## CH GPS 转发到 xlink（需求 3）
 
-card 把 `0x309` / `0x2F8` 解码进 `teslaLaneGate`，并附带真实样本年龄 `gpsPositionAgeMs` / `gpsMotionAgeMs`（0 = 从未收到）。
-`openpilot/sunnypilot/system/ch_gps_xlink.py` 的 `ChGpsBridge` 把 100 Hz 的 `carStateSP` 变成离散定位：只有新 `0x309` 到达时 `seq` 才加一，
-`fix_age_ms` 从该帧到达时刻算起。`phonelinkd`（HTTP 端口 8088）提供：
+card 把 `0x309` / `0x2F8` 解码进 `teslaLaneGate`，并附带真实样本年龄 `gpsPositionAgeMs` / `gpsMotionAgeMs`（0 = 从未收到）、
+每接受一帧 8 字节 `0x309` 加一的 `gpsPositionSeq`（静止时坐标完全相同也加一）和该帧的 `can` `logMonoTime` `gpsPositionMonoTime`
+（`CLOCK_BOOTTIME` ns）。`openpilot/sunnypilot/system/ch_gps_xlink.py` 的 `ChGpsBridge` 把 100 Hz 的 `carStateSP` 变成离散定位：
+`gpsPositionSeq` 变化时 `seq` 加一；`fix_age_ms` 在 `CLOCK_BOOTTIME` 上从 `0x309` 到达 CAN 的时刻算起，`carStateSP` 在队列里耽搁的时间也计入。
+`valid=False` 的 `carStateSP` 不会被当成定位。`0x2F8` 无效或超过 1.5 s 时 `bearing_deg`、`speed_mps`、`speed_kph`、`hdop` 为 `null`。
+`phonelinkd`（HTTP 端口 8088，监听 `0.0.0.0`）提供：
 
 - `GET /gps`：一次 JSON，`schema: "ch-gps-v1"`，字段 `device`、`peer_match`（本机与请求方是否有 bigmodeld 7070 连接）、`seq`、`valid`、
   `position_valid`、`motion_valid`、`lat`、`lon`、`alt`（0）、`acc_m`、`bearing_deg`、`speed_mps`、`speed_kph`、`hdop`、`fix_age_ms`、
   `motion_age_ms`、`sat_used`（0）、`source: "tesla_ch_can"`。`valid` 要求位置有效、年龄 ≤ 1500 ms、`|lat| ≤ 85`、`0 < acc_m ≤ 30`。
 - `GET /gps/stream`：SSE（`text/event-stream`），连接时先发当前定位，之后每个新 `0x309` 一条 `event: gps` / `data: <同上 JSON>`，
   空闲时发 `: keepalive` 注释，phonelinkd 退出时结束。
+- 授权：`/gps` 和 `/gps/stream` 只回应 bigmodeld 已建立 7070 连接的对端、`BigmodelServerHost` 配置的 IP 或本机回环地址；
+  其他请求方得到 `403 {"error": "unauthorized_peer"}`，不泄露坐标。SSE 每次唤醒（每个定位前、至少每秒一次）都重新检查授权，
+  失去授权立即关闭连接。
 - `ws://<phone>:7071/v1`：`XlinkCompanionGpsPusher`（标准库 RFC 6455 客户端）主动连接手机上 xlink 的 C3CompanionServer。
   手机地址取 bigmodeld 已建立的 7070 连接对端，否则取 `BigmodelServerHost`。有 token 时先发
   `{"type": "hello", "proto": 1, "device": <hostname>, "token": <token>}`，之后每个新定位发
   `{"type": "gps", "seq", "valid", "lat", "lon", "alt", "acc_m", "bearing_deg", "speed_mps", "fix_age_ms", "sat_used": 0, "source": "tesla_ch_can"}`，
-  此处 `valid` 要求年龄 ≤ 500 ms。端口不可达时按 1 s → 15 s 指数退避。
+  此处 `valid` 要求年龄 ≤ 500 ms。端口不可达时按 1 s → 15 s 指数退避。握手校验 `HTTP/1.1 101`、`Upgrade: websocket`、
+  `Connection: upgrade` 和 `Sec-WebSocket-Accept`；读帧有总时限，单帧最大 64 KiB，服务端帧不得带掩码；回应 ping，收到 close 后回送并断开。
+  畸形或超大帧直接关闭连接。phonelinkd 退出时停止推送并关闭 HTTP 服务，SSE 和推送线程立即结束。
 
 原有 `/` 和 `/telemetry` 不变。
 

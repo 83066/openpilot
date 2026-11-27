@@ -88,12 +88,27 @@ def main(out_path: str) -> None:
     publish(BASE)
     gate = sm["carStateSP"].teslaLaneGate
     assert gate.lanesFresh and gate.rightLaneExists and not gate.leftLaneExists and gate.carLogMux4Fresh, gate
+    styles = model._get_ch_lane_styles()  # before the PNG export, which can outlast carStateSP's 0.5 s UI freshness
+    assert [rgb for _, rgb in styles] == [overlay.OUTER_OFF, overlay.GREY, overlay.GREEN, overlay.OUTER_ON], styles
     image = frame(out_path)
     left, right = rl.get_image_color(image, left_div, sample_y), rl.get_image_color(image, right_div, sample_y)
     assert near(left, overlay.GREY) and near(right, overlay.GREEN), (left, right)
-    styles = model._get_ch_lane_styles()
-    assert [rgb for _, rgb in styles] == [overlay.OUTER_OFF, overlay.GREY, overlay.GREEN, overlay.OUTER_ON], styles
     rl.unload_image(image)
+
+    # C3XL renders at 20 FPS: the 100 Hz carStateSP then fails SubMaster's frequency check, yet the overlay must stay.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+      for _ in range(5):
+        msg = messaging.new_message("carStateSP", valid=True)
+        adapter.publish_state(msg.carStateSP, BASE)
+        pm.send("carStateSP", msg)
+        pm.send("carState", messaging.new_message("carState", valid=True))
+        time.sleep(0.01)
+      sm.update(0)
+      if not sm.all_checks(["carStateSP"]):
+        break
+    assert not sm.all_checks(["carStateSP"]) and sm.valid["carStateSP"] and sm.alive["carStateSP"], "not a 20 FPS UI condition"
+    assert overlay.lane_line_styles(sm, True, 0) is not None and overlay.build_lane_strip_state(sm, True, 0) is not None
 
     # 2) Both lanes, left blind spot: left divider turns grey, right stays green.
     both = bytes((REAL_0x239[0] | 1,)) + REAL_0x239[1:]

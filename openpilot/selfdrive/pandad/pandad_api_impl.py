@@ -26,20 +26,30 @@ def _get_writer_fields(schema):
   return _cached_writer_fields
 
 
-def can_list_to_can_capnp(can_msgs, msgtype='can', valid=True):
+def boottime_ns() -> int:
+  """nanos_since_boot(): CLOCK_BOOTTIME, which keeps counting through suspend (CLOCK_MONOTONIC does not)."""
+  return time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
+
+
+def can_list_to_can_capnp(can_msgs, msgtype='can', valid=True, log_mono_time=None):
   """Convert list of CAN messages to Cap'n Proto serialized bytes.
 
   Args:
     can_msgs: List of tuples [(address, data_bytes, src), ...]
     msgtype: 'can' or 'sendcan'
     valid: Whether the event is valid
+    log_mono_time: logMonoTime override in ns
 
   Returns:
     Cap'n Proto serialized bytes
   """
   global _cached_writer_fields
 
-  dat = log.Event.new_message(valid=valid, logMonoTime=int(time.monotonic() * 1e9))
+  if log_mono_time is None:
+    # pandad drops sendcan whose age on nanos_since_boot() (CLOCK_BOOTTIME) is >= 1 s; a CLOCK_MONOTONIC stamp
+    # falls behind it by the total suspend time, so after any suspend >= 1 s every sendcan would be dropped.
+    log_mono_time = boottime_ns() if msgtype == 'sendcan' else time.monotonic_ns()
+  dat = log.Event.new_message(valid=valid, logMonoTime=log_mono_time)
   can_data = dat.init(msgtype, len(can_msgs))
 
   # Cache schema fields on first call

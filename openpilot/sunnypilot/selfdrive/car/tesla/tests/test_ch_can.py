@@ -9,7 +9,7 @@ from openpilot.cereal import messaging
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, valid_tesla_checksum
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, sm_fresh, valid_tesla_checksum
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, STEP, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS
 
@@ -53,10 +53,13 @@ def status2_frame(raw, src=1, dlc=8):
   return (0x389, value.to_bytes(8, "little")[:dlc], src)
 
 
-def auto_frame(auto, src=1, dlc=8, noise=True, counter=None, checksum_delta=0):
-  """A 0x399 with a valid checksum and the next rolling counter unless counter / checksum_delta say otherwise."""
+def auto_frame(auto, src=1, dlc=8, noise=True, counter=None, checksum_delta=0, blindspot=None):
+  """A 0x399 with a valid checksum and the next rolling counter unless counter / checksum_delta say otherwise.
+  blindspot: raw (left, right) DAS_blindSpotRear levels (bits 4..5 / 6..7); noise alone sets both to 3 (SNA)."""
   counter = next(AUTO_COUNTER) & 0xF if counter is None else counter
   value = (auto << 46) | (counter << 52) | ((ALL_BITS & ~(AUTO_FIELD | AUTO_COUNTER_CHECKSUM)) if noise else 0)
+  if blindspot is not None:
+    value = (value & ~(0xF << 4)) | blindspot[0] << 4 | blindspot[1] << 6
   data = bytearray(value.to_bytes(8, "little"))
   data[7] = (0x99 + 0x03 + sum(data[:7]) + checksum_delta) & 0xFF
   return (0x399, bytes(data[:dlc]), src)
@@ -94,9 +97,9 @@ class FakeParams:
 def make_adapter(ch=True, turn_signal=True, flags=0):
   sm = SM(modelDataV2SP=SimpleNamespace(navLaneChange=0, navigationActive=False, navigationModel=False),
           modelV2=SimpleNamespace(meta=SimpleNamespace(laneChangeState="off")))
-  sm.valid = {"modelDataV2SP": True, "navStateSP": False}
+  sm.valid = {"modelDataV2SP": True, "navStateSP": False, "modelV2": True}
   sm.updated = {"modelDataV2SP": False}
-  sm.logMonoTime = {"modelDataV2SP": BASE}
+  sm.logMonoTime = {"modelDataV2SP": BASE, "modelV2": BASE}
   adapter = TeslaCardAdapter("tesla", SimpleNamespace(CS=None, CP_SP=SimpleNamespace(flags=flags)), sm)
   adapter.ambient = Mock()
   adapter.ambient.take_can_sends.side_effect = lambda _: []
@@ -430,6 +433,43 @@ class TestChCan(TestCase):
     self.assertEqual((state.teslaLaneGate.autoLaneStatus, state.laneChangeLeftAllowed, adapter.lane_gate.auto_lane_counter), (0, True, 6))
     adapter.configure_ch(False, True)
     self.assertIsNone(adapter.lane_gate.auto_lane_counter)
+
+  def test_replay_freshness_uses_log_time(self):
+    # Replay: recv_time is host time, sm_now_ns is recorded log time; live keeps recv_time (immune to BOOTTIME skew).
+    sm = SimpleNamespace(valid={'navStateSP': True}, logMonoTime={'navStateSP': BASE}, recv_time={'navStateSP': 1.0})
+    self.assertFalse(sm_fresh(sm, 'navStateSP', BASE + 100 * MS, 500 * MS))
+    self.assertTrue(sm_fresh(sm, 'navStateSP', BASE + 100 * MS, 500 * MS, prefer_log_time=True))
+    self.assertFalse(sm_fresh(sm, 'navStateSP', BASE + 600 * MS, 500 * MS, prefer_log_time=True))
+    adapter = TeslaCardAdapter("tesla", SimpleNamespace(CS=None), sm, prefer_log_time=True)
+    self.assertTrue(adapter.lane_gate.prefer_log_time and adapter.turn_signals.prefer_log_time)
+    self.assertFalse(make_adapter().lane_gate.prefer_log_time or make_adapter().turn_signals.prefer_log_time)
+
+  def test_0x399_counter_must_move_forward_modulo_16(self):
+    # 4 (clear) -> 5 (left obstacle) -> 4 (a delayed clear, step 15): the obstacle veto stays.
+    adapter = make_adapter()
+    for k, (auto, counter) in enumerate(((0, 4), (11, 5), (0, 4))):
+      adapter.observe_can([(BASE + k * 100 * MS, [lane_frame(10), auto_frame(auto, counter=counter)])])
+    state = self.published(adapter, BASE + 200 * MS)
+    self.assertEqual((state.teslaLaneGate.autoLaneStatus, state.teslaLaneGate.rejectedFrames), (11, 1))
+    self.assertFalse(state.laneChangeLeftAllowed or adapter.lane_gate.ch_available(-1, BASE + 200 * MS))
+    self.assertEqual((adapter.lane_gate.auto_lane_counter, adapter.lane_gate.auto_lane_status_ns), (5, BASE + 100 * MS))
+
+    # Forward steps 1..7 are accepted (the 15 -> 0 wrap, up to 6 lost frames); 0 and 8..15 are rejected while fresh.
+    for previous, counter, accepted in ((15, 0, True), (14, 1, True), (3, 10, True), (3, 11, False), (9, 9, False), (0, 15, False)):
+      with self.subTest(previous=previous, counter=counter):
+        adapter = make_adapter()
+        adapter.observe_can([(BASE, [lane_frame(10), auto_frame(11, counter=previous)])])
+        adapter.observe_can([(BASE + 50 * MS, [lane_frame(10), auto_frame(0, counter=counter)])])
+        gate = self.published(adapter, BASE + 50 * MS).teslaLaneGate
+        self.assertEqual((gate.autoLaneStatus, gate.rejectedFrames), (0, 0) if accepted else (11, 1))
+
+    # Once stale, any valid-checksum frame resyncs, even one that would read as a step back.
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [lane_frame(10), auto_frame(11, counter=5)])])
+    adapter.observe_can([(BASE + 800 * MS, [lane_frame(10), auto_frame(0, counter=4)])])
+    gate = self.published(adapter, BASE + 800 * MS).teslaLaneGate
+    self.assertEqual((gate.autoLaneStatus, gate.autoLaneStatusFresh, gate.rejectedFrames, adapter.lane_gate.auto_lane_counter),
+                     (0, True, 0, 4))
 
   def test_0x399_new_side_and_ttc_codes(self):
     for auto, side, key, reason in ((15, "Left", "TeslaLaneSideCheck", "Aborted: left-side obstacle present"),

@@ -1,8 +1,9 @@
 """Tesla CH CAN GPS (0x309 position / 0x2F8 motion) for xlink on the phone.
 
-carStateSP.teslaLaneGate carries the decoded GPS plus true sample ages (card computes them on the can clock).
-ChGpsBridge turns that 100 Hz stream into discrete fixes: seq advances only when a new 0x309 frame arrives, and
-fix_age_ms is measured from that arrival, never from when carStateSP happened to be read.
+carStateSP.teslaLaneGate carries the decoded GPS, true sample ages, the accepted-0x309 counter gpsPositionSeq and the
+0x309 can logMonoTime gpsPositionMonoTime (CLOCK_BOOTTIME). ChGpsBridge turns that 100 Hz stream into discrete fixes: seq
+advances once per accepted 0x309 frame (stationary repeats included), and fix_age_ms is measured on CLOCK_BOOTTIME from
+the 0x309 arrival on the can bus, so time spent in carStateSP queues counts, never from when carStateSP was read.
 
 Two wire formats:
   http_payload()          "ch-gps-v1", served by phonelinkd GET /gps and GET /gps/stream (SSE)
@@ -33,6 +34,15 @@ MAX_ACCURACY_M = 30.0
 BACKOFF_MIN_S, BACKOFF_MAX_S = 1.0, 15.0
 SOURCE = "tesla_ch_can"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_TIMEOUT_S = 2.0
+MAX_WS_FRAME_BYTES = 65536
+MAX_HANDSHAKE_BYTES = 8192
+WS_OPCODES = (0x0, 0x1, 0x2, 0x8, 0x9, 0xA)
+
+
+def boottime_ns() -> int:
+  """The bridge clock: CLOCK_BOOTTIME, the clock of can logMonoTime (pandad nanos_since_boot()) and gpsPositionMonoTime."""
+  return time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
 
 
 def find_bgm1_peers(proc_tcp_path: str = "/proc/net/tcp") -> list[str]:
@@ -64,7 +74,7 @@ def age_ms(stamp_ns: int, now_ns: int) -> int | None:
 @dataclass(frozen=True)
 class ChGpsFix:
   seq: int  # 0: no 0x309 seen yet
-  fix_received_ns: int  # bridge monotonic clock: when the 0x309 frame arrived
+  fix_received_ns: int  # bridge clock: when the 0x309 frame arrived
   motion_received_ns: int
   position_valid: bool
   motion_valid: bool
@@ -80,6 +90,11 @@ class ChGpsFix:
     return (self.position_valid and age is not None and age <= max_age_ms and abs(self.lat) <= 85.0 and
             abs(self.lon) <= 180.0 and 0.0 < self.acc_m <= MAX_ACCURACY_M)
 
+  def motion_ok(self, now_ns: int) -> bool:
+    """0x2F8 valid and still within its 1.5 s window: otherwise heading and speed are never reported."""
+    age = age_ms(self.motion_received_ns, now_ns)
+    return self.motion_valid and age is not None and age <= HTTP_MAX_AGE_MS
+
 
 NO_FIX = ChGpsFix(0, 0, 0, False, False, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
@@ -87,26 +102,40 @@ NO_FIX = ChGpsFix(0, 0, 0, False, False, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 class ChGpsBridge:
   """Thread-safe: one ingesting thread (carStateSP), any number of readers / waiters."""
 
-  def __init__(self):
+  def __init__(self, clock_ns=boottime_ns):
+    self.clock_ns = clock_ns  # every now_ns / recv_ns passed in must be on this clock
     self._cond = threading.Condition()
     self._fix = NO_FIX
     self._position_key = None
     self._position_age_ms = None
+    self._source_seq = 0
 
-  def ingest(self, gate, recv_mono_ns: int) -> bool:
-    """Feed one carStateSP.teslaLaneGate received at recv_mono_ns (time.monotonic_ns clock). True on a new 0x309 fix."""
+  def ingest(self, gate, recv_ns: int) -> bool:
+    """Feed one valid carStateSP.teslaLaneGate received at recv_ns (bridge clock). True on a new 0x309 fix."""
     position_age, motion_age = gate.gpsPositionAgeMs, gate.gpsMotionAgeMs
+    source_seq, position_ns = gate.gpsPositionSeq, gate.gpsPositionMonoTime
     fix = self._fix
-    motion_received_ns = recv_mono_ns - motion_age * 1_000_000 if motion_age or gate.gpsMotionValid else fix.motion_received_ns
+    motion_seen = motion_age or gate.gpsMotionValid
+    if position_ns:
+      # True capture times: the 0x309 can logMonoTime, and 0x2F8 relative to it (both ages were taken at one publish).
+      position_capture_ns = position_ns
+      motion_received_ns = position_ns + (position_age - motion_age) * 1_000_000 if motion_seen else fix.motion_received_ns
+    else:  # an older card without gpsPositionMonoTime: assume no transit time
+      position_capture_ns = recv_ns - position_age * 1_000_000
+      motion_received_ns = recv_ns - motion_age * 1_000_000 if motion_seen else fix.motion_received_ns
     key = (gate.gpsLatitude, gate.gpsLongitude, gate.gpsAccuracyM)
-    # 0 means never seen; a new frame shows as changed content or an age that went down (a fresh 0x309).
-    new_fix = position_age > 0 or key != (0.0, 0.0, 0.0)
-    new_fix &= key != self._position_key or self._position_age_ms is None or position_age < self._position_age_ms
+    if source_seq:
+      new_fix = source_seq != self._source_seq
+    else:
+      # No gpsPositionSeq: 0 means never seen; a new frame shows as changed content or an age that went down.
+      new_fix = position_age > 0 or key != (0.0, 0.0, 0.0)
+      new_fix &= key != self._position_key or self._position_age_ms is None or position_age < self._position_age_ms
+    self._source_seq = source_seq
     self._position_age_ms = position_age
     with self._cond:
       if new_fix:
         self._position_key = key
-        fix_received_ns, seq = recv_mono_ns - position_age * 1_000_000, fix.seq + 1
+        fix_received_ns, seq = position_capture_ns, fix.seq + 1
       else:
         fix_received_ns, seq = fix.fix_received_ns, fix.seq
       self._fix = ChGpsFix(seq, fix_received_ns, motion_received_ns, bool(gate.gpsPositionValid), bool(gate.gpsMotionValid),
@@ -126,19 +155,23 @@ class ChGpsBridge:
       return self._fix.seq
 
   def _common(self, fix: ChGpsFix, now_ns: int, max_age_ms: int) -> dict:
+    motion = fix.motion_ok(now_ns)
     return {"seq": fix.seq, "valid": fix.valid(now_ns, max_age_ms), "lat": round(fix.lat, 7), "lon": round(fix.lon, 7),
-            "alt": 0.0, "acc_m": round(fix.acc_m, 2), "bearing_deg": fix.bearing_deg, "speed_mps": round(fix.speed_kph / 3.6, 3),
-            "fix_age_ms": age_ms(fix.fix_received_ns, now_ns)}
+            "alt": 0.0, "acc_m": round(fix.acc_m, 2), "bearing_deg": fix.bearing_deg if motion else None,
+            "speed_mps": round(fix.speed_kph / 3.6, 3) if motion else None, "fix_age_ms": age_ms(fix.fix_received_ns, now_ns)}
 
   def http_payload(self, now_ns: int, peer_match: bool, device: str) -> dict:
-    """ch-gps-v1. fix_age_ms / motion_age_ms are None until the first frame."""
+    """ch-gps-v1. fix_age_ms / motion_age_ms are None until the first frame; heading, speed and HDOP are None
+    unless 0x2F8 is valid and fresh."""
     fix = self._fix
     common = self._common(fix, now_ns, HTTP_MAX_AGE_MS)
+    motion = fix.motion_ok(now_ns)
     return {"schema": "ch-gps-v1", "device": device, "peer_match": peer_match, "seq": fix.seq, "valid": common["valid"],
-            "position_valid": fix.position_valid, "motion_valid": fix.motion_valid,
+            "position_valid": fix.position_valid, "motion_valid": motion,
             "lat": common["lat"], "lon": common["lon"], "alt": 0.0, "acc_m": common["acc_m"],
-            "bearing_deg": fix.bearing_deg, "speed_mps": common["speed_mps"], "speed_kph": round(fix.speed_kph, 2),
-            "hdop": round(fix.hdop, 2), "fix_age_ms": common["fix_age_ms"],
+            "bearing_deg": common["bearing_deg"], "speed_mps": common["speed_mps"],
+            "speed_kph": round(fix.speed_kph, 2) if motion else None,
+            "hdop": round(fix.hdop, 2) if motion else None, "fix_age_ms": common["fix_age_ms"],
             "motion_age_ms": age_ms(fix.motion_received_ns, now_ns), "sat_used": 0, "source": SOURCE}
 
   def companion_gps_message(self, now_ns: int) -> dict | None:
@@ -169,32 +202,51 @@ def ws_frame(payload: bytes, opcode: int = 0x1, mask: bytes | None = None) -> by
   return header + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _recv_exact(sock: socket.socket, n: int, deadline: float) -> bytes:
+  """n bytes before the time.monotonic() deadline, across any number of partial reads."""
   data = b""
   while len(data) < n:
-    chunk = sock.recv(n - len(data))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+      raise WebSocketError("read deadline exceeded")
+    sock.settimeout(remaining)
+    try:
+      chunk = sock.recv(n - len(data))
+    except TimeoutError as e:
+      raise WebSocketError("read deadline exceeded") from e
     if not chunk:
       raise WebSocketError("connection closed")
     data += chunk
   return data
 
 
-def ws_read_frame(sock: socket.socket) -> tuple[int, bytes]:
-  """(opcode, payload) of one frame; unmasks if masked."""
-  b0, b1 = _recv_exact(sock, 2)
-  n = b1 & 0x7F
-  if n == 126:
-    n = struct.unpack("!H", _recv_exact(sock, 2))[0]
-  elif n == 127:
-    n = struct.unpack("!Q", _recv_exact(sock, 8))[0]
-  mask = _recv_exact(sock, 4) if b1 & 0x80 else None
-  payload = _recv_exact(sock, n)
+def ws_read_frame(sock: socket.socket, timeout_s: float = WS_TIMEOUT_S, from_server: bool = False) -> tuple[int, bytes]:
+  """(opcode, payload) of one whole frame within timeout_s; unmasks if masked. Raises WebSocketError on a malformed or
+  oversized frame (and, from_server, on a masked one, RFC 6455 5.1); the caller must then close the socket."""
+  previous_timeout, deadline = sock.gettimeout(), time.monotonic() + timeout_s
+  try:
+    b0, b1 = _recv_exact(sock, 2, deadline)
+    opcode, n = b0 & 0x0F, b1 & 0x7F
+    if b0 & 0x70 or opcode not in WS_OPCODES or (opcode >= 0x8 and (not b0 & 0x80 or n > 125)) or (from_server and b1 & 0x80):
+      raise WebSocketError(f"malformed frame {b0:#04x} {b1:#04x}")
+    if n == 126:
+      n = struct.unpack("!H", _recv_exact(sock, 2, deadline))[0]
+    elif n == 127:
+      n = struct.unpack("!Q", _recv_exact(sock, 8, deadline))[0]
+    if n > MAX_WS_FRAME_BYTES:
+      raise WebSocketError(f"frame too large: {n} bytes")
+    mask = _recv_exact(sock, 4, deadline) if b1 & 0x80 else None
+    payload = _recv_exact(sock, n, deadline)
+  finally:
+    sock.settimeout(previous_timeout)
   if mask:
     payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-  return b0 & 0x0F, payload
+  return opcode, payload
 
 
-def ws_connect(host: str, port: int = COMPANION_PORT, path: str = COMPANION_PATH, timeout: float = 2.0) -> socket.socket:
+def ws_connect(host: str, port: int = COMPANION_PORT, path: str = COMPANION_PATH, timeout: float = WS_TIMEOUT_S) -> socket.socket:
+  """Connect and complete the RFC 6455 opening handshake within timeout seconds in total."""
+  deadline = time.monotonic() + timeout
   sock = socket.create_connection((host, port), timeout=timeout)
   try:
     key = base64.b64encode(os.urandom(16)).decode()
@@ -203,14 +255,17 @@ def ws_connect(host: str, port: int = COMPANION_PORT, path: str = COMPANION_PATH
     sock.sendall("\r\n".join(request).encode())
     response = b""
     while not response.endswith(b"\r\n\r\n"):  # byte by byte: a frame sent right after the 101 stays in the socket
-      chunk = sock.recv(1)
-      if not chunk or len(response) > 8192:
-        raise WebSocketError("handshake closed")
-      response += chunk
+      if len(response) > MAX_HANDSHAKE_BYTES:
+        raise WebSocketError("handshake too large")
+      response += _recv_exact(sock, 1, deadline)
+    sock.settimeout(timeout)
     head = response[:-4].decode("latin-1").split("\r\n")
     headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:])}
     accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
-    if head[0].split()[1:2] != ["101"] or headers.get("sec-websocket-accept") != accept:
+    status = head[0].split()
+    connection = {token.strip().lower() for token in headers.get("connection", "").split(",")}
+    if (status[:1] != ["HTTP/1.1"] or status[1:2] != ["101"] or headers.get("upgrade", "").lower() != "websocket" or
+        "upgrade" not in connection or headers.get("sec-websocket-accept") != accept):
       raise WebSocketError(f"handshake rejected: {head[0]}")
     return sock
   except BaseException:
@@ -231,16 +286,19 @@ def companion_token(params=None) -> str | None:
   return (token or "").strip() or None
 
 
-def companion_peer(params=None, proc_tcp_path: str = "/proc/net/tcp") -> str | None:
-  """The phone: bigmodeld's established BGM1 peer, else a manual BigmodelServerHost IP."""
-  peers = find_bgm1_peers(proc_tcp_path)
-  if peers:
-    return peers[0]
+def configured_host(params=None) -> str | None:
+  """A manual BigmodelServerHost IP; None when unset or "auto"."""
   host = params.get("BigmodelServerHost") if params is not None else None
   if isinstance(host, bytes):
     host = host.decode()
   host = (host or "").strip()
   return host if host and host != "auto" else None
+
+
+def companion_peer(params=None, proc_tcp_path: str = "/proc/net/tcp") -> str | None:
+  """The phone: bigmodeld's established BGM1 peer, else a manual BigmodelServerHost IP."""
+  peers = find_bgm1_peers(proc_tcp_path)
+  return peers[0] if peers else configured_host(params)
 
 
 class XlinkCompanionGpsPusher:
@@ -252,6 +310,10 @@ class XlinkCompanionGpsPusher:
     self.port = port
     self.sent = 0
     self.connects = 0
+    self._stop = threading.Event()
+
+  def stop(self) -> None:
+    self._stop.set()
 
   def _session(self, sock: socket.socket, peer: str, stop: threading.Event) -> None:
     token = self.token_fn()
@@ -262,13 +324,14 @@ class XlinkCompanionGpsPusher:
       seq = self.bridge.wait_for_update(last_seq, 1.0)
       if seq != last_seq:
         last_seq = seq
-        message = self.bridge.companion_gps_message(time.monotonic_ns())
+        message = self.bridge.companion_gps_message(self.bridge.clock_ns())
         if message is not None and message["fix_age_ms"] is not None and message["fix_age_ms"] < COMPANION_MAX_AGE_MS:
           sock.sendall(ws_frame(json.dumps(message, separators=(",", ":")).encode()))
           self.sent += 1
       while select.select([sock], [], [], 0)[0]:  # drain: answer pings, leave on close
-        opcode, payload = ws_read_frame(sock)
+        opcode, payload = ws_read_frame(sock, from_server=True)
         if opcode == 0x8:
+          sock.sendall(ws_frame(payload[:2], 0x8))  # echo the status code, then close
           return
         if opcode == 0x9:
           sock.sendall(ws_frame(payload, 0xA))
@@ -276,7 +339,11 @@ class XlinkCompanionGpsPusher:
       if moved and moved != peer:
         return  # the phone moved: reconnect to the new peer
 
-  def run(self, stop: threading.Event) -> None:
+  def run(self, stop: threading.Event | None = None) -> None:
+    """Until stop (or self.stop()) is set."""
+    if stop is not None:
+      self._stop = stop
+    stop = self._stop
     delay = BACKOFF_MIN_S
     while not stop.is_set():
       peer = self.peer_fn()
@@ -294,7 +361,7 @@ class XlinkCompanionGpsPusher:
       delay = BACKOFF_MIN_S
       try:
         with sock:
-          sock.settimeout(2.0)
+          sock.settimeout(WS_TIMEOUT_S)
           self._session(sock, peer, stop)
       except OSError:
         pass

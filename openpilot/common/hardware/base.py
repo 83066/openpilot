@@ -136,8 +136,8 @@ class HardwareBase(ABC):
   def get_screen_brightness(self):
     return 0
 
-  def set_power_save(self, powersave_enabled):
-    pass
+  def set_power_save(self, powersave_enabled, wifi: bool = True):
+    """wifi False leaves Wi-Fi power save to the caller (hardwared's hw_state_thread is its single writer)."""
 
   def ensure_wifi_power_save(self, powersave_enabled: bool) -> bool:
     """False when the state could not be enforced."""

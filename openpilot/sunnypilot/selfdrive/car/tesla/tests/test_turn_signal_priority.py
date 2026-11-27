@@ -264,6 +264,32 @@ class TestTurnSignalPriority(TestCase):
     self.adapter.publish_state(state, BASE)
     self.assertTrue(state.laneTurnLeftBlocked)  # a stale receive time still blocks
 
+  def test_nav_turn_signal_needs_and_aborts_on_driver_input(self):
+    for pedal in ("steeringPressed", "gasPressed", "brakePressed"):
+      with self.subTest(pedal=pedal):
+        self.setUp()
+        self.nav_turn_left(BASE, BASE / 1e9)
+        setattr(self.cs, pedal, True)
+        self.assertEqual(self.send(), [])  # no start while the driver acts; the approach's tap is not spent
+        setattr(self.cs, pedal, False)
+        self.assertEqual([send.dat[2] & 15 for send in self.send(BASE + 10_000_000)], [6])
+        self.arbiter.observe_frame(BASE + 50_000_000, 0x249, stock(6), 1)
+        setattr(self.cs, pedal, True)  # mid-pulse driver input aborts at once
+        self.assertEqual(self.send(BASE + 50_000_000), [])
+        self.assertEqual(self.arbiter.nav_turn, 0)
+        setattr(self.cs, pedal, False)
+        for k, now in enumerate((BASE + 100_000_000, BASE + 150_000_000)):
+          self.arbiter.observe_frame(now, 0x249, stock(7 + k), 1)
+          self.assertEqual(self.send(now), [])  # never resumes this approach
+
+  def test_manual_stalk_cancels_nav_pulse_on_arrival(self):
+    self.nav_turn_left(BASE, BASE / 1e9)
+    self.assertEqual([send.dat[2] & 15 for send in self.send()], [6])
+    self.arbiter.observe_frame(BASE + 20_000_000, 0x249, stock(6, turn=2), 1)  # the driver moved the stalk
+    self.assertEqual(self.arbiter.nav_turn, 0)
+    self.arbiter.observe_frame(BASE + 50_000_000, 0x249, stock(7), 1)
+    self.assertEqual(self.send(BASE + 50_000_000), [])
+
   def test_manual_opposite_blinker_ends_navigation_ownership(self):
     self.nav_turn_left(BASE, BASE / 1e9)
     self.assertEqual([send.dat[2] & 15 for send in self.send()], [6])

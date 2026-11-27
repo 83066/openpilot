@@ -2,8 +2,10 @@
 
 Failure modes covered: the output exceeds the planner target or weakens stronger braking; a 1 Hz 0x5D9 update steps the
 output (jerk); a stale 0x5D9 or a dead card (carStateSP not alive) keeps the cap; non-Tesla cars, TeslaChLongAssist off or
-TeslaChCan off are affected; reset leaves a cap behind; the cap starts at ACCEL_MAX and bites seconds late.
+TeslaChCan off are affected; reset leaves a cap behind; the cap starts at ACCEL_MAX and bites seconds late; a stale 0x24A
+offsetSide still caps; a NaN / inf input poisons the cap.
 """
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -23,7 +25,7 @@ class SM(dict):
     self.seen = {'carStateSP': True}
     self.valid = {'carStateSP': True}
     self.alive = {'carStateSP': True}
-    self.set(chEnabled=True, carLogMux4Fresh=True, **gate)
+    self.set(**{"chEnabled": True, "carLogMux4Fresh": True, "visualDebugFresh": True, **gate})
 
   def set(self, **gate):
     for key, value in gate.items():
@@ -39,10 +41,13 @@ def assist(enabled=True, brand="tesla"):
 CLOSING = {'leadTargetDx': 40.0, 'leadTargetVxRel': -6.0, 'leadTargetVxRelValid': True}
 
 
+def gate(**kw):
+  return SimpleNamespace(**{'leadTargetDx': 0.0, 'leadTargetVxRel': 0.0, 'leadTargetVxRelValid': False, 'secondLeadTargetDx': 0.0,
+                            'leftLaneTargetDx': 0.0, 'rightLaneTargetDx': 0.0, 'offsetSide': 0, 'visualDebugFresh': True,
+                            'status2Fresh': False, 'ppOffsetDesiredM': 0.0, **kw})
+
+
 def test_comfort_cap_rules():
-  gate = lambda **kw: SimpleNamespace(**{'leadTargetDx': 0.0, 'leadTargetVxRel': 0.0, 'leadTargetVxRelValid': False,  # noqa: E731
-                                                'secondLeadTargetDx': 0.0, 'leftLaneTargetDx': 0.0, 'rightLaneTargetDx': 0.0,
-                                                'offsetSide': 0, 'status2Fresh': False, 'ppOffsetDesiredM': 0.0, **kw})
   assert comfort_cap(gate(), 25.0) == ACCEL_MAX
   # 40 m, closing 6 m/s at 25 m/s: margin 20 m, a = -36 / 40 = -0.9
   assert np.isclose(comfort_cap(gate(**CLOSING), 25.0), -0.9)
@@ -128,3 +133,25 @@ def test_non_tesla_and_param_reads():
   assert reads == ["TeslaChLongAssist"] * 3 and a.enabled  # frame 0, 1 s, 2 s
   a = assist(enabled=False)
   assert all(a.limit_accel(SM(**CLOSING), 25.0, 0.7) == 0.7 for _ in range(50))
+
+
+def test_stale_offset_side_never_caps():
+  for side in ({'leftLaneTargetDx': 6.0, 'offsetSide': 2}, {'rightLaneTargetDx': 6.0, 'offsetSide': 1},
+               {'leftLaneTargetDx': 6.0, 'offsetSide': 3}):
+    assert comfort_cap(gate(**side), 25.0) == 0.3
+    assert comfort_cap(gate(visualDebugFresh=False, **side), 25.0) == ACCEL_MAX, side  # cached offsetSide of a stale 0x24A
+  a, sm = assist(), SM(rightLaneTargetDx=4.0, offsetSide=1, visualDebugFresh=False)
+  assert all(a.limit_accel(sm, 20.0, 1.0) == 1.0 for _ in range(100))
+
+
+def test_nan_inputs_pass_through_without_poisoning_the_cap():
+  a, sm = assist(), SM(**CLOSING)
+  for _ in range(50):
+    a.limit_accel(sm, 25.0, 0.5)
+  cap, raw = a.accel_cap, a.raw_cap
+  assert math.isnan(a.limit_accel(sm, 25.0, math.nan))
+  assert a.limit_accel(sm, math.nan, 0.5) == 0.5 and a.limit_accel(sm, math.inf, 0.5) == 0.5
+  assert a.limit_accel(sm, 25.0, -math.inf) == -math.inf
+  assert (a.accel_cap, a.raw_cap) == (cap, raw)
+  out = a.limit_accel(sm, 25.0, 0.5)
+  assert math.isfinite(out) and abs(out - min(0.5, cap)) <= JERK_STEP

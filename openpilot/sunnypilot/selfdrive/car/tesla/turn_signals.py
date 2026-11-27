@@ -147,9 +147,12 @@ class TeslaChTurnSignals:
     elif self.armed and self.pulse == "none" and self.pending == "none":
       self._confirm(direction, received_ns)
 
-  def observe_frame(self, now_ns: int, address: int, data: bytes, source: int):
-    if not self.stalk.observe_frame(now_ns, address, data, source):
+  def observe_frame(self, now_ns: int, address: int, data: bytes, source: int) -> bool:
+    """False when a stalk or blinker-status frame fails validation (e.g. the driver moved the stalk)."""
+    valid = self.stalk.observe_frame(now_ns, address, data, source)
+    if not valid:
       self._disarm()
+    return valid
 
   def update(self, car_state, controls_enabled: bool, now_ns: int, start_allowed=None) -> list[CanData]:
     """start_allowed(direction) -> bool: an explicit CH lane gate; False holds the request without sending 0x249."""

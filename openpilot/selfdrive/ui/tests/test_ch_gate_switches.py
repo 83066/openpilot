@@ -110,7 +110,8 @@ def test_ignored_reason_is_visible_and_font_does_not_shrink():
   sm = {'carState': cs, 'carStateSP': state}
   class SM(dict):
     recv_frame = {'carStateSP': 1}
-    def all_checks(self, names): return True
+    valid = alive = {'carStateSP': True}
+    def all_checks(self, names): return False  # 20 FPS UI: the 100 Hz carStateSP always fails the frequency check
   ui = SimpleNamespace(CP=SimpleNamespace(brand='tesla'), sm=SM(sm), started_frame=0, developer_ui=1)
   with patch.object(hud, 'ui_state', ui), patch.object(hud.gui_app, 'font', return_value=rl.Font()), \
        patch.object(hud, 'wrap_text', side_effect=lambda font, line, size, width: [line]), \
@@ -124,7 +125,8 @@ def test_can_overlay_hidden_unless_developer_ui():
   state = messaging.new_message('carStateSP').carStateSP
   class SM(dict):
     recv_frame = {'carStateSP': 1}
-    def all_checks(self, names): return True
+    valid = alive = {'carStateSP': True}
+    def all_checks(self, names): return False  # 20 FPS UI: the 100 Hz carStateSP always fails the frequency check
   sm = SM({'carState': SimpleNamespace(leftBlindspot=False, rightBlindspot=False), 'carStateSP': state})
   for developer_ui, cp, shown in ((None, SimpleNamespace(brand='tesla'), False), (0, SimpleNamespace(brand='tesla'), False),
                                   (1, None, False), (3, SimpleNamespace(brand='toyota'), False),
@@ -266,7 +268,8 @@ def test_ch_debug_lines_and_overlay():
 
   class SM(dict):
     recv_frame = {'carStateSP': 1}
-    def all_checks(self, names): return True
+    valid = alive = {'carStateSP': True}
+    def all_checks(self, names): return False  # 20 FPS UI: the 100 Hz carStateSP always fails the frequency check
   sm = SM({'carState': SimpleNamespace(leftBlindspot=False, rightBlindspot=False), 'carStateSP': state})
   # CH CAN on shows the overlay without Developer UI, with the CH lines on top.
   ui = SimpleNamespace(CP=SimpleNamespace(brand='tesla'), sm=sm, started_frame=0, developer_ui=0)
@@ -313,7 +316,8 @@ def test_ch_hud_offset_codes_and_warning_priority():
   # A small panel truncates diagnostics, never the active blind-spot warning.
   class SM(dict):
     recv_frame = {'carStateSP': 1}
-    def all_checks(self, names): return True
+    valid = alive = {'carStateSP': True}
+    def all_checks(self, names): return False  # 20 FPS UI: the 100 Hz carStateSP always fails the frequency check
   sm = SM({'carState': SimpleNamespace(leftBlindspot=True, rightBlindspot=False), 'carStateSP': state})
   ui = SimpleNamespace(CP=SimpleNamespace(brand='tesla'), sm=sm, started_frame=0, developer_ui=0)
   with patch.object(hud, 'ui_state', ui), patch.object(hud.gui_app, 'font', return_value=rl.Font()), \

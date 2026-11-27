@@ -44,29 +44,39 @@ WIFI_PWRSAVE_BACKOFF_S = (30., 60.)  # retry delay after the 1st, then every lat
 
 
 class WifiPowerSaveKeeper:
-  """hardware_thread requests wlan0 power save off; hw_state_thread enforces it, so a slow netlink/sudo call
-  (up to ~2 s) never delays the 2 Hz deviceState loop."""
+  """hw_state_thread is the only writer of wlan0 power save; hardware_thread only sets the desired state. A slow netlink/sudo
+  call (up to ~2 s) never delays the 2 Hz deviceState loop, and a call that was in flight across a transition is redone for
+  the new state, so the latest request always wins."""
 
   def __init__(self):
-    self.wanted = False  # keep wlan0 power save off
+    self._lock = threading.Lock()
+    self.wanted: bool | None = None  # desired wlan0 power save; None until hardware_thread decides
     self.failures = 0
     self.next_ts = 0.
 
-  def request(self, wanted: bool) -> None:
-    if wanted != self.wanted:  # a state transition retries at once
-      self.failures, self.next_ts = 0, 0.
-    self.wanted = wanted
+  def request(self, power_save: bool) -> None:
+    with self._lock:
+      if power_save != self.wanted:  # a state transition retries at once
+        self.failures, self.next_ts = 0, 0.
+      self.wanted = power_save
 
   def step(self, now: float) -> None:
-    if not self.wanted or now < self.next_ts:
-      return
-    try:
-      ok = HARDWARE.ensure_wifi_power_save(False)
-    except Exception:
-      cloudlog.exception("Error disabling Wi-Fi power save")
-      ok = False
-    self.failures = 0 if ok else self.failures + 1
-    self.next_ts = now + WIFI_PWRSAVE_BACKOFF_S[min(self.failures, len(WIFI_PWRSAVE_BACKOFF_S)) - 1] if self.failures else now
+    while True:
+      with self._lock:
+        wanted = self.wanted
+        if wanted is None or now < self.next_ts:
+          return
+      try:
+        ok = HARDWARE.ensure_wifi_power_save(wanted)
+      except Exception:
+        cloudlog.exception("Error setting Wi-Fi power save")
+        ok = False
+      with self._lock:
+        if self.wanted != wanted:
+          continue  # a transition arrived during the call: enforce the new state now
+        self.failures = 0 if ok else self.failures + 1
+        self.next_ts = now + WIFI_PWRSAVE_BACKOFF_S[min(self.failures, len(WIFI_PWRSAVE_BACKOFF_S)) - 1] if self.failures else now
+        return
 
 
 wifi_power_save = WifiPowerSaveKeeper()
@@ -463,8 +473,8 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     should_pwrsave = not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
     if should_pwrsave != pwrsave or (count == 0):
-      HARDWARE.set_power_save(should_pwrsave)
-    wifi_power_save.request(not should_pwrsave)  # periodic enforcement runs on hw_state_thread
+      HARDWARE.set_power_save(should_pwrsave, wifi=False)
+    wifi_power_save.request(should_pwrsave)  # hw_state_thread alone writes Wi-Fi power save
     pwrsave = should_pwrsave
 
     if should_start:

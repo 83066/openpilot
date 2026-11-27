@@ -567,6 +567,9 @@ struct TeslaLaneGate {
   autoOvertakeState @54 :UInt8;
   autoOvertakeDirection @55 :UInt8;
   autoOvertakeReason @56 :UInt8;
+
+  gpsPositionSeq @57 :UInt32;  # accepted 0x309 frames, including stationary repeats with identical coordinates
+  gpsPositionMonoTime @58 :UInt64;  # can logMonoTime (CLOCK_BOOTTIME ns) of the last accepted 0x309 frame; 0 = none
 }
 
 struct TeslaRoadContext {

@@ -3,8 +3,10 @@
 Failure modes covered: the stock lane-line look changes while CH is inactive (non-Tesla, TeslaChCan off, stale carStateSP or
 0x239); line indices swap sides; a lane shows green despite a CH block or blind-spot vehicle; stale 0x5D9 targets stay drawn;
 an invalid vxRel reads as 0; the card leaves its rect or covers the set speed / CH debug box; the card raises on edge values;
-the CH debug box loses its last GPS line or blind-spot priority; a new label has no zh translation.
+the CH debug box loses its last GPS line or blind-spot priority; a new label has no zh translation; the card, lane colors
+or CH debug box vanish at the 20 FPS UI rate, where the 100 Hz carStateSP fails SubMaster's frequency check.
 """
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,10 +26,19 @@ RECT = rl.Rectangle(0, 0, 2160, 1080)
 class SM(dict):
   def __init__(self, car_state, state_sp, fresh=True, recv_frame=5):
     super().__init__(carState=car_state, carStateSP=state_sp)
-    self.fresh, self.recv_frame, self.frame = fresh, {'carStateSP': recv_frame}, 1
+    self.recv_frame, self.frame = {'carStateSP': recv_frame}, 1
+    self.valid, self.alive = {'carStateSP': fresh}, {'carStateSP': fresh}
+
+  @property
+  def fresh(self):
+    return self.valid['carStateSP'] and self.alive['carStateSP']
+
+  @fresh.setter
+  def fresh(self, value):
+    self.valid['carStateSP'] = self.alive['carStateSP'] = value
 
   def all_checks(self, names):
-    return self.fresh
+    return False  # C3XL renders at 20 FPS: the 100 Hz carStateSP always fails SubMaster's average-frequency check
 
 
 def make_sm(left=True, right=False, left_allowed=True, right_allowed=True, left_blind=False, right_blind=False, **kw):
@@ -41,6 +52,33 @@ def make_sm(left=True, right=False, left_allowed=True, right_allowed=True, left_
     setattr(gate, key, value)
   car_state = SimpleNamespace(leftBlindspot=left_blind, rightBlindspot=right_blind)
   return SM(car_state, state)
+
+
+def test_renders_at_20_fps_and_hides_stale_or_invalid():
+  # valid and alive, all_checks False: lane styling, the 3-lane card and the CH debug box all still render.
+  sm = make_sm(carLogMux4Fresh=True, leadTargetDx=30.0)
+  assert overlay.lane_line_styles(sm, True, 0) is not None
+  assert overlay.build_lane_strip_state(sm, True, 0) is not None
+  ui = SimpleNamespace(CP=SimpleNamespace(brand='tesla'), sm=sm, started_frame=0, developer_ui=0)
+  with patch.object(overlay, 'ui_state', ui), patch.object(overlay.ChLaneOverlayRenderer, '_draw') as card:
+    overlay.ChLaneOverlayRenderer().render(RECT)
+  assert card.called
+  with patch.object(hud, 'ui_state', ui), patch.object(hud.gui_app, 'font', return_value=rl.Font()), \
+       patch.object(hud, 'wrap_text', side_effect=lambda font, line, size, width: [line]), \
+       patch.object(hud.rl, 'draw_rectangle_rec') as box, patch.object(hud.rl, 'draw_text_ex') as draw:
+    hud.draw_lane_change_status(RECT)
+  assert box.called and draw.call_args_list[0].args[1].startswith('0x24A')
+
+  now = time.monotonic()
+  sm.recv_time = {'carStateSP': now - 0.1}
+  assert hud.car_state_sp_fresh(sm, 0)
+  sm.recv_time = {'carStateSP': now - 0.6}  # older than 0.5 s
+  assert not hud.car_state_sp_fresh(sm, 0) and overlay.lane_line_styles(sm, True, 0) is None
+  sm.recv_time = {'carStateSP': now - 0.1}
+  for service_map in (sm.valid, sm.alive):
+    service_map['carStateSP'] = False
+    assert not hud.car_state_sp_fresh(sm, 0) and overlay.build_lane_strip_state(sm, True, 0) is None
+    service_map['carStateSP'] = True
 
 
 def test_inactive_keeps_stock_lane_lines():

@@ -1,4 +1,5 @@
 import ctypes
+import ipaddress
 import json
 import signal
 import socket
@@ -14,7 +15,7 @@ from openpilot.common.hardware import HARDWARE
 from openpilot.common.params import Params
 from openpilot.common.version import get_version
 from openpilot.sunnypilot.system.ch_gps_xlink import (ChGpsBridge, XlinkCompanionGpsPusher, companion_peer,
-                                                      companion_token, find_bgm1_peers)
+                                                      companion_token, configured_host, find_bgm1_peers)
 
 HTTP_PORT = 8088
 WINDOW_S = 10         # adoption window
@@ -25,6 +26,16 @@ SSE_KEEPALIVE_S = 10.0
 def is_bgm1_peer(ip: str, proc_tcp_path: str = '/proc/net/tcp') -> bool:
   """True when this device has an ESTABLISHED IPv4 connection to ip:BGM1_PORT (bigmodeld -> phone)."""
   return ip in find_bgm1_peers(proc_tcp_path)
+
+
+def is_gps_authorized(client_ip: str, proc_tcp_path: str = '/proc/net/tcp', configured_host: str | None = None) -> bool:
+  """GPS is only for the phone: an active BGM1 peer, the configured BigmodelServerHost, or loopback for on-device tests."""
+  try:
+    if ipaddress.ip_address(client_ip).is_loopback:
+      return True
+  except ValueError:
+    return False
+  return client_ip == configured_host or is_bgm1_peer(client_ip, proc_tcp_path)
 
 
 class SampleBuffer:
@@ -61,22 +72,33 @@ def telemetry(samples, now: float, peer: bool, device: str) -> dict:
 class Handler(BaseHTTPRequestHandler):
   timeout = 5.0
 
+  def gps_authorized(self) -> bool:
+    return is_gps_authorized(self.client_address[0], self.server.proc_tcp_path, self.server.configured_host())
+
   def do_GET(self):
+    if self.path in ('/gps', '/gps/stream') and not self.gps_authorized():
+      self.send_json({'error': 'unauthorized_peer'}, 403)  # never disclose coordinates to another LAN client
+      return
     if self.path == '/':
       data = {'service': 'phone-inference-link', 'device': socket.gethostname()}
     elif self.path == '/telemetry':
       now = time.monotonic()
       data = telemetry(self.server.samples.snapshot(now), now, is_bgm1_peer(self.client_address[0]), socket.gethostname())
     elif self.path == '/gps':
-      data = self.server.ch_gps.http_payload(time.monotonic_ns(), is_bgm1_peer(self.client_address[0]), socket.gethostname())
+      ch_gps = self.server.ch_gps
+      data = ch_gps.http_payload(ch_gps.clock_ns(), is_bgm1_peer(self.client_address[0], self.server.proc_tcp_path),
+                                 socket.gethostname())
     elif self.path == '/gps/stream':
       self.stream_gps()
       return
     else:
       self.send_error(404)
       return
+    self.send_json(data)
+
+  def send_json(self, data: dict, status: int = 200) -> None:
     body = json.dumps(data).encode()
-    self.send_response(200)
+    self.send_response(status)
     self.send_header('Content-Type', 'application/json')
     self.send_header('Cache-Control', 'no-store')
     self.send_header('Content-Length', str(len(body)))
@@ -84,20 +106,24 @@ class Handler(BaseHTTPRequestHandler):
     self.wfile.write(body)
 
   def stream_gps(self):
-    """Server-Sent Events: one 'gps' event per new 0x309 fix (and the current one on connect), keepalive comments."""
+    """Server-Sent Events: one 'gps' event per new 0x309 fix (and the current one on connect), keepalive comments.
+    Authorization is rechecked on every wakeup; the stream closes as soon as the client stops being an allowed peer."""
     bridge, stopping = self.server.ch_gps, self.server.stopping
     self.send_response(200)
     self.send_header('Content-Type', 'text/event-stream')
     self.send_header('Cache-Control', 'no-cache')
     self.end_headers()
-    peer, device = is_bgm1_peer(self.client_address[0]), socket.gethostname()
+    device = socket.gethostname()
     seq, keepalive_at = 0, time.monotonic() + SSE_KEEPALIVE_S
     try:
       while not stopping.is_set():
         current = bridge.wait_for_update(seq, 1.0)  # wakes immediately on a new fix; 1 s bounds shutdown latency
+        if stopping.is_set() or not self.gps_authorized():
+          break
         if current != seq:
           seq = current
-          event = json.dumps(bridge.http_payload(time.monotonic_ns(), peer, device))
+          peer = is_bgm1_peer(self.client_address[0], self.server.proc_tcp_path)
+          event = json.dumps(bridge.http_payload(bridge.clock_ns(), peer, device))
           self.wfile.write(f'event: gps\ndata: {event}\n\n'.encode())
         elif time.monotonic() >= keepalive_at:
           self.wfile.write(b': keepalive\n\n')
@@ -123,10 +149,14 @@ class PhoneLinkServer(ThreadingHTTPServer):
 
 
 def make_server(samples: SampleBuffer, host: str = '0.0.0.0', port: int = HTTP_PORT,
-                ch_gps: ChGpsBridge | None = None) -> ThreadingHTTPServer:
+                ch_gps: ChGpsBridge | None = None, configured_host_fn=lambda: None,
+                proc_tcp_path: str = '/proc/net/tcp') -> ThreadingHTTPServer:
+  """configured_host_fn: the BigmodelServerHost IP allowed to read GPS besides BGM1 peers and loopback."""
   server = PhoneLinkServer((host, port), Handler)
   server.samples = samples
   server.ch_gps = ch_gps if ch_gps is not None else ChGpsBridge()
+  server.configured_host = configured_host_fn
+  server.proc_tcp_path = proc_tcp_path
   server.stopping = threading.Event()
   return server
 
@@ -138,15 +168,15 @@ def sample_loop(samples: SampleBuffer, ch_gps: ChGpsBridge | None = None) -> Non
     sm.update(100)  # wakes on either service instead of spinning
     if sm.updated['modelDataV2SP'] and sm.valid['modelDataV2SP']:
       samples.add(sm.logMonoTime['modelDataV2SP'] / 1e9, str(sm['modelDataV2SP'].bigSource), time.monotonic())
-    if ch_gps is not None and sm.updated['carStateSP']:
-      ch_gps.ingest(sm['carStateSP'].teslaLaneGate, time.monotonic_ns())
+    if ch_gps is not None and sm.updated['carStateSP'] and sm.valid['carStateSP']:  # an invalid carStateSP is never a fix
+      ch_gps.ingest(sm['carStateSP'].teslaLaneGate, ch_gps.clock_ns())
 
 
 def main():
   samples = SampleBuffer()
   ch_gps = ChGpsBridge()
   params = Params()
-  with make_server(samples, ch_gps=ch_gps) as server:
+  with make_server(samples, ch_gps=ch_gps, configured_host_fn=lambda: configured_host(params)) as server:
     # HTTP in its own thread; sampling stays in the main thread so a crash exits the process (restart_if_crash)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     pusher = XlinkCompanionGpsPusher(ch_gps, lambda: companion_peer(params), lambda: companion_token(params), socket.gethostname())
@@ -159,6 +189,8 @@ def main():
     try:
       sample_loop(samples, ch_gps)
     finally:
+      pusher.stop()
+      server.shutdown()  # sets stopping: SSE streams end within their 1 s wait
       publisher.terminate()
       try:
         publisher.wait(timeout=3)

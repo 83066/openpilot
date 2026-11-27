@@ -184,8 +184,10 @@ def test_tesla_turn_signal_pulse():
   idles = (idle(c & 15) for c in range(15, 31))
   cs = SimpleNamespace(canValid=True, vEgo=5., steeringPressed=True, gasPressed=False, brakePressed=False,
                        leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False)
-  cc = SimpleNamespace(enabled=True, latActive=False)  # turning at low speed: driver steers, lateral may be off
+  cc = SimpleNamespace(enabled=True, latActive=False)  # turning at low speed: lateral may be off
   a.observe_can([(now, [(0x249, next(idles), 1)])])
+  assert a.control_sends(cs, cc, now) == []  # driver input: no tap, and this approach's tap is not spent
+  cs.steeringPressed = False
   sends = a.control_sends(cs, cc, now)
   assert len(sends) == 1 and sends[0].dat[2] & 15 == 6
   a.observe_can([(now + 100_000_000, [(0x249, next(idles), 1)])])

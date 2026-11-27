@@ -81,6 +81,26 @@ def test_mux4_near_side_blocks_only_lane_change_start_and_shows_reason():
   assert state.laneChangeRightAllowed
 
 
+def test_ch_gps_hud_decodes_only_fresh_valid_bus_one_frames():
+  adapter = make_adapter()
+  state = messaging.new_message('carStateSP').carStateSP
+  position = (37_123_456 | ((-122_456_789 & ((1 << 29) - 1)) << 28) | 12 << 57).to_bytes(8, "little")
+  motion = (7 | 11_520 << 8 | 9_216 << 24).to_bytes(8, "little")
+
+  def read(now, *frames):
+    adapter.observe_can([(now, list(frames))])
+    adapter.publish_state(state, now)
+    return hud.ch_debug_lines(state.teslaLaneGate)[-1]
+
+  assert read(BASE, (0x309, position, 2), (0x2F8, motion[:7], 1)) == 'CH GPS 0x309=-- 0x2F8=--'
+  assert read(BASE, (0x309, position, 1), (0x2F8, motion, 1)) == (
+    'CH GPS 0x309=37.123456,-122.456789 ±2.4 m 0x2F8=36.0 km/h 90° HDOP 0.7')
+  assert read(BASE + 1_501 * MS, (0x2F8, motion, 1)) == 'CH GPS 0x309=-- 0x2F8=36.0 km/h 90° HDOP 0.7'
+  invalid_position = (int.from_bytes(position, "little") | 127 << 57).to_bytes(8, "little")
+  invalid_motion = (int.from_bytes(motion, "little") | 1 << 53).to_bytes(8, "little")
+  assert read(BASE + 1_502 * MS, (0x309, invalid_position, 1), (0x2F8, invalid_motion, 1)) == 'CH GPS 0x309=-- 0x2F8=--'
+
+
 def test_ignored_reason_is_visible_and_font_does_not_shrink():
   state = messaging.new_message('carStateSP').carStateSP
   state.laneChangeLeftIgnoredReasons = ['0x399 lane change status=13: Waiting for left-front obstacle to clear']
@@ -207,7 +227,7 @@ def test_ch_debug_lines_and_overlay():
 
   # Third line: read-only diagnostics; stale or NO_TARGET values show as --.
   lines = hud.ch_debug_lines(gate)
-  assert len(lines) == 3 and lines[2] == '0x5D9 L=-- R=-- m0=-- 0x24A plan=-- off=-- 0x247 alc=-- rep=-- 0x389 off=--', lines
+  assert len(lines) == 4 and lines[2] == '0x5D9 L=-- R=-- m0=-- 0x24A plan=-- off=-- 0x247 alc=-- rep=-- 0x389 off=--', lines
   gate.carLogMux4Fresh = gate.carLogMux0Fresh = gate.visualDebugFresh = gate.status2Fresh = gate.laneStatusFresh = True
   gate.leftLaneTargetDx, gate.rightLaneTargetDx = 1.25, 0.0
   gate.carLogAlcState, gate.carLogAlcAbortReason = 6, 0

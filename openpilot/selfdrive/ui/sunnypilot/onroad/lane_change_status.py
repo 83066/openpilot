@@ -53,6 +53,8 @@ def ch_debug_lines(gate):
   def shown(fresh, text):
     return text if fresh else "--"
 
+  gps_position = shown(gate.gpsPositionValid, f"{gate.gpsLatitude:.6f},{gate.gpsLongitude:.6f} ±{gate.gpsAccuracyM:.1f} m")
+  gps_motion = shown(gate.gpsMotionValid, f"{gate.gpsSpeedKph:.1f} km/h {gate.gpsHeadingDeg:.0f}° HDOP {gate.gpsHdop:.1f}")
   return [
     f"CH CAN 0x24A={direction(gate.turnIntent)} ({age(gate.turnIntentFresh)}) armed={'yes' if gate.turnArmed else 'no'} " +
     f"pending={direction(gate.turnPending)} TX={'on' if gate.turnSignalEnabled else 'off'}",
@@ -64,6 +66,7 @@ def ch_debug_lines(gate):
     f"0x24A plan={shown(gate.visualDebugFresh, gate.plannerState)} off={shown(gate.visualDebugFresh, gate.offsetSide)} " +
     f"0x247 alc={shown(gate.laneStatusFresh, gate.alcInternalState)} rep={shown(gate.laneStatusFresh, gate.behaviorReport)} " +
     f"0x389 off={shown(gate.status2Fresh, f'{gate.ppOffsetDesiredM:+.2f}m')}",
+    f"CH GPS 0x309={gps_position} 0x2F8={gps_motion}",
   ]
 
 

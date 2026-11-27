@@ -14,9 +14,12 @@ CH_FRESH_NS = 750_000_000
 CAR_LOG_FRESH_NS = 2_500_000_000  # 0x5D9 cycles 5 muxes at ~5 Hz, so each mux repeats at only ~1 Hz
 LANE_ADDRESS, AUTO_LANE_ADDRESS = 0x247, 0x399
 VISUAL_DEBUG_ADDRESS, CAR_LOG_ADDRESS, STATUS2_ADDRESS = 0x24A, 0x5D9, 0x389
+GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS = 0x309, 0x2F8
 # Other 0x5D9 muxes are valid frames that are not decoded.
-DIAGNOSTIC_KEYS = (LANE_ADDRESS, VISUAL_DEBUG_ADDRESS, STATUS2_ADDRESS, (CAR_LOG_ADDRESS, 0), (CAR_LOG_ADDRESS, 4))
+DIAGNOSTIC_KEYS = (LANE_ADDRESS, VISUAL_DEBUG_ADDRESS, STATUS2_ADDRESS, (CAR_LOG_ADDRESS, 0), (CAR_LOG_ADDRESS, 4),
+                   GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS)
 NAV_STATE_FRESH_NS = 500_000_000
+GPS_FRESH_NS = 1_500_000_000
 NEAR_SIDE_TARGET_NS = 1_500_000_000
 NEAR_SIDE_MIN_M, NEAR_SIDE_MAX_M = 1, 8
 
@@ -259,3 +262,19 @@ class TeslaChLaneGate:
     gate.carLogAlcState = ((alc or 0) >> 15) & 0x7
     status2, gate.status2Fresh = self._diagnostic(STATUS2_ADDRESS, now_ns)
     gate.ppOffsetDesiredM = (((status2 >> 40) & 0xFF) - 128) * 0.01 if status2 is not None else 0.0  # raw 128 = no offset
+
+    position, position_fresh = self._diagnostic(GPS_POSITION_ADDRESS, now_ns, GPS_FRESH_NS)
+    position = position or 0
+    lat_raw, lon_raw, accuracy_raw = position & 0xFFFFFFF, (position >> 28) & 0x1FFFFFFF, position >> 57
+    gate.gpsLatitude = (lat_raw - 2 * (lat_raw & (1 << 27))) * 1e-6
+    gate.gpsLongitude = (lon_raw - 2 * (lon_raw & (1 << 28))) * 1e-6
+    gate.gpsAccuracyM = accuracy_raw * 0.2
+    gate.gpsPositionValid = (position_fresh and accuracy_raw != 127 and bool(lat_raw or lon_raw)
+                             and abs(gate.gpsLatitude) <= 90 and abs(gate.gpsLongitude) <= 180)
+
+    motion, motion_fresh = self._diagnostic(GPS_MOTION_ADDRESS, now_ns, GPS_FRESH_NS)
+    motion = motion or 0
+    gate.gpsHeadingDeg = ((motion >> 8) & 0xFFFF) / 128
+    gate.gpsSpeedKph = ((motion >> 24) & 0xFFFF) / 256
+    gate.gpsHdop = (motion & 0xFF) * 0.1
+    gate.gpsMotionValid = motion_fresh and not ((motion >> 53) & 3) and gate.gpsHeadingDeg < 360

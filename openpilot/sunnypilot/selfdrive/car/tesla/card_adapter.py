@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import TeslaChLaneGate
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import TeslaChLaneGate, GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import TurnSignalArbiter
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, decode_intent
 
@@ -32,7 +32,7 @@ CONTEXT_SERVICES = ("selfdriveStateSP", "modelV2", "modelDataV2SP", "navStateSP"
 CH_BUS = 1
 CH_DLC = 8
 CH_INTENT_ADDRESS = 0x24A
-CH_ADDRESSES = (CH_INTENT_ADDRESS, 0x247, 0x399, 0x5D9, 0x389)
+CH_ADDRESSES = (CH_INTENT_ADDRESS, 0x247, 0x399, 0x5D9, 0x389, GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS)
 DIRECTION_CODES = {"none": 0, "left": 1, "right": 2}
 
 

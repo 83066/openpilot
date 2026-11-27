@@ -536,6 +536,14 @@ struct TeslaLaneGate {
   status2Fresh @27 :Bool;  # 0x389 within 750 ms
   nearSideTargetLeft @28 :Bool;
   nearSideTargetRight @29 :Bool;
+  gpsPositionValid @30 :Bool;
+  gpsLatitude @31 :Float64;
+  gpsLongitude @32 :Float64;
+  gpsAccuracyM @33 :Float32;
+  gpsMotionValid @34 :Bool;
+  gpsHeadingDeg @35 :Float32;
+  gpsSpeedKph @36 :Float32;
+  gpsHdop @37 :Float32;
 }
 
 struct TeslaRoadContext {

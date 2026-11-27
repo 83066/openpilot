@@ -22,11 +22,19 @@ PROC_TCP_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm-
 
 
 def proc_tcp(tmp_path, *rows):
+  trusted = tmp_path / "trusted" / "bigmodeld"
+  imposter = tmp_path / "evil" / "bigmodeld"
+  for binary in (trusted, imposter):
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_text("")
   proc = tmp_path / "proc"
-  for pid, comm, inode in (("101", "bigmodeld", "1001"), ("202", "otherd", "2002")):
+  for pid, exe, inode in (("101", trusted, "1001"), ("202", imposter, "2002")):
     fd_dir = proc / pid / "fd"
     fd_dir.mkdir(parents=True, exist_ok=True)
-    (proc / pid / "comm").write_text(f"{comm}\n")
+    (proc / pid / "comm").write_text("bigmodeld\n")
+    exe_link = proc / pid / "exe"
+    if not exe_link.exists() and not exe_link.is_symlink():
+      exe_link.symlink_to(exe)
     link = fd_dir / "3"
     if not link.exists() and not link.is_symlink():
       link.symlink_to(f"socket:[{inode}]")
@@ -37,28 +45,28 @@ def proc_tcp(tmp_path, *rows):
     inode = row[2] if len(row) > 2 else "1001"
     lines.append(f"   {i}: 0100007F:9C40 {rem} {st} 00000000:00000000 00:00000000 00000000  0 0 {inode}\n")
   path.write_text(PROC_TCP_HEADER + "".join(lines))
-  return str(path), str(proc)
+  return str(path), str(proc), str(trusted)
 
 
 def test_is_bgm1_peer_parses_established_ipv4_remote(tmp_path):
-  path, proc = proc_tcp(tmp_path,
-                        ("1401A8C0:1B9E", "01", "1001"),   # 192.168.1.20:7070 ESTABLISHED (bigmodeld)
-                        ("1501A8C0:1B9E", "0A", "1001"),   # 192.168.1.21:7070 LISTEN
-                        ("1601A8C0:1F90", "01", "1001"),   # 192.168.1.22:8080 ESTABLISHED
-                        ("1801A8C0:1B9E", "01", "2002"),   # 192.168.1.24:7070 ESTABLISHED (unrelated process)
-                        ("garbage", "01", "1001"))
-  assert is_bgm1_peer("192.168.1.20", path, proc)
-  assert not is_bgm1_peer("192.168.1.21", path, proc)
-  assert not is_bgm1_peer("192.168.1.22", path, proc)
-  assert not is_bgm1_peer("192.168.1.24", path, proc)  # unrelated LAN peer on port 7070 rejected
-  assert not is_bgm1_peer("10.0.0.1", path, proc)
+  path, proc, exe = proc_tcp(tmp_path,
+                             ("1401A8C0:1B9E", "01", "1001"),   # 192.168.1.20:7070 ESTABLISHED (trusted bigmodeld)
+                             ("1501A8C0:1B9E", "0A", "1001"),   # 192.168.1.21:7070 LISTEN
+                             ("1601A8C0:1F90", "01", "1001"),   # 192.168.1.22:8080 ESTABLISHED
+                             ("1801A8C0:1B9E", "01", "2002"),   # 192.168.1.24:7070 ESTABLISHED (renamed imposter)
+                             ("garbage", "01", "1001"))
+  assert is_bgm1_peer("192.168.1.20", path, proc, exe)
+  assert not is_bgm1_peer("192.168.1.21", path, proc, exe)
+  assert not is_bgm1_peer("192.168.1.22", path, proc, exe)
+  assert not is_bgm1_peer("192.168.1.24", path, proc, exe)  # imposter named bigmodeld rejected
+  assert not is_bgm1_peer("10.0.0.1", path, proc, exe)
 
 
 def test_is_bgm1_peer_without_procfs(tmp_path):
-  _, proc = proc_tcp(tmp_path)
-  assert not is_bgm1_peer("192.168.1.20", str(tmp_path / "missing"), proc)
+  _, proc, exe = proc_tcp(tmp_path)
+  assert not is_bgm1_peer("192.168.1.20", str(tmp_path / "missing"), proc, exe)
   (tmp_path / "short").write_text(PROC_TCP_HEADER + "   0: truncated\n")
-  assert not is_bgm1_peer("192.168.1.20", str(tmp_path / "short"), proc)
+  assert not is_bgm1_peer("192.168.1.20", str(tmp_path / "short"), proc, exe)
 
 
 def test_telemetry_adoption_math():
@@ -248,16 +256,17 @@ def test_sample_loop_ingests_only_valid_car_state_gps(monkeypatch):
 
 
 def test_is_gps_authorized(tmp_path):
-  path, proc = proc_tcp(tmp_path, ("1401A8C0:1B9E", "01", "1001"), ("1501A8C0:1B9E", "06", "1001"),
-                        ("1801A8C0:1B9E", "01", "2002"))
-  assert is_gps_authorized("192.168.1.20", path, proc_root=proc)  # bigmodeld BGM1 peer
-  assert not is_gps_authorized("192.168.1.21", path, proc_root=proc)  # TIME_WAIT: not an active peer
-  assert not is_gps_authorized("192.168.1.24", path, proc_root=proc)  # unrelated LAN peer on port 7070
-  assert not is_gps_authorized("192.168.1.99", path, proc_root=proc)
-  assert is_gps_authorized("192.168.1.99", path, configured_host="192.168.1.99", proc_root=proc)
-  assert not is_gps_authorized("192.168.1.99", path, configured_host="192.168.1.98", proc_root=proc)
-  assert is_gps_authorized("127.0.0.1", path, proc_root=proc) and is_gps_authorized("::1", path, proc_root=proc)
-  assert not is_gps_authorized("not-an-ip", path, configured_host="not-an-ip", proc_root=proc)
+  path, proc, exe = proc_tcp(tmp_path, ("1401A8C0:1B9E", "01", "1001"), ("1501A8C0:1B9E", "06", "1001"),
+                             ("1801A8C0:1B9E", "01", "2002"))
+  assert is_gps_authorized("192.168.1.20", path, proc_root=proc, bigmodeld_exe=exe)  # trusted bigmodeld BGM1 peer
+  assert not is_gps_authorized("192.168.1.21", path, proc_root=proc, bigmodeld_exe=exe)  # TIME_WAIT: not an active peer
+  assert not is_gps_authorized("192.168.1.24", path, proc_root=proc, bigmodeld_exe=exe)  # imposter named bigmodeld
+  assert not is_gps_authorized("192.168.1.99", path, proc_root=proc, bigmodeld_exe=exe)
+  assert is_gps_authorized("192.168.1.99", path, configured_host="192.168.1.99", proc_root=proc, bigmodeld_exe=exe)
+  assert not is_gps_authorized("192.168.1.99", path, configured_host="192.168.1.98", proc_root=proc, bigmodeld_exe=exe)
+  assert is_gps_authorized("127.0.0.1", path, proc_root=proc, bigmodeld_exe=exe)
+  assert is_gps_authorized("::1", path, proc_root=proc, bigmodeld_exe=exe)
+  assert not is_gps_authorized("not-an-ip", path, configured_host="not-an-ip", proc_root=proc, bigmodeld_exe=exe)
 
 
 @pytest.mark.parametrize("path", ["/gps", "/gps/stream"])

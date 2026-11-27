@@ -12,6 +12,12 @@ def driver_input(cs) -> bool:
   return bool(cs.steeringPressed or cs.gasPressed or cs.brakePressed)
 
 
+def raw_blindspot_warn(gate, direction: int) -> bool:
+  if gate is None:
+    return False
+  return bool(getattr(gate, "blindSpotWarnLeft" if direction == LEFT else "blindSpotWarnRight", False))
+
+
 class TurnSignalArbiter:
   def __init__(self, sm, prefer_log_time: bool = False):
     self.sm = sm
@@ -134,7 +140,8 @@ class TurnSignalArbiter:
           nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)):
       # Navigation turn signal (xpilot): below lane-change speed, no lateral/model gates; panda still needs engagement.
       turn = self.nav_turn_signal.update(self.sm['navStateSP'], cs.vEgo, cs.leftBlinker or cs.rightBlinker, ch_conflict)
-      if turn and not (cs.leftBlindspot if turn == LEFT else cs.rightBlindspot) and ch_available(turn, now_ns):
+      if (turn and not (cs.leftBlindspot if turn == LEFT else cs.rightBlindspot) and
+          not raw_blindspot_warn(gate, turn) and ch_available(turn, now_ns)):
         self._start_nav(turn, now_ns, True)
 
     if self.nav_own_until:
@@ -150,7 +157,8 @@ class TurnSignalArbiter:
     if self.nav_turn:
       nav_left = self.nav_turn == LEFT
       if self.nav_turn_signal_pulse:
-        nav_obstructed = (cs.leftBlindspot if nav_left else cs.rightBlindspot) or not ch_available(self.nav_turn, now_ns)
+        nav_obstructed = ((cs.leftBlindspot if nav_left else cs.rightBlindspot) or
+                          raw_blindspot_warn(gate, self.nav_turn) or not ch_available(self.nav_turn, now_ns))
         cancel = not self.nav_enabled or not car_control.enabled or driver_input(cs) or nav_obstructed
       else:
         nav_obstructed = not ch_available(self.nav_turn, now_ns)

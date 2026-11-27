@@ -310,7 +310,9 @@ class TeslaChLaneGate:
                            autoLaneStatus=self.auto_lane_status, leftLaneExists=False, rightLaneExists=False, virtualLaneWidth=0.0,
                            virtualLaneViewRange=0, virtualLaneC0=0.0, leftLineUsage=0, rightLineUsage=0, leftFork=0, rightFork=0,
                            blindSpotClearLeft=blindspot_clear(raw_left, cs_blindspot_levels[0]),
-                           blindSpotClearRight=blindspot_clear(raw_right, cs_blindspot_levels[1]))
+                           blindSpotClearRight=blindspot_clear(raw_right, cs_blindspot_levels[1]),
+                           blindSpotWarnLeft=(raw_left in (1, 2) or cs_blindspot_levels[0] in (1, 2)),
+                           blindSpotWarnRight=(raw_right in (1, 2) or cs_blindspot_levels[1] in (1, 2)))
     self._publish_diagnostics(gate, now_ns)
     return gate
 

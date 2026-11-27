@@ -14,8 +14,8 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.params import Params
 from openpilot.common.version import get_version
-from openpilot.sunnypilot.system.ch_gps_xlink import (ChGpsBridge, XlinkCompanionGpsPusher, companion_peer,
-                                                      companion_token, configured_host, find_bgm1_peers)
+from openpilot.sunnypilot.system.ch_gps_xlink import (DEFAULT_BIGMODELD_EXE, ChGpsBridge, XlinkCompanionGpsPusher,
+                                                      companion_peer, companion_token, configured_host, find_bgm1_peers)
 
 HTTP_PORT = 8088
 WINDOW_S = 10         # adoption window
@@ -23,20 +23,21 @@ FRESH_S = 1.5         # a sample older than this (at receive, or vs the newest s
 SSE_KEEPALIVE_S = 10.0
 
 
-def is_bgm1_peer(ip: str, proc_tcp_path: str = '/proc/net/tcp', proc_root: str = '/proc') -> bool:
+def is_bgm1_peer(ip: str, proc_tcp_path: str = '/proc/net/tcp', proc_root: str = '/proc',
+                 bigmodeld_exe: str = DEFAULT_BIGMODELD_EXE) -> bool:
   """True when bigmodeld has an ESTABLISHED IPv4 connection to ip:BGM1_PORT (bigmodeld -> phone)."""
-  return ip in find_bgm1_peers(proc_tcp_path, proc_root)
+  return ip in find_bgm1_peers(proc_tcp_path, proc_root, bigmodeld_exe)
 
 
 def is_gps_authorized(client_ip: str, proc_tcp_path: str = '/proc/net/tcp', configured_host: str | None = None,
-                      proc_root: str = '/proc') -> bool:
+                      proc_root: str = '/proc', bigmodeld_exe: str = DEFAULT_BIGMODELD_EXE) -> bool:
   """GPS is only for the phone: an active bigmodeld BGM1 peer, the configured BigmodelServerHost, or loopback for on-device tests."""
   try:
     if ipaddress.ip_address(client_ip).is_loopback:
       return True
   except ValueError:
     return False
-  return client_ip == configured_host or is_bgm1_peer(client_ip, proc_tcp_path, proc_root)
+  return client_ip == configured_host or is_bgm1_peer(client_ip, proc_tcp_path, proc_root, bigmodeld_exe)
 
 
 class SampleBuffer:

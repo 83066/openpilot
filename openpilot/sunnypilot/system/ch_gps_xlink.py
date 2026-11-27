@@ -45,9 +45,13 @@ def boottime_ns() -> int:
   return time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
 
 
-def bigmodeld_socket_inodes(proc_root: str = "/proc") -> set[str]:
-  """Socket inodes owned by a running bigmodeld process, so unrelated *:7070 sockets never match."""
+DEFAULT_BIGMODELD_EXE = str((Path(__file__).resolve().parents[2] / "selfdrive/bigmodeld/bigmodeld").resolve())
+
+
+def bigmodeld_socket_inodes(proc_root: str = "/proc", bigmodeld_exe: str = DEFAULT_BIGMODELD_EXE) -> set[str]:
+  """Socket inodes owned by the trusted bigmodeld binary, so renamed/unrelated executables never qualify."""
   inodes: set[str] = set()
+  expected_exe = os.path.realpath(bigmodeld_exe)
   try:
     entries = list(Path(proc_root).iterdir())
   except OSError:
@@ -56,16 +60,11 @@ def bigmodeld_socket_inodes(proc_root: str = "/proc") -> set[str]:
     if not entry.name.isdigit():
       continue
     try:
-      comm = (entry / "comm").read_text().strip()
+      exe_target = os.readlink(entry / "exe")
     except OSError:
       continue
-    if comm != "bigmodeld":
-      try:
-        argv0 = (entry / "cmdline").read_bytes().split(b"\x00", 1)[0].decode(errors="ignore")
-      except OSError:
-        continue
-      if Path(argv0).name != "bigmodeld":
-        continue
+    if os.path.realpath(exe_target) != expected_exe:
+      continue
     try:
       fds = list((entry / "fd").iterdir())
     except OSError:
@@ -80,9 +79,10 @@ def bigmodeld_socket_inodes(proc_root: str = "/proc") -> set[str]:
   return inodes
 
 
-def find_bgm1_peers(proc_tcp_path: str = "/proc/net/tcp", proc_root: str = "/proc") -> list[str]:
+def find_bgm1_peers(proc_tcp_path: str = "/proc/net/tcp", proc_root: str = "/proc",
+                    bigmodeld_exe: str = DEFAULT_BIGMODELD_EXE) -> list[str]:
   """IPv4 addresses bigmodeld has an ESTABLISHED connection to on BGM1_PORT (bigmodeld -> phone), in table order."""
-  inodes = bigmodeld_socket_inodes(proc_root)
+  inodes = bigmodeld_socket_inodes(proc_root, bigmodeld_exe)
   if not inodes:
     return []
   try:
@@ -333,9 +333,10 @@ def configured_host(params=None) -> str | None:
   return host if host and host != "auto" else None
 
 
-def companion_peer(params=None, proc_tcp_path: str = "/proc/net/tcp", proc_root: str = "/proc") -> str | None:
+def companion_peer(params=None, proc_tcp_path: str = "/proc/net/tcp", proc_root: str = "/proc",
+                   bigmodeld_exe: str = DEFAULT_BIGMODELD_EXE) -> str | None:
   """The phone: bigmodeld's established BGM1 peer, else a manual BigmodelServerHost IP."""
-  peers = find_bgm1_peers(proc_tcp_path, proc_root)
+  peers = find_bgm1_peers(proc_tcp_path, proc_root, bigmodeld_exe)
   return peers[0] if peers else configured_host(params)
 
 

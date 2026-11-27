@@ -308,6 +308,7 @@ class TestTurnSignalPriority(TestCase):
     for name, obstruct in (
       ("0x247 BLOCKED_LEFT", lambda now: setattr(self.adapter.lane_gate, "lane_status", 29) or setattr(self.adapter.lane_gate, "lane_status_ns", now)),
       ("leftBlindspot", lambda _now: setattr(self.cs, "leftBlindspot", True)),
+      ("0x399 raw left warning", lambda now: self.adapter.observe_can([(now, [auto_frame(8, blindspot=(1, 0))])])),
     ):
       with self.subTest(name=name):
         self.setUp()
@@ -319,3 +320,10 @@ class TestTurnSignalPriority(TestCase):
         obstruct(now)
         self.assertEqual(self.send(now), [])
         self.assertEqual((self.arbiter.nav_turn, self.arbiter.nav_owned, self.arbiter.nav_owned_dir), (0, False, 0))
+
+    # Raw 0x399 warning also blocks starting the nav turn even when cs.leftBlindspot is False.
+    self.setUp()
+    self.nav_turn_left(BASE, BASE / 1e9)
+    self.adapter.observe_can([(BASE, [auto_frame(8, blindspot=(2, 0))])])
+    self.assertEqual(self.send(), [])
+    self.assertFalse(self.arbiter.nav_owned)

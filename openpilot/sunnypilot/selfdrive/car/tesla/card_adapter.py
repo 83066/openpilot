@@ -194,7 +194,7 @@ class TeslaCardAdapter:
     right_level = int(cs_levels[1] if cs_levels[1] is not None else 2 if getattr(car_state, "rightBlindspot", False) else 0)
     self.ambient.update_blindspot(left_level, right_level, self._night_mode(now_nanos), now_nanos)
     sends = self.ambient.take_can_sends(now_nanos)
-    gate = self.lane_gate.snapshot(now_nanos, cs_levels) if self.turn_signals.auto_overtake.enabled else None
+    gate = self.lane_gate.snapshot(now_nanos, cs_levels)
     return sends + self.turn_signals.update(car_state, car_control, now_nanos, self.lane_gate.ch_available, sm_now_ns, gate)
 
   def _apply_pending_config(self) -> None:

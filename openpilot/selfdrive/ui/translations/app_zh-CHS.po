@@ -1560,8 +1560,8 @@ msgid "Auto (mDNS)"
 msgstr "自动 (mDNS)"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
-msgid "Auto (2 Mbps)"
-msgstr "自动 (2 Mbps)"
+msgid "Auto (2 Mbps ×2)"
+msgstr "自动 (2 Mbps ×2)"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
 msgid "Phone NPU Status"
@@ -1584,8 +1584,8 @@ msgid "Phone IP address or hostname. Leave empty for automatic discovery on Wi-F
 msgstr "手机的 IP 地址或主机名。留空则在 Wi-Fi 上自动发现。"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
-msgid "Video bitrate sent to the phone. Higher is sharper but needs a stronger Wi-Fi link."
-msgstr "发送给手机的视频码率。越高越清晰，但需要更好的 Wi-Fi 连接。"
+msgid "Per-camera HEVC bitrate (road + wide, total is 2x). Default 2 Mbps per camera (~4 Mbps total). Higher needs stronger Wi-Fi or USB tethering."
+msgstr "单路相机 HEVC 编码码率（主摄+广角共两路，总码率 ×2）。默认每路 2 Mbps（合计约 4 Mbps），更高码率需要更稳的 Wi-Fi 或 USB 共享网络。"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
 msgid "CH CAN Frames (Bus 1)"

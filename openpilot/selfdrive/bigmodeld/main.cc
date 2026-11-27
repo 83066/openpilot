@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/ip.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -180,6 +181,23 @@ class TcpSocket : public UplinkSocket {
     }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#ifdef IPTOS_LOWDELAY
+    int tos = IPTOS_LOWDELAY;
+    setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+#endif
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+#ifdef TCP_KEEPIDLE
+    int idle = 5;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+#endif
+#ifdef TCP_KEEPINTVL
+    int intvl = 2;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+#endif
+#ifdef TCP_KEEPCNT
+    int cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#endif
     fd_ = fd;
     return true;
   }
@@ -189,7 +207,9 @@ class TcpSocket : public UplinkSocket {
     if (fd_ < 0) return -1;
     ssize_t n = ::send(fd_, data, len, MSG_NOSIGNAL);
     if (n > 0) return (int)n;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    const int err = errno;
+    if (n < 0 && (err == EAGAIN || err == EWOULDBLOCK)) return 0;
+    LOGE("bigmodeld: socket send 失败 errno=%d (%s)", err, std::strerror(err));
     return -1;
   }
 
@@ -198,8 +218,13 @@ class TcpSocket : public UplinkSocket {
     if (fd_ < 0) return -1;
     ssize_t n = ::recv(fd_, data, len, 0);
     if (n > 0) return (int)n;
-    if (n == 0) return -1;  // EOF = 断连
-    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    if (n == 0) {
+      LOGW("bigmodeld: socket recv EOF（对端关闭连接）");
+      return -1;  // EOF = 断连
+    }
+    const int err = errno;
+    if (err == EAGAIN || err == EWOULDBLOCK) return 0;
+    LOGE("bigmodeld: socket recv 失败 errno=%d (%s)", err, std::strerror(err));
     return -1;
   }
 
@@ -749,7 +774,8 @@ class Bigmodeld {
         link_mark_connecting();
         break;
       case UplinkEvent::kStall:
-        LOGE("bigmodeld: 假死（≥200 ms 无进展）截断重连 frame_idx=%u", u32(e.frame_idx));
+        LOGE("bigmodeld: 假死（≥%llu ms 无进展）截断重连 frame_idx=%u",
+             (unsigned long long)UplinkSenderConfig{}.stall_ms, u32(e.frame_idx));
         link_mark_connecting();
         break;
       case UplinkEvent::kLinkLost:

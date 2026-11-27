@@ -19,8 +19,8 @@ LINK_STATES = {
   "lost": tr_noop("Link Lost"),
   "version_mismatch": tr_noop("Version Mismatch"),
 }
-# BigmodelEncoderBitrate: empty = bigmodeld default (2 Mbps), else integer bps.
-BITRATE_PRESETS = ("", "1000000", "2000000", "3000000", "4000000")
+# BigmodelEncoderBitrate: empty = bigmodeld default (2 Mbps per camera, road + wide = ~4 Mbps total), else integer bps per camera.
+BITRATE_PRESETS = ("", "1000000", "2000000", "3000000", "4000000", "6000000", "8000000")
 _HOST_RE = re.compile(r"[A-Za-z0-9.\-]{1,253}")
 _HOST_DESCRIPTION = tr_noop("Phone IP address or hostname. Leave empty for automatic discovery on Wi-Fi.")
 
@@ -43,9 +43,9 @@ def valid_host(text: str) -> bool:
 def bitrate_label(value: str | None) -> str:
   value = (value or "").strip()
   if value == "":
-    return tr("Auto (2 Mbps)")
+    return tr("Auto (2 Mbps ×2)")
   try:
-    return f"{int(value) / 1e6:g} Mbps"
+    return f"{int(value) / 1e6:g} Mbps ×2"
   except ValueError:
     return value
 
@@ -67,7 +67,7 @@ class PhoneNpuItems:
                                callback=self._edit_host)
     self.bitrate = button_item_sp(lambda: tr("Phone NPU Bitrate"),
                                   lambda: bitrate_label(self._get_param("BigmodelEncoderBitrate")),
-                                  lambda: tr("Video bitrate sent to the phone. Higher is sharper but needs a stronger Wi-Fi link."),
+                                  lambda: tr("Per-camera HEVC bitrate (road + wide, total is 2x). Default 2 Mbps per camera (~4 Mbps total). Higher needs stronger Wi-Fi or USB tethering."),
                                   callback=self._cycle_bitrate)
     self.items = [self.status, self.host, self.bitrate]
     for item in self.items:

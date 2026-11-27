@@ -649,6 +649,7 @@ class WifiManager:
           'ssid': ('ay', ssid.encode("utf-8")),
           'hidden': ('b', hidden),
           'mode': ('s', 'infrastructure'),
+          'powersave': ('u', 2),  # NM_SETTING_WIRELESS_POWERSAVE_DISABLE
         },
         'ipv4': {
           'method': ('s', 'auto'),

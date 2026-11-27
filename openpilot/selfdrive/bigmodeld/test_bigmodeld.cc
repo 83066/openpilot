@@ -394,7 +394,7 @@ static void test_sender_queue_overwrite() {
   CHECK(sent0 && sent3);
 }
 
-// 假死（≥200 ms 无进展）：上报 kStall，写得动就发完在途帧再重连
+// 假死（≥600 ms 无进展）：上报 kStall，写得动就发完在途帧再重连
 static void test_sender_stall_finish() {
   FakeSock sock;
   uint64_t now = 0;
@@ -418,8 +418,8 @@ static void test_sender_stall_finish() {
   s.step();
   CHECK(evs.empty());
 
-  now += 199;
-  s.step();  // 未到阈值
+  now += 599;
+  s.step();  // 未到阈值（容忍短时 Wi-Fi 扫描抖动，不误斩连接）
   CHECK(evs.empty());
 
   now += 1;
@@ -449,7 +449,7 @@ static void test_sender_stall_truncate() {
   const uint8_t p[2] = {1, 2};
   open_head(s, 1, 0, p, sizeof p, p, sizeof p);
   s.step();
-  now += 200;
+  now += 600;
   s.step();  // kStall → 截断 → 重连（sock 仍 block）
   CHECK(evs.size() == 1 && evs[0].ev == UplinkEvent::kStall);
 

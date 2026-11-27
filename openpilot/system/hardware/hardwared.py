@@ -432,6 +432,8 @@ def hardware_thread(end_event, hw_queue) -> None:
     should_pwrsave = not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
     if should_pwrsave != pwrsave or (count == 0):
       HARDWARE.set_power_save(should_pwrsave)
+    elif not should_pwrsave:
+      HARDWARE.ensure_wifi_power_save(False)
     pwrsave = should_pwrsave
 
     if should_start:

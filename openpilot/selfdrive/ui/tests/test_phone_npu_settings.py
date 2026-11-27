@@ -27,13 +27,15 @@ def test_host_validation_and_label():
 
 
 def test_bitrate_presets():
-  assert [npu.bitrate_label(v) for v in npu.BITRATE_PRESETS] == ["Auto (2 Mbps)", "1 Mbps", "2 Mbps", "3 Mbps", "4 Mbps"]
-  assert npu.bitrate_label("2500000") == "2.5 Mbps"
+  assert [npu.bitrate_label(v) for v in npu.BITRATE_PRESETS] == [
+    "Auto (2 Mbps ×2)", "1 Mbps ×2", "2 Mbps ×2", "3 Mbps ×2", "4 Mbps ×2", "6 Mbps ×2", "8 Mbps ×2"
+  ]
+  assert npu.bitrate_label("2500000") == "2.5 Mbps ×2"
   value, seen = "", []
   for _ in npu.BITRATE_PRESETS:
     value = npu.next_bitrate(value)
     seen.append(value)
-  assert seen == ["1000000", "2000000", "3000000", "4000000", ""]
+  assert seen == ["1000000", "2000000", "3000000", "4000000", "6000000", "8000000", ""]
   assert npu.next_bitrate("1234") == ""
 
 
@@ -47,7 +49,7 @@ def test_items_persist_and_hide_with_chestnut():
       assert "next drive" in items.host.description
       assert items.status.action_item.text == "Connected"
       assert items.host.action_item.text == "Auto (mDNS)"
-      assert items.bitrate.action_item.text == "Auto (2 Mbps)"
+      assert items.bitrate.action_item.text == "Auto (2 Mbps ×2)"
       items._on_host(DialogResult.CONFIRM, " 192.168.1.20 ")
       assert params.get("BigmodelServerHost") == "192.168.1.20"
       assert items.host.action_item.text == "192.168.1.20"
@@ -60,7 +62,7 @@ def test_items_persist_and_hide_with_chestnut():
       assert items.host.action_item.text == "Auto (mDNS)"
       items.bitrate.callback()
       assert params.get("BigmodelEncoderBitrate") == "1000000"
-      assert items.bitrate.action_item.text == "1 Mbps"
+      assert items.bitrate.action_item.text == "1 Mbps ×2"
       params.remove("BigmodelLinkState")
       assert items.status.action_item.text == "Connected"
       clock.return_value = 10.5

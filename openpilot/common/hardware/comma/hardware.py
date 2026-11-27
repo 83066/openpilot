@@ -3,6 +3,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import time
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -15,6 +16,7 @@ from openpilot.common.esim.base import LPABase
 from openpilot.common.hardware.base import HardwareBase, ThermalConfig, ThermalZone
 from openpilot.common.hardware.comma.pins import GPIO
 from openpilot.common.hardware.comma.amplifier import Amplifier
+from openpilot.common.hardware.comma.wifi_powersave import get_wifi_power_save
 
 MODEM_STATE_PATH = "/dev/shm/modem"
 
@@ -335,6 +337,25 @@ class HardwareComma(HardwareBase):
     camera_irqs = ("a5", "cci", "cpas_camnoc", "cpas-cdm", "csid", "ife", "csid-lite", "ife-lite")
     for n in camera_irqs:
       affine_irq(6, n)
+
+    # *** Wi-Fi power save ***
+    self.ensure_wifi_power_save(powersave_enabled)
+
+  def ensure_wifi_power_save(self, powersave_enabled: bool, iface: str = "wlan0") -> None:
+    # NetworkManager may re-enable wlan0 power save when switching profiles (e.g. saved hotspot).
+    # Reading via nl80211 needs no root; only invoke sudo when the kernel state differs.
+    current = get_wifi_power_save(iface)
+    if current is None or current == powersave_enabled:
+      return
+    try:
+      subprocess.run(
+        ["sudo", sys.executable, str(Path(__file__).with_name("wifi_powersave.py")),
+         iface, "on" if powersave_enabled else "off"],
+        capture_output=True,
+        timeout=2,
+      )
+    except Exception:
+      pass
 
   def get_gpu_usage_percent(self):
     try:

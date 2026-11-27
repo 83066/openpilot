@@ -20,7 +20,7 @@
 //   - **连接代号**：submit_* 携带调用方的 conn_epoch（kNewConnection
 //     事件里带出），与本连接代号不符的迟到提交静默丢弃——
 //     重连窗口内旧连接的编码在途输出不得混进新连接（旧 frame_idx 会污染编号）。
-//   - 假死 = 对在途帧 ≥200 ms 无任何进展（socket 写阻塞，或 wide 段迟迟不到）：
+//   - 假死 = 对在途帧 ≥600 ms 无任何进展（socket 写阻塞，或 wide 段迟迟不到）：
 //     尝试发完在途帧（写得动就发完，不撕裂），否则截断，随后重连，上报 kStall。
 //     （wide 段死亡 = 线协议撕裂，只有截断重连一条路。）
 //   - 连接断开/发送失败重连：每次 connect 1 s 超时；连续 3 次失败升级 kLinkLost
@@ -57,7 +57,7 @@ class UplinkSocket {
 
 enum class UplinkEvent {
   kNewConnection,  // 连接建立/重连成功：调用方重置 frame_idx 与 I 帧状态（scheduler.on_connect）
-  kStall,          // 假死（≥200 ms 无进展）：发完在途帧或截断后重连，上报重置
+  kStall,          // 假死（≥600 ms 无进展）：发完在途帧或截断后重连，上报重置
   kLinkLost,       // 连续 3 次重连失败（每次 1 s 超时）升级「连接丢失」
   kDrop,           // 排队旧帧被覆盖丢弃 / 主线上报编码输出缺帧·段长超限（码流断档）
   kStreamGap,      // 编码输出被吞（MetaCache kGapMiss 情形 C）——仅 main.cc 合成，sender 不发
@@ -72,7 +72,7 @@ struct UplinkEventInfo {
 };
 
 struct UplinkSenderConfig {
-  uint64_t stall_ms = 200;         // 假死阈值
+  uint64_t stall_ms = 600;         // 假死阈值（容忍短时 Wi-Fi 扫描/重传抖动，避免误斩连接；modeld 已有 60 ms 本地兜底）
   int connect_timeout_ms = 1000;   // 每次重连超时
   int max_connect_failures = 3;    // 连续失败升级「连接丢失」
   int poll_ms = 2;                 // 未连接的重连间隔 / socket 写阻塞的重试间隔（这两种状态无事件可等）

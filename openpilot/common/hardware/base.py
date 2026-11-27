@@ -139,6 +139,9 @@ class HardwareBase(ABC):
   def set_power_save(self, powersave_enabled):
     pass
 
+  def ensure_wifi_power_save(self, powersave_enabled: bool) -> None:
+    pass
+
   def get_gpu_usage_percent(self):
     return 0
 

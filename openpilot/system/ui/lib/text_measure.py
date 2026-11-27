@@ -1,6 +1,7 @@
 import pyray as rl
 from openpilot.system.ui.lib.application import FONT_SCALE, font_fallback
 
+_CACHE_MAX = 2048  # live telemetry text (e.g. 6-decimal GPS) is new every frame; keep the cache bounded
 _cache: dict[int, rl.Vector2] = {}
 
 
@@ -14,5 +15,7 @@ def measure_text_cached(font: rl.Font, text: str, font_size: int, spacing: float
 
   result = rl.measure_text_ex(font, text, font_size * FONT_SCALE, spacing)  # noqa: TID251
 
+  if len(_cache) >= _CACHE_MAX:
+    _cache.clear()
   _cache[key] = result
   return result

@@ -32,7 +32,7 @@ def controller(direction="left", now=BASE, stalk=None):
 
 class TestChTurnSignals(TestCase):
   def test_decode_intent_bits(self):
-    for raw, direction in ((0, "none"), (1, "none"), (2, "left"), (3, "right")):
+    for raw, direction in ((0, "invalid"), (1, "none"), (2, "left"), (3, "right")):
       for upper in (0x00, 0xFC):
         self.assertEqual(decode_intent(bytes(7) + bytes((upper | raw,))), direction)
 
@@ -59,6 +59,41 @@ class TestChTurnSignals(TestCase):
       self.assertTrue(obj.armed)
       obj.reset()
       self.assertEqual((obj.received_ns, obj.direction, obj.armed), (0, 'none', False))
+
+  def test_invalid_intent_never_arms_and_reversal_while_pending_needs_new_neutral(self):
+    for first, second in (("left", "right"), ("right", "left")):
+      obj = TeslaChTurnSignals(True)
+      obj.observe_intent("invalid", BASE)  # raw 0: unavailable, not the in-lane neutral
+      obj.observe_intent(first, BASE + 10_000_000)
+      self.assertEqual((obj.armed, obj.pending, obj.direction), (False, "none", first))
+      obj.observe_intent("none", BASE + 20_000_000)
+      obj.observe_intent(first, BASE + 30_000_000)
+      self.assertEqual(obj.pending, first)
+      obj.observe_intent("invalid", BASE + 40_000_000)  # invalid while pending cancels and disarms
+      self.assertEqual((obj.armed, obj.pending), (False, "none"))
+      obj.observe_intent("none", BASE + 50_000_000)
+      obj.observe_intent(first, BASE + 60_000_000)
+      obj.observe_intent(second, BASE + 70_000_000)  # reversal while waiting for a fresh 0x249 template
+      self.assertEqual((obj.armed, obj.pending, obj.direction), (False, "none", second))
+      obj.observe_intent(first, BASE + 80_000_000)  # back again without a neutral: still nothing pending
+      self.assertEqual(obj.pending, "none")
+      obj.observe_frame(BASE + 90_000_000, 0x249, stock(), 1)
+      obj.observe_frame(BASE + 90_000_000, 0x311, warning(), 0)
+      self.assertEqual(obj.update(self.cs, True, BASE + 90_000_000), [])
+      obj.observe_intent("none", BASE + 100_000_000)
+      obj.observe_intent(second, BASE + 110_000_000)
+      self.assertEqual((obj.armed, obj.pending), (False, second))
+
+  def test_pulse_survives_concurrent_reset_between_check_and_send(self):
+    obj = controller()
+
+    class ResettingState(SimpleNamespace):
+      @property
+      def leftBlinker(self):
+        obj.reset()  # a reset racing update() after the pending direction was read
+        return False
+    cs = ResettingState(canValid=True, rightBlinker=False)
+    self.assertEqual([p.dat[2] & 15 for p in obj.update(cs, True, BASE)], [6])  # never create_stalk_frame("none")
 
   def setUp(self):
     self.cs = SimpleNamespace(canValid=True, leftBlinker=False, rightBlinker=False,

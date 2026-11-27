@@ -1650,3 +1650,30 @@ msgstr "未回報目標"
 
 msgid "Path offset"
 msgstr "路徑偏移"
+
+msgid "Unavailable: follow mode"
+msgstr "不可用：跟車模式"
+
+msgid "Unavailable: exiting highway"
+msgstr "不可用：正在駛出高速"
+
+msgid "Aborted: poor view range"
+msgstr "已中止：視野範圍不足"
+
+msgid "Aborted: lane change health bad"
+msgstr "已中止：變道系統狀態異常"
+
+msgid "Unavailable: solid lane line"
+msgstr "不可用：實線"
+
+msgid "Left blocked: lane type"
+msgstr "左側受阻：車道類型"
+
+msgid "Right blocked: lane type"
+msgstr "右側受阻：車道類型"
+
+msgid "Waiting for hands on wheel"
+msgstr "等待手握方向盤"
+
+msgid "Aborted: mission plan invalid"
+msgstr "已中止：路線規劃無效"

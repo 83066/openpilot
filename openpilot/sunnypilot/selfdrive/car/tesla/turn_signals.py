@@ -1,7 +1,7 @@
 """Bus 1 CH CAN 0x24A intent to a bounded stalk pulse on C3's VEHICLE bus."""
 from opendbc.car.can_definitions import CanData
 
-INTENT_NAMES = ("none", "none", "left", "right")  # 0x24A data[7] & 3
+INTENT_NAMES = ("invalid", "none", "left", "right")  # 0x24A data[7] & 3: 0 unavailable, 1 in-lane (the only neutral)
 INTENT_FRESH_NS = 2_000_000_000
 STOCK_FRESH_NS = 250_000_000
 WARNING_FRESH_NS = 500_000_000
@@ -117,11 +117,11 @@ class TeslaChTurnSignals:
     if received_ns - self.received_ns > INTENT_FRESH_NS:
       self._disarm()
     self.received_ns, self.direction = received_ns, direction
-    if direction != "none" and self.pulse not in ("none", direction):
-      self._disarm()
     if direction == "none":
       self.armed = True
       self.pending = self.pulse = "none"
+    elif direction == "invalid" or self.pulse not in ("none", direction) or self.pending not in ("none", direction):
+      self._disarm()  # unavailable or reversed: the next request needs a fresh valid neutral
     elif self.armed:
       self.armed = False
       if self.pulse == "none":
@@ -158,10 +158,10 @@ class TeslaChTurnSignals:
       self._disarm()
       return []
     if self.pulse == "none":
-      self.pulse, self.pulse_ns = self.pending, now_ns
+      self.pulse, self.pulse_ns = direction, now_ns
       self.pending = "none"
       self.stalk.last_started_ns = now_ns
     if not stock_fresh or not warning_fresh:
       self._disarm()
       return []
-    return self.stalk.send(self.pulse, now_ns)
+    return self.stalk.send(direction, now_ns)  # local: a concurrent reset() cannot turn it into "none"

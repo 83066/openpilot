@@ -341,21 +341,21 @@ class HardwareComma(HardwareBase):
     # *** Wi-Fi power save ***
     self.ensure_wifi_power_save(powersave_enabled)
 
-  def ensure_wifi_power_save(self, powersave_enabled: bool, iface: str = "wlan0") -> None:
+  def ensure_wifi_power_save(self, powersave_enabled: bool, iface: str = "wlan0") -> bool:
     # NetworkManager may re-enable wlan0 power save when switching profiles (e.g. saved hotspot).
     # Reading via nl80211 needs no root; only invoke sudo when the kernel state differs.
     current = get_wifi_power_save(iface)
     if current is None or current == powersave_enabled:
-      return
+      return True
     try:
-      subprocess.run(
+      return subprocess.run(
         ["sudo", sys.executable, str(Path(__file__).with_name("wifi_powersave.py")),
          iface, "on" if powersave_enabled else "off"],
         capture_output=True,
         timeout=2,
-      )
+      ).returncode == 0
     except Exception:
-      pass
+      return False
 
   def get_gpu_usage_percent(self):
     try:

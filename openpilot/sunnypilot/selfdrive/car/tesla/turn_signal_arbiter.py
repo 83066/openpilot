@@ -1,5 +1,5 @@
 """Single owner of the C3 VEHICLE-bus 0x249 stalk: bus 1 CH 0x24A intent wins over navigation taps."""
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import nav_state_fresh
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import nav_state_fresh, sm_fresh
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, PULSE_NS, StalkFrames, TeslaChTurnSignals
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT, SPACING_NS, TurnSignal
 
@@ -42,8 +42,10 @@ class TurnSignalArbiter:
       return {'left': RIGHT, 'right': LEFT}.get(self.ch.direction, 0)
     return 0
 
-  def update(self, cs, car_control, now_ns: int, ch_available) -> list:
-    """ch_available(direction, now_ns): permissive CH gate (blocks only on fresh explicit CH block)."""
+  def update(self, cs, car_control, now_ns: int, ch_available, sm_now_ns: int | None = None) -> list:
+    """ch_available(direction, now_ns): permissive CH gate (blocks only on fresh explicit CH block).
+    now_ns is the can clock (CH and stalk frames); sm_now_ns the SubMaster clock for model/nav freshness (defaults to now_ns)."""
+    sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
     allowed = (car_control.enabled and car_control.latActive and
                not (cs.steeringPressed or cs.gasPressed or cs.brakePressed))
     ch_sends = self.ch.update(cs, allowed, now_ns)
@@ -58,7 +60,7 @@ class TurnSignalArbiter:
     model = self.sm['modelDataV2SP']
     safe = (self.nav_enabled and cs.canValid and car_control.latActive and
             not (cs.steeringPressed or cs.gasPressed or cs.brakePressed))
-    fresh = self.sm.valid['modelDataV2SP'] and 0 <= now_ns - self.sm.logMonoTime['modelDataV2SP'] <= MODEL_FRESH_NS
+    fresh = sm_fresh(self.sm, 'modelDataV2SP', sm_now_ns, MODEL_FRESH_NS)
     direction = model.navLaneChange if self.sm.updated['modelDataV2SP'] and fresh else 0
     if (safe and direction in (LEFT, RIGHT) and direction != ch_conflict and not self.nav_turn and
         now_ns - self.nav_last_tap >= SPACING_NS and model.navigationActive and model.navigationModel and
@@ -66,7 +68,7 @@ class TurnSignalArbiter:
         ch_available(direction, now_ns)):
       self._start_nav(direction, now_ns, False)
       self.nav_last_tap = now_ns
-    elif (not self.nav_turn and self.nav_enabled and cs.canValid and car_control.enabled and nav_state_fresh(self.sm, now_ns)):
+    elif (not self.nav_turn and self.nav_enabled and cs.canValid and car_control.enabled and nav_state_fresh(self.sm, sm_now_ns)):
       # Navigation turn signal (xpilot): below lane-change speed, no lateral/model gates; panda still needs engagement.
       turn = self.nav_turn_signal.update(self.sm['navStateSP'], cs.vEgo, cs.leftBlinker or cs.rightBlinker, ch_conflict)
       if turn:

@@ -1,16 +1,18 @@
 """Bus 1 CH CAN (0x24A / 0x247 / 0x399 / 0x5D9 / 0x389) -> TeslaCardAdapter -> 0x249 and the lane gate."""
+import time
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from openpilot.cereal import messaging
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
+from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, stock, warning
 
 MS = 1_000_000
-INTENT_RAW = {"none": 0, "left": 2, "right": 3}
+INTENT_RAW = {"invalid": 0, "none": 1, "left": 2, "right": 3}  # 1 = valid in-lane neutral, 0 = unavailable
 LANE_FIELDS = (0x1F << 40) | (0x3F << 50) | (0xF << 12) | (0x7F << 16)
 AUTO_FIELD = 0x1F << 46
 ALL_BITS = (1 << 64) - 1
@@ -228,7 +230,76 @@ class TestChCan(TestCase):
         adapter = make_adapter(ch=not ch_enabled, turn_signal=False,
                                flags=TeslaFlagsSP.CH_TURN_SIGNAL if flag else TeslaFlagsSP.HAS_VEHICLE_BUS)
         adapter.service_params(FakeParams(TeslaChCan=ch))
+        # The params thread only snapshots; live state changes on the next card-thread entry point.
+        self.assertEqual((adapter.lane_gate.enabled, adapter.turn_signals.ch.enabled), (not ch_enabled, False))
+        adapter.observe_can([])
         self.assertEqual((adapter.lane_gate.enabled, adapter.turn_signals.ch.enabled), (ch_enabled, tx_enabled))
+
+  def test_params_thread_never_mutates_live_ch_state(self):
+    adapter = make_adapter()
+    adapter.observe_can([(BASE - 200 * MS, [intent_frame("none"), lane_frame(9), car_log_frame(4, 16)]),
+                         (BASE - 10 * MS, [intent_frame("left")])])
+    adapter.service_params(FakeParams(TeslaChCan=False, TeslaLaneSideCheck=False, TeslaLaneNearSideDistance=5))
+    gate, ch = adapter.lane_gate, adapter.turn_signals.ch
+    self.assertEqual((gate.enabled, gate.lane_status_ns, ch.pending, gate.checks["TeslaLaneSideCheck"],
+                      gate.near_side_distance_raw), (True, BASE - 200 * MS, "left", True, 48))
+    entry_points = {"publish_state": lambda a: a.publish_state(messaging.new_message("carStateSP").carStateSP, BASE),
+                    "control_sends": lambda a: a.control_sends(self.cs, self.cc, BASE),
+                    "observe_can": lambda a: a.observe_can([])}
+    for name, apply in entry_points.items():
+      with self.subTest(entry_point=name):
+        adapter = make_adapter()
+        adapter.observe_can([(BASE - 200 * MS, [intent_frame("none"), lane_frame(9)]), (BASE - 10 * MS, [intent_frame("left")])])
+        adapter.service_params(FakeParams(TeslaChCan=False, TeslaLaneSideCheck=False, TeslaLaneNearSideDistance=5))
+        apply(adapter)
+        gate, ch = adapter.lane_gate, adapter.turn_signals.ch
+        self.assertEqual((gate.enabled, gate.lane_status_ns, ch.pending, gate.checks["TeslaLaneSideCheck"],
+                          gate.near_side_distance_raw), (False, 0, "none", False, 80))
+        gate.enabled = True  # a direct configure stays put: the same snapshot is applied only once
+        adapter.observe_can([])
+        self.assertTrue(gate.enabled)
+
+  def test_invalid_intent_publishes_no_request_and_never_arms(self):
+    adapter = make_adapter()
+    adapter.observe_can([(BASE - 200 * MS, [intent_frame("invalid")]), (BASE - 10 * MS, [intent_frame("left")]),
+                         (BASE, stalk_frames())])
+    self.assertEqual(self.turns(adapter), [])
+    adapter.observe_can([(BASE + 10 * MS, [intent_frame("invalid")])])
+    gate = self.published(adapter, BASE + 10 * MS).teslaLaneGate
+    self.assertEqual((gate.turnIntent, gate.turnIntentFresh, gate.turnArmed, gate.turnPending), (0, True, False, 0))
+
+  def test_can_now_ns_is_the_pandad_can_clock(self):
+    if hasattr(time, "CLOCK_BOOTTIME"):
+      self.assertLess(abs(card_adapter.can_now_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME)), 50 * MS)
+
+  def test_suspend_offset_can_clock_ahead_of_submaster_clock(self):
+    # pandad stamps can with CLOCK_BOOTTIME; after a 10 s suspend it runs 10 s ahead of CLOCK_MONOTONIC (SubMaster).
+    mono = time.monotonic_ns()
+    boot = mono + 10_000 * MS
+    adapter = make_adapter()
+    adapter.observe_can([(boot - 200 * MS, [intent_frame("none")]),
+                         (boot - 10 * MS, [intent_frame("left"), lane_frame(9), auto_frame(0), status2_frame(150)]),
+                         (boot, stalk_frames())])
+    with patch.object(card_adapter, "can_now_ns", return_value=boot + 5 * MS):
+      state = self.published(adapter, None)
+      gate = state.teslaLaneGate
+      self.assertEqual((gate.laneStatusFresh, gate.autoLaneStatusFresh, gate.status2Fresh, gate.turnIntentFresh),
+                       (True, True, True, True))
+      self.assertTrue(not state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
+      sends = adapter.control_sends(self.cs, self.cc)
+    self.assertEqual([s.dat[2] & 15 for s in sends if s.address == 0x249], [6])
+
+    # Navigation lane change: model freshness uses the SubMaster clock, CAN freshness the CAN clock.
+    for sm_now, expected in ((mono + 50 * MS, [2]), (None, [])):
+      with self.subTest(sm_now=sm_now):
+        adapter = make_adapter()
+        adapter.turn_signals.nav_enabled = True
+        sm = adapter.sm
+        sm["modelDataV2SP"] = SimpleNamespace(navLaneChange=1, navigationActive=True, navigationModel=True)
+        sm.updated["modelDataV2SP"], sm.logMonoTime["modelDataV2SP"] = True, mono
+        adapter.observe_can([(boot, [lane_frame(10)] + stalk_frames())])
+        sends = adapter.control_sends(self.cs, self.cc, boot + 5 * MS, sm_now_ns=sm_now)
+        self.assertEqual([s.dat[2] & 15 for s in sends if s.address == 0x249], expected)
 
   def gate_state(self, adapter, frames, now=BASE + 1, **checks):
     adapter.lane_gate.checks.update(checks)

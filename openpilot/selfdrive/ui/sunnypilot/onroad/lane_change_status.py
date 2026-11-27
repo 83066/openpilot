@@ -3,7 +3,8 @@ import pyray as rl
 
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CHECK_BITS, LANE_STATE_REASONS, OBSTACLE_CHECKS, OBSTACLE_REASONS,
-                                                                 REQUEST_CHECKS, REQUEST_REASONS, describe_lane_gate, disabled_check_keys)
+                                                                 REQUEST_CHECKS, REQUEST_REASONS, _side_codes, describe_lane_gate,
+                                                                 disabled_check_keys)
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.wrap_text import wrap_text
@@ -35,12 +36,14 @@ def _lane_gate(state):
 
 
 TURN_INTENTS = {0: "No lane change requested", 1: "Left lane change requested", 2: "Right lane change requested"}
-AUTO_LANE_REASONS = {
+AUTO_LANE_REASONS = {  # 0x399 DAS_autoLaneChangeState, opendbc tesla_can.dbc VAL_ 921
   **OBSTACLE_REASONS,
-  0: LANE_STATE_REASONS[0], 1: LANE_STATE_REASONS[3], 2: LANE_STATE_REASONS[6],
-  5: LANE_STATE_REASONS[2], 6: LANE_STATE_REASONS[8], 7: LANE_STATE_REASONS[9], 8: LANE_STATE_REASONS[10],
-  9: LANE_STATE_REASONS[27], 10: LANE_STATE_REASONS[28], 19: LANE_STATE_REASONS[12],
-  20: "Canceled: other reason", 29: LANE_STATE_REASONS[13], 31: "No data",
+  0: LANE_STATE_REASONS[0], 1: LANE_STATE_REASONS[3], 2: LANE_STATE_REASONS[6], 3: "Unavailable: follow mode",
+  4: "Unavailable: exiting highway", 5: LANE_STATE_REASONS[2], 6: LANE_STATE_REASONS[8], 7: LANE_STATE_REASONS[9],
+  8: LANE_STATE_REASONS[10], 9: LANE_STATE_REASONS[27], 10: LANE_STATE_REASONS[28], 17: "Aborted: poor view range",
+  18: "Aborted: lane change health bad", 19: LANE_STATE_REASONS[12], 20: "Canceled: other reason",
+  21: "Unavailable: solid lane line", 26: "Left blocked: lane type", 27: "Right blocked: lane type",
+  28: "Waiting for hands on wheel", 29: LANE_STATE_REASONS[13], 30: "Aborted: mission plan invalid", 31: "No data",
 }
 
 
@@ -51,13 +54,17 @@ def ch_debug_lines(gate):
   def status(fresh, raw, labels, checks):
     if not fresh:
       return tr("No data")
-    description = tr(labels.get(raw, "Unknown state"))
+    description = tr(labels[raw]) if raw in labels else f"{tr('Unknown state')} ({raw})"
     if raw in checks and gate.disabledChecksMask & CHECK_BITS[checks[raw]]:
       return f"{description} · {tr('Skipped')}"
     return description
 
   direction = status(gate.turnIntentFresh, gate.turnIntent, TURN_INTENTS, {})
-  if gate.laneStatusFresh and gate.requestStatus in REQUEST_REASONS:
+  request_skipped = (gate.requestStatus in REQUEST_REASONS and
+                     bool(gate.disabledChecksMask & CHECK_BITS[REQUEST_CHECKS[gate.requestStatus]]))
+  # A skipped request never hides 0x247 availability that actively blocks a side.
+  lane_blocking = any(code[0] == "availability" for side in ("Left", "Right") for code in _side_codes(gate, side)[0])
+  if gate.laneStatusFresh and gate.requestStatus in REQUEST_REASONS and not (request_skipped and lane_blocking):
     lane = status(True, gate.requestStatus, REQUEST_REASONS, REQUEST_CHECKS)
   else:
     lane = status(gate.laneStatusFresh, gate.laneStatus, LANE_STATE_REASONS, {})
@@ -76,7 +83,7 @@ def ch_debug_lines(gate):
 
   lines = [f"0x24A: {direction}", f"0x247: {lane}", f"0x399: {obstacle}",
            f"0x5D9: {' / '.join(targets) or tr('No target reported' if gate.carLogMux4Fresh else 'No data')}"]
-  if gate.status2Fresh and abs(gate.ppOffsetDesiredM) >= 0.01:
+  if gate.status2Fresh and abs(gate.ppOffsetDesiredM) >= 0.005:  # float32: raw 129 reads back as 0.0099999998
     lines.append(f"0x389: {tr('Path offset')} {gate.ppOffsetDesiredM:+.2f} m")
   gps = []
   if gate.gpsPositionValid:
@@ -126,8 +133,8 @@ def draw_lane_change_status(rect):
   if compact:
     car_state = sm['carState']
     blind_sides = [tr(side) for side, on in (("Left", car_state.leftBlindspot), ("Right", car_state.rightBlindspot)) if on]
-    if blind_sides:
-      lines.append(f"0x39B: {' / '.join(blind_sides)} {tr('Blind spot occupied')}")
+    if blind_sides:  # first, so truncation drops diagnostics, never the active warning
+      lines.insert(0, f"0x39B: {' / '.join(blind_sides)} {tr('Blind spot occupied')}")
   elif ui_state.developer_ui:
     lines = lane_change_lines(sm['carState'], sm['carStateSP'], fresh)
     disabled = disabled_checks(sm['carStateSP']) if fresh else []

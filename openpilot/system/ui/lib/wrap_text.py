@@ -37,6 +37,7 @@ def _break_long_word(font: rl.Font, word: str, font_size: int, max_width: int, s
   return parts
 
 
+_CACHE_MAX = 2048  # live telemetry text (e.g. 6-decimal GPS) is new every frame; keep the cache bounded
 _cache: dict[int, list[str]] = {}
 
 
@@ -103,5 +104,7 @@ def wrap_text(font: rl.Font, text: str, font_size: int, max_width: int, spacing:
     # Add all lines from this paragraph
     all_lines.extend(lines)
 
+  if len(_cache) >= _CACHE_MAX:
+    _cache.clear()
   _cache[key] = all_lines
   return all_lines

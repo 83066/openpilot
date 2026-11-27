@@ -33,7 +33,13 @@ CH_BUS = 1
 CH_DLC = 8
 CH_INTENT_ADDRESS = 0x24A
 CH_ADDRESSES = (CH_INTENT_ADDRESS, 0x247, 0x399, 0x5D9, 0x389, GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS)
-DIRECTION_CODES = {"none": 0, "left": 1, "right": 2}
+DIRECTION_CODES = {"invalid": 0, "none": 0, "left": 1, "right": 2}
+
+
+def can_now_ns() -> int:
+  """Now on the can clock. pandad stamps can with nanos_since_boot() (CLOCK_BOOTTIME), which runs ahead of
+  CLOCK_MONOTONIC (time.monotonic_ns, SubMaster) after a suspend; frame ages must be measured on the same clock."""
+  return time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
 
 
 def longitudinal_context(sm, now: float) -> tuple[int, bool, bool, float, bool, bool, bool, float, bool, float, bool]:
@@ -89,8 +95,12 @@ class TeslaCardAdapter:
     self.nav_param_ns = 0
     self.turn_signals = TurnSignalArbiter(submaster)
     self._startup_configured = False
+    # The params thread only publishes an immutable snapshot; the card thread applies it (no reset mid-update).
+    self._pending_ch_config: tuple | None = None
+    self._applied_ch_config: tuple | None = None
     if params is not None:
       self.service_params(params)
+      self._apply_pending_config()
 
   def _create_lighting_parser(self):
     try:
@@ -103,9 +113,10 @@ class TeslaCardAdapter:
     except (AttributeError, KeyError):
       return None
 
-  def _night_mode(self, now_ns: int) -> bool:
+  def _night_mode(self, now_ns: int | None = None) -> bool:
     if self.lighting_parser is None:
       return True
+    now_ns = can_now_ns() if now_ns is None else now_ns  # lighting frames carry can-clock timestamps
     timestamp = self.lighting_parser.ts_nanos.get(DISPLAY_MESSAGE, {}).get("UI_displayInDarkMode", 0)
     if timestamp > 0 and 0 <= now_ns - timestamp <= LIGHTING_STALE_NS:
       return bool(self.lighting_parser.vl[DISPLAY_MESSAGE]["UI_displayInDarkMode"])
@@ -118,12 +129,14 @@ class TeslaCardAdapter:
                    int(values["VCFRONT_lowBeamRightStatus"]) == 1)
     return low_beam_on and not bool(values["VCFRONT_lowBeamsOnForDRL"])
 
-  def observe_can(self, can_list) -> list:
+  def observe_can(self, can_list, now_ns: int | None = None) -> list:
     if not self.enabled:
       return []
+    self._apply_pending_config()
+    now_ns = can_now_ns() if now_ns is None else now_ns
 
     if self.traffic_control_observer is not None:
-      self.traffic_control_observer.update(can_list, time.monotonic_ns())
+      self.traffic_control_observer.update(can_list, now_ns)
     if self.lighting_parser is not None:
       self.lighting_parser.update(can_list)
 
@@ -140,8 +153,7 @@ class TeslaCardAdapter:
         if update_template is not None and source == self.VEHICLE_BUS and address == self.SPEED_BUTTON_ADDRESS:
           update_template(data, mono_time)
 
-    now_nanos = time.monotonic_ns()
-    return self.ambient.take_can_sends(now_nanos)
+    return self.ambient.take_can_sends(now_ns)
 
   def _observe_ch(self, mono_time: int, address: int, data: bytes) -> None:
     if not self.lane_gate.enabled:
@@ -163,25 +175,41 @@ class TeslaCardAdapter:
     self.lane_gate.enabled = enabled
     self.turn_signals.ch.enabled = enabled and turn_signal
 
-  def control_sends(self, car_state, car_control, now_nanos: int) -> list:
+  def control_sends(self, car_state, car_control, now_nanos: int | None = None, sm_now_ns: int | None = None) -> list:
+    """now_nanos: can clock (default can_now_ns()); sm_now_ns: SubMaster clock (default now_nanos if given, else monotonic)."""
     if not self.enabled:
       return []
+    self._apply_pending_config()
+    if sm_now_ns is None:
+      sm_now_ns = time.monotonic_ns() if now_nanos is None else now_nanos
+    now_nanos = can_now_ns() if now_nanos is None else now_nanos
     state = getattr(self.car_interface, "CS", None)
     left_level = int(getattr(state, "tesla_blindspot_left_level", 2 if getattr(car_state, "leftBlindspot", False) else 0))
     right_level = int(getattr(state, "tesla_blindspot_right_level", 2 if getattr(car_state, "rightBlindspot", False) else 0))
     self.ambient.update_blindspot(left_level, right_level, self._night_mode(now_nanos), now_nanos)
     sends = self.ambient.take_can_sends(now_nanos)
-    return sends + self.turn_signals.update(car_state, car_control, now_nanos, self.lane_gate.ch_available)
+    return sends + self.turn_signals.update(car_state, car_control, now_nanos, self.lane_gate.ch_available, sm_now_ns)
+
+  def _apply_pending_config(self) -> None:
+    """Card thread only: apply the newest params snapshot once."""
+    config = self._pending_ch_config  # one atomic read; a newer snapshot is applied on the next call
+    if config is None or config is self._applied_ch_config:
+      return
+    nav_enabled, checks, near_side_raw, ch_enabled, turn_signal = config
+    self.turn_signals.nav_enabled = nav_enabled
+    self.lane_gate.apply_config(checks, near_side_raw)
+    if self.enabled:
+      self.configure_ch(ch_enabled, turn_signal)
+    self._applied_ch_config = config
 
   def service_params(self, params) -> None:
     now_ns = time.monotonic_ns()
     if now_ns - self.nav_param_ns >= 1_000_000_000:
-      self.turn_signals.nav_enabled = params.get_bool("NavLaneChange")
-      self.lane_gate.service_params(params)
-      if self.enabled:
-        cp_sp = getattr(self.car_interface, "CP_SP", None)
-        turn_signal = cp_sp is not None and bool(cp_sp.flags & TeslaFlagsSP.CH_TURN_SIGNAL)
-        self.configure_ch(params.get_bool("TeslaChCan"), turn_signal)
+      cp_sp = getattr(self.car_interface, "CP_SP", None)
+      turn_signal = cp_sp is not None and bool(cp_sp.flags & TeslaFlagsSP.CH_TURN_SIGNAL)
+      checks, near_side_raw = self.lane_gate.read_params(params)
+      self._pending_ch_config = (params.get_bool("NavLaneChange"), checks, near_side_raw,
+                                 params.get_bool("TeslaChCan"), turn_signal)
       self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
       update_config = getattr(getattr(self.car_interface, "CS", None), "update_config", None)
@@ -192,11 +220,15 @@ class TeslaCardAdapter:
     if self.ambient is not None:
       self.ambient.service_params(params)
 
-  def publish_state(self, state_sp, now_ns: int | None = None) -> None:
+  def publish_state(self, state_sp, now_ns: int | None = None, sm_now_ns: int | None = None) -> None:
+    """now_ns: can clock (default can_now_ns()); sm_now_ns: SubMaster clock (default now_ns if given, else monotonic)."""
     if self.traffic_control_observer is None:
       return
-    now = time.monotonic_ns() if now_ns is None else now_ns
-    self.lane_gate.publish(state_sp, now, self.turn_signals.nav_owned, self.turn_signals.nav_turn_signal_pulse)
+    self._apply_pending_config()
+    if sm_now_ns is None:
+      sm_now_ns = time.monotonic_ns() if now_ns is None else now_ns
+    now = can_now_ns() if now_ns is None else now_ns
+    self.lane_gate.publish(state_sp, now, self.turn_signals.nav_owned, self.turn_signals.nav_turn_signal_pulse, sm_now_ns)
     ch, gate = self.turn_signals.ch, state_sp.teslaLaneGate
     gate.turnSignalEnabled = ch.enabled
     gate.turnIntent = DIRECTION_CODES[ch.direction]

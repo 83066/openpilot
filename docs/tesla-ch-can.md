@@ -11,7 +11,7 @@
 
 | ID | 频率 | 字段 |
 | --- | --- | --- |
-| `0x24A` | 10 Hz | `data[7] & 3`：2 左、3 右、0/1 无；只读诊断 `plannerState = (val >> 28) & 0xF`（5 等待侧方障碍、6 等待前方障碍），`offsetSide = (val >> 14) & 0x3`（0 无、1 右侧物体、2 左侧物体、3 两侧） |
+| `0x24A` | 10 Hz | `data[7] & 3`：2 左、3 右、1 车道内（唯一有效的无方向）、0 无效/不可用；只读诊断 `plannerState = (val >> 28) & 0xF`（5 等待侧方障碍、6 等待前方障碍），`offsetSide = (val >> 14) & 0x3`（0 无、1 右侧物体、2 左侧物体、3 两侧） |
 | `0x247` | 10 Hz | `val = int.from_bytes(data, "little")`；`laneChangeState = (val >> 50) & 0x3F`，`requestedBehaviorStatus = (val >> 40) & 0x1F`；只读诊断 `alcInternalState = (val >> 12) & 0xF`，`behaviorReport = (val >> 16) & 0x7F` |
 | `0x399` | ~3.6 Hz | `autoLaneChangeState = (val >> 46) & 0x1F` |
 | `0x5D9` | ~5 Hz（5 个 mux 轮换，单个 mux 约 1 Hz） | `mux = val & 0xF`。mux 4：`leftLaneTargetDx = ((val >> 28) & 0xFFF) * 0.0625`，`rightLaneTargetDx = ((val >> 40) & 0xFFF) * 0.0625`（m，0 为 NO_TARGET）。mux 0：`carLogAlcAbortReason = (val >> 11) & 0xF`，`carLogAlcState = (val >> 15) & 0x7`（实车样本 `10 03 03 00 00 00 00 00` 为 6/0）。其他 mux 忽略 |
@@ -55,8 +55,10 @@ checksum、≥50 ms 间隔、每 10 s 最多 30 帧。所以没有 `0x3DF` 指�
 
 ## 转向意图与仲裁（未变）
 
-先见到无方向意图才武装，再接受新的左/右边沿。意图超过 2 秒、错误长度的 `0x24A`、`TeslaChCan` 关闭、手动拨杆、相反方向灯、
-双闪或退出横向控制时停止请求。必须有有效 CAN、原车中性拨杆模板（250 ms 内且在意图之后）和 UI_warning `0x311`（500 ms 内）。
+先见到有效的无方向意图（原始值 1）才武装，再接受新的左/右边沿；原始值 0（无效）不武装并解除武装。等待新的 `0x249`
+模板期间方向反转会取消待发请求，必须重新见到无方向。意图超过 2 秒、错误长度的 `0x24A`、`TeslaChCan` 关闭、手动拨杆、相反方向灯、
+双闪或退出横向控制时停止请求。CH 帧时间戳是 pandad 的 `CLOCK_BOOTTIME`，休眠后会领先 `CLOCK_MONOTONIC`，所以 CH 新鲜度用
+`can_now_ns()` 计时，`modelDataV2SP` / `navStateSP` 新鲜度仍用 SubMaster 的单调时钟。必须有有效 CAN、原车中性拨杆模板（250 ms 内且在意图之后）和 UI_warning `0x311`（500 ms 内）。
 
 只在 C3 enabled 且 latActive、没有踩踏板或手动转向时工作。脉冲最长 350 ms，发送间隔至少 50 ms，启动间隔至少 3 秒。
 新鲜的 CH 左右请求优先于导航打灯；CH 无方向或超过 2 秒未更新时，导航请求可以接替。
@@ -115,8 +117,9 @@ tools/tesla_ch_side_audit.py --self-test
 
 按时间输出 bus 1 的 `0x5D9`（mux 4 L/R Dx、mux 0 alc/abort）、`0x247`、`0x24A`、`0x399`、`0x389`、`0x3E9`、`0x5E9`（m329/m271/m272），
 bus 0/2 的 AP-PARTY `0x39B`，以及 `carState`（vEgo、转向灯、盲区、cruise）。它标出场景 1：新鲜的同侧 `0 < Dx <= threshold`
-（mux 4 在 2.5 s 内），且至少一个新鲜（750 ms 内）有效的盲区来源（`0x399`、`0x39B`、`carState`）报告同侧无车、
-没有新鲜来源报警的时间窗，并给出该窗口到同侧 `0x399` / `0x39B` `blindSpotRear` 首次变为 1/2 的提前量。
+（mux 4 在 2.5 s 内），且至少一个新鲜（750 ms 内）的原始 CAN 盲区来源（`0x399` / `0x39B` 电平 0）报告同侧无车、
+没有新鲜来源（`0x399`、`0x39B`、有效的 `carState`）报警的时间窗。`carState` 只作报警证据：Tesla CarState 把 SNA 3 折叠为
+False，所以它的 False 不算无车，`valid=False` 的 `carState` 整条忽略；并给出该窗口到同侧 `0x399` / `0x39B` `blindSpotRear` 首次变为 1/2 的提前量。
 盲区电平与 `opendbc/car/tesla/carstate.py` 一致：1/2 报警，0 无车，3（SNA）无效，既不算无车也不算报警。
 没有盲区数据或只有过期/SNA 数据时不开窗口。mux 4 或盲区证据过期时，窗口在确切过期时刻结束，之后的新帧开新窗口。
 同一 `can` 消息里的帧先全部应用，再判定窗口。

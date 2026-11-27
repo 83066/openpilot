@@ -64,14 +64,19 @@ FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data
                  "nav": "Navigation lane change: 0x247 has not confirmed availability"}
 
 
-def nav_state_fresh(sm, now_ns: int) -> bool:
-  """navStateSP logMonoTime is CLOCK_BOOTTIME (C++ bigmodeld) and runs ahead of now_ns (CLOCK_MONOTONIC) after a suspend.
-  SubMaster.recv_time shares now_ns's clock (replay feeds it log time); stubs without it fall back to logMonoTime."""
-  if not sm.valid["navStateSP"]:
+def sm_fresh(sm, service: str, sm_now_ns: int, window: int) -> bool:
+  """Valid and received within window of sm_now_ns (CLOCK_MONOTONIC, the SubMaster clock, never the can clock).
+  logMonoTime is CLOCK_BOOTTIME for C++ publishers and runs ahead after a suspend, so SubMaster.recv_time is used
+  (replay feeds it log time); stubs without it fall back to logMonoTime."""
+  if not sm.valid[service]:
     return False
-  recv_time = getattr(sm, "recv_time", {}).get("navStateSP", 0)
-  stamp = int(recv_time * 1e9) if recv_time > 0 else sm.logMonoTime["navStateSP"]
-  return 0 <= now_ns - stamp <= NAV_STATE_FRESH_NS
+  recv_time = getattr(sm, "recv_time", {}).get(service, 0)
+  stamp = int(recv_time * 1e9) if recv_time > 0 else sm.logMonoTime[service]
+  return 0 <= sm_now_ns - stamp <= window
+
+
+def nav_state_fresh(sm, sm_now_ns: int) -> bool:
+  return sm_fresh(sm, "navStateSP", sm_now_ns, NAV_STATE_FRESH_NS)
 
 
 def disabled_check_keys(mask: int) -> list[str]:
@@ -139,11 +144,18 @@ class TeslaChLaneGate:
     self.enabled = False  # TeslaChCan: consume bus 1 CH frames
     self.rejected_frames = 0  # bus 1 CH IDs with a length other than 8
 
-  def service_params(self, params) -> None:
-    for key in CHECK_KEYS:
-      self.checks[key] = params.get(key, return_default=True)
+  @staticmethod
+  def read_params(params) -> tuple[dict, int]:
+    """(checks, near-side distance raw): a snapshot the params thread can hand to the card thread."""
     distance = params.get("TeslaLaneNearSideDistance", return_default=True)
-    raw = min(max(distance, NEAR_SIDE_MIN_M), NEAR_SIDE_MAX_M) * 16
+    return ({key: params.get(key, return_default=True) for key in CHECK_KEYS},
+            min(max(distance, NEAR_SIDE_MIN_M), NEAR_SIDE_MAX_M) * 16)
+
+  def service_params(self, params) -> None:
+    self.apply_config(*self.read_params(params))
+
+  def apply_config(self, checks: dict, raw: int) -> None:
+    self.checks.update(checks)
     if raw != self.near_side_distance_raw:
       self.near_side_target_ns.clear()
       self.near_side_distance_raw = raw
@@ -202,7 +214,7 @@ class TeslaChLaneGate:
     blocks, _ = _side_codes(gate, side)
     return not blocks
 
-  def _turn_blocked(self, side: str, gate, now_ns: int, nav_turn_signal: bool) -> bool:
+  def _turn_blocked(self, side: str, gate, sm_now_ns: int, nav_turn_signal: bool) -> bool:
     # Junction turns use physical obstruction states, not lane-change speed/line/AP requirements.
     # Slow-target 0x247 requests (20/21) are not physical obstructions; 0x247 side obstacles are.
     _, requests, obstacles, turn_states = SIDES[side]
@@ -214,12 +226,15 @@ class TeslaChLaneGate:
                 not mask & CHECK_BITS[OBSTACLE_CHECKS[self.auto_lane_status]]))
     if nav_turn_signal:
       nav = self.sm["navStateSP"]
-      blocked |= not (nav_state_fresh(self.sm, now_ns) and
+      blocked |= not (nav_state_fresh(self.sm, sm_now_ns) and
                       nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and
                       nav.navState.maneuverType in (TURN_LEFT if side == "Left" else TURN_RIGHT))
     return blocked
 
-  def publish(self, state_sp, now_ns: int, nav_owned: bool = False, nav_turn_signal_pulse: bool = False) -> None:
+  def publish(self, state_sp, now_ns: int, nav_owned: bool = False, nav_turn_signal_pulse: bool = False,
+              sm_now_ns: int | None = None) -> None:
+    """now_ns: can clock for CH frames; sm_now_ns: SubMaster clock for navStateSP (defaults to now_ns)."""
+    sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
     gate = state_sp.teslaLaneGate
     gate.laneStatusFresh = self._lane_fresh(now_ns)
     gate.laneStatusSeen = self.lane_status_ns != 0
@@ -243,8 +258,8 @@ class TeslaChLaneGate:
     state_sp.laneChangeRightObstacle = any(
       code[0] in ("request", "auto") or (code[0] == "availability" and code[1] in SIDES["Right"][3]) for code in right)
     nav_turn_signal = nav_owned and nav_turn_signal_pulse
-    state_sp.laneTurnLeftBlocked = self._turn_blocked("Left", gate, now_ns, nav_turn_signal)
-    state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, now_ns, nav_turn_signal)
+    state_sp.laneTurnLeftBlocked = self._turn_blocked("Left", gate, sm_now_ns, nav_turn_signal)
+    state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, sm_now_ns, nav_turn_signal)
 
   def _publish_diagnostics(self, gate, now_ns: int) -> None:
     """Stale values stay readable next to their fresh flags. 0x247 extras share laneStatusFresh."""

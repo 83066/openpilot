@@ -159,6 +159,11 @@ def test_settings_switches_reach_adapter():
     a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
     a._startup_configured = True
     a.ambient = None
+
+    def serve():  # params thread snapshot, then a card-thread entry point applies it
+      a.nav_param_ns = 0
+      a.service_params(params)
+      a.publish_state(messaging.new_message('carStateSP').carStateSP)
     for key in tuple(a.lane_gate.checks):
       enabled = key != "TeslaLaneNearSideCheck"
       assert params.get(key, return_default=True) == enabled
@@ -166,8 +171,7 @@ def test_settings_switches_reach_adapter():
       deadline = time.monotonic() + 1
       while params.get(key, return_default=True) == enabled and time.monotonic() < deadline:
         time.sleep(.01)
-      a.nav_param_ns = 0
-      a.service_params(params)
+      serve()
       assert a.lane_gate.checks[key] != enabled
     for key in ('TeslaChCan', 'TeslaChTurnSignal'):
       assert not params.get_bool(key)  # both default off
@@ -175,8 +179,7 @@ def test_settings_switches_reach_adapter():
     deadline = time.monotonic() + 1
     while not params.get_bool('TeslaChCan') and time.monotonic() < deadline:
       time.sleep(.01)
-    a.nav_param_ns = 0
-    a.service_params(params)
+    serve()
     assert a.lane_gate.enabled
     assert not a.turn_signals.ch.enabled  # 0x249 also needs CarParamsSP CH_TURN_SIGNAL from the next drive
 
@@ -230,7 +233,12 @@ def test_ch_debug_lines_and_overlay():
   gate.carLogMux4Fresh = gate.nearSideTargetLeft = True
   gate.leftLaneTargetDx, gate.rightLaneTargetDx = 1.25, 0.0
   lines = hud.ch_debug_lines(gate)
+  assert lines[1] == '0x247: Only left lane change available', lines  # a skipped request never hides the active right block
+  gate.disabledChecksMask = 1 | 2 | 32
+  lines = hud.ch_debug_lines(gate)
   assert lines[1].endswith('Left target vehicle too slow · Skipped')
+  gate.disabledChecksMask = 2 | 32
+  lines = hud.ch_debug_lines(gate)
   assert lines[3] == '0x5D9: Left 1.2 m · Skipped'
   gate.disabledChecksMask = 2
   assert hud.ch_debug_lines(gate)[3] == '0x5D9: Left 1.2 m · Blocked'
@@ -258,3 +266,40 @@ def test_ch_debug_lines_and_overlay():
     box.reset_mock()
     hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 1080))
     assert not box.called
+
+
+def test_ch_hud_offset_codes_and_warning_priority():
+  from pathlib import Path
+  from openpilot.system.ui.lib.multilang import load_translations
+  state = messaging.new_message('carStateSP').carStateSP
+  gate = state.teslaLaneGate
+  gate.chEnabled = gate.laneStatusFresh = gate.laneStatusSeen = gate.autoLaneStatusFresh = gate.status2Fresh = True
+  gate.laneStatus = 10
+  for raw, shown in ((129, True), (127, True), (128, False)):
+    gate.ppOffsetDesiredM = (raw - 128) * 0.01  # float32: raw 129 reads back as 0.0099999998
+    assert any(line.startswith('0x389: Path offset') for line in hud.ch_debug_lines(gate)) == shown, raw
+
+  # Every DAS_autoLaneChangeState code has a label; codes without one show their raw value.
+  assert set(hud.AUTO_LANE_REASONS) == set(range(32))
+  for raw in (3, 4, 17, 18, 21, 26, 27, 28, 30):
+    gate.autoLaneStatus = raw
+    assert hud.ch_debug_lines(gate)[2] == '0x399: ' + hud.AUTO_LANE_REASONS[raw]
+  gate.laneStatus = 50
+  assert hud.ch_debug_lines(gate)[1] == '0x247: Unknown state (50)'
+  for po in ('app_zh-CHS.po', 'app_zh-CHT.po'):
+    translations, _ = load_translations(Path('openpilot/selfdrive/ui/translations') / po)
+    missing = [text for text in hud.AUTO_LANE_REASONS.values() if text not in translations]
+    assert not missing, (po, missing)
+
+  # A small panel truncates diagnostics, never the active blind-spot warning.
+  class SM(dict):
+    recv_frame = {'carStateSP': 1}
+    def all_checks(self, names): return True
+  sm = SM({'carState': SimpleNamespace(leftBlindspot=True, rightBlindspot=False), 'carStateSP': state})
+  ui = SimpleNamespace(CP=SimpleNamespace(brand='tesla'), sm=sm, started_frame=0, developer_ui=0)
+  with patch.object(hud, 'ui_state', ui), patch.object(hud.gui_app, 'font', return_value=rl.Font()), \
+       patch.object(hud, 'wrap_text', side_effect=lambda font, line, size, width: [line, line]), \
+       patch.object(hud.rl, 'draw_rectangle_rec'), patch.object(hud.rl, 'draw_text_ex') as draw:
+    hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 300))
+    drawn = [call.args[1] for call in draw.call_args_list]
+    assert len(drawn) == 3 and drawn[0] == '0x39B: Left Blind spot occupied', drawn

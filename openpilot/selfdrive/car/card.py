@@ -27,7 +27,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_backends.session i
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
-from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CONTEXT_SERVICES, TeslaCardAdapter
+from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CONTEXT_SERVICES, TeslaCardAdapter, can_now_ns
 
 REPLAY = "REPLAY" in os.environ
 
@@ -80,6 +80,7 @@ class Car:
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'] + ['carParamsSP', 'carStateSP'])
 
     self.can_rcv_cum_timeout_counter = 0
+    self.can_log_mono_time = 0
 
     self.CC_prev = car.CarControl.new_message()
     self.CS_prev = car.CarState.new_message()
@@ -196,14 +197,18 @@ class Car:
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
-    urgent_sends = self.tesla_adapter.observe_can(can_list)
+    if can_list and REPLAY:
+      self.can_log_mono_time = can_list[-1][0]
+    # can frames carry pandad's CLOCK_BOOTTIME; SubMaster freshness uses CLOCK_MONOTONIC
+    can_now, sm_now = (self.can_log_mono_time, self.can_log_mono_time) if REPLAY else (can_now_ns(), time.monotonic_ns())
+    urgent_sends = self.tesla_adapter.observe_can(can_list, can_now)
     if urgent_sends:
       self.can_callbacks[1](urgent_sends)
 
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
     CS_SP = convert_to_capnp(CS_SP)
-    self.tesla_adapter.publish_state(CS_SP)
+    self.tesla_adapter.publish_state(CS_SP, can_now, sm_now)
 
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)
@@ -216,9 +221,6 @@ class Car:
     # Check for CAN timeout
     if not can_rcv_valid:
       self.can_rcv_cum_timeout_counter += 1
-
-    if can_rcv_valid and REPLAY:
-      self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
 
     self.v_cruise_helper.update_speed_limit_assist(self.is_metric, self.sm['longitudinalPlanSP'])
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
@@ -298,7 +300,7 @@ class Car:
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       self.last_actuators_output, can_sends = self.CI.apply(CC, convert_carControlSP(CC_SP), now_nanos)
-      can_sends.extend(self.tesla_adapter.control_sends(CS, CC, now_nanos))
+      can_sends.extend(self.tesla_adapter.control_sends(CS, CC, self.can_log_mono_time if REPLAY else can_now_ns(), now_nanos))
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC

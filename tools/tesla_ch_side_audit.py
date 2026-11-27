@@ -6,8 +6,8 @@
 
 Prints a change-only timeline of bus 1 CH frames (0x5D9 mux 4/0, 0x247, 0x24A, 0x399, 0x389, 0x3E9, 0x5E9),
 AP-PARTY 0x39B on bus 0/2 and carState, then lists Scenario 1 windows: fresh 0 < same-side Dx <= threshold while at
-least one fresh, valid blind-spot source (0x399, 0x39B, carState) reports that side clear and none reports a warning,
-with the lead time until 0x399 / 0x39B blindSpotRear first turns 1/2 (3 = SNA is never a warning).
+least one fresh raw CAN source (0x399, 0x39B level 0) reports that side clear and none (0x399, 0x39B, valid carState)
+reports a warning, with the lead time until 0x399 / 0x39B blindSpotRear first turns 1/2 (3 = SNA is never a warning).
 Read-only: never sends CAN. Only 8-byte frames decode, matching card's CH rule.
 
 Layouts: 0x247/0x24A/0x399/0x389/0x5D9 mux 4/0x5E9 from talas9/tesla-can-signal-db Model Y 2026.26.6.5 CH.dbc and
@@ -87,7 +87,7 @@ def iter_samples(events):
         decoded = decode(frame.address, frame.src, bytes(frame.dat))
         if decoded is not None:
           yield event.logMonoTime, *decoded
-    elif which == "carState":
+    elif which == "carState" and event.valid:  # invalid carState is never evidence
       cs = event.carState
       yield event.logMonoTime, "carState", {
         "vEgo": round(cs.vEgo, 1), "leftBlinker": cs.leftBlinker, "rightBlinker": cs.rightBlinker,
@@ -97,10 +97,10 @@ def iter_samples(events):
 
 
 def _blind_reading(source: str, fields: dict, side: str):
-  """True warning, False clear, None for no valid reading. CAN levels follow opendbc carstate: 1/2 warn, 0 clear, 3 SNA."""
+  """True warning, False clear, None for no valid reading. CAN levels follow opendbc carstate: 1/2 warn, 0 clear, 3 SNA.
+  carState only warns: Tesla CarState collapses SNA 3 to False, so only a raw 0x399 / 0x39B level 0 is clear evidence."""
   if source == "carState":
-    value = fields.get(f"{side.lower()}Blindspot")
-    return None if value is None else bool(value)
+    return True if fields.get(f"{side.lower()}Blindspot") else None
   if source.startswith(("ch399", "party39B")):
     level = fields.get(f"blindSpotRear{side}")
     return None if level is None or level not in (0, 1, 2) else level in (1, 2)
@@ -196,9 +196,10 @@ def _self_test() -> None:
     for slot, (address, value, bus, dlc) in zip(msg.can, frames, strict=True):
       slot.address, slot.dat, slot.src = address, value.to_bytes(8, "little")[:dlc], bus
     return msg
-  def car_state(t, blinker=False):
-    msg = messaging.new_message("carState")
+  def car_state(t, blinker=False, left_blindspot=False, valid=True):
+    msg = messaging.new_message("carState", valid=valid)
     msg.logMonoTime, msg.carState.vEgo, msg.carState.leftBlinker = t, 25.0, blinker
+    msg.carState.leftBlindspot = left_blindspot
     return msg
   mux4 = lambda left, right: 4 | (round(left / 0.0625) << 28) | (round(right / 0.0625) << 40)  # noqa: E731
   base = 10_000 * ms
@@ -213,7 +214,9 @@ def _self_test() -> None:
             can(base + 3300 * ms, [(0x5D9, mux4(1.25, 0), 1, 8)]),
             can(base + 4720 * ms, [(0x399, 1 << 4, 1, 8)]),  # CH blindSpotRearLeft level 1
             can(base + 5220 * ms, [(0x39B, 1 << 4, 0, 8)])]
-  events += [car_state(base + k * 500 * ms, blinker=True) for k in range(1, 11)]  # 2 Hz clear carState blind spots
+  # 2 Hz carState with blind spots False: never clear evidence on its own (CarState collapses SNA 3 to False).
+  events += [car_state(base + k * 500 * ms, blinker=True) for k in range(1, 11)]
+  events += [can(base + 370 * ms + k * 500 * ms, [(0x399, 0, 1, 8)]) for k in range(1, 9)]  # 2 Hz raw clear until 4.37 s
   with tempfile.TemporaryDirectory() as tmp:
     path = os.path.join(tmp, "rlog")
     with open(path, "wb") as f:
@@ -287,6 +290,24 @@ def _self_test() -> None:
       f.write(b"".join(ev.to_bytes() for ev in past_events))
     _, past = audit(iter_samples(LogReader(p_past, sort_by_time=True)))
     assert spans(past) == [("Left", 1 * s, 1_750 * ms)], spans(past)
+
+  # (g) raw level 3 (SNA) plus carState.leftBlindspot=False is no clear evidence; carState True is still a warning.
+  cs = lambda t, left: (t, "carState", {"leftBlindspot": left, "rightBlindspot": False})  # noqa: E731
+  _, collapsed = audit([m4(1 * s, 3.0), bs(1 * s, 3), cs(1 * s, False), m4(2 * s, 3.0), bs(2 * s, 3), cs(2 * s, False)])
+  _, warned = audit([m4(1 * s, 3.0), bs(1 * s, 0), cs(1 * s, True)])
+  assert collapsed == warned == [], (collapsed, warned)
+
+  # (h) invalid carState events are ignored: their warning neither blocks a window nor shows in the timeline.
+  with tempfile.TemporaryDirectory() as tmp:
+    for valid, expected in ((False, [("Left", 1 * s, 1_500 * ms)]), (True, [])):
+      path = os.path.join(tmp, f"valid_{valid}_rlog")
+      with open(path, "wb") as f:
+        f.write(b"".join(ev.to_bytes() for ev in (can(1 * s, [(0x5D9, mux4(3.0, 0), 1, 8), (0x399, 0, 1, 8)]),
+                                                   car_state(1 * s, left_blindspot=True, valid=valid),
+                                                   can(1_500 * ms, [(0x399, 0, 1, 8)]))))
+      rows, ws = audit(iter_samples(LogReader(path, sort_by_time=True)))
+      assert spans(ws) == expected, (valid, spans(ws))
+      assert any(source == "carState" for _, source, _ in rows) == valid, rows
   print("TESLA_CH_SIDE_AUDIT_SELF_TEST_OK")
 
 

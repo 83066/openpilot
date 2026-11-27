@@ -1,6 +1,7 @@
 """Offline Params -> CarParamsSP -> bus 1 CH CAN over IPC -> card adapter -> Panda safety. No vehicle or radio I/O.
 
-Also covers the 0x247 side-obstacle codes and the read-only 0x24A / 0x5D9 / 0x389 diagnostics.
+Also covers the 0x247 side-obstacle codes and the read-only 0x24A / 0x5D9 / 0x389 diagnostics. Runs twice: once with
+CLOCK_BOOTTIME == CLOCK_MONOTONIC and once with the can clock 10 s ahead, as pandad's CLOCK_BOOTTIME is after a suspend.
 
 python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ch_can_e2e
 """
@@ -13,10 +14,11 @@ from opendbc.safety.tests.common import CANPackerSafety
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.sunnypilot.car.interfaces import _initialize_tesla_ch_turn_signal
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP, TeslaSafetyFlagsSP
-from openpilot.cereal import messaging
+from openpilot.cereal import log, messaging
 from openpilot.common.params import Params
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
+from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CONTEXT_SERVICES, TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import initialization_snapshot
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import (auto_frame, car_log_frame, intent_frame, lane_frame,
@@ -32,7 +34,9 @@ def car_params(params):
   return cp, cp_sp
 
 
-def main():
+def run(suspend_ns: int):
+  # pandad stamps can with CLOCK_BOOTTIME; emulate BOOTTIME = MONOTONIC + suspend_ns for both the stamps and the adapter.
+  card_adapter.can_now_ns = lambda: time.monotonic_ns() + suspend_ns
   with OpenpilotPrefix():
     params = Params()
     assert not params.get_bool("TeslaChCan") and not params.get_bool("TeslaChTurnSignal"), "both switches default off"
@@ -65,11 +69,14 @@ def main():
     stalk = bytearray((0, 0xA5, 0xB0, 0xC7))
 
     def can(*frames):
-      pm.send("can", can_list_to_can_capnp(list(frames)))
+      with log.Event.from_bytes(can_list_to_can_capnp(list(frames))) as reader:
+        event = reader.as_builder()
+      event.logMonoTime += suspend_ns
+      pm.send("can", event.to_bytes())
       strings = messaging.drain_sock_raw(sock, wait_for_one=True)
       assert strings, "can IPC did not arrive"
       adapter.observe_can(can_capnp_to_list(strings))
-      return adapter.control_sends(cs, cc, time.monotonic_ns())
+      return adapter.control_sends(cs, cc, sm_now_ns=time.monotonic_ns())  # card.py: can clock + SubMaster clock
 
     def stock():
       stalk[1] = 0xA0 | ((stalk[1] + 1) & 15)
@@ -93,6 +100,10 @@ def main():
     assert state.teslaLaneGate.rejectedFrames == 5 and state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     assert not (state.teslaLaneGate.carLogMux4Fresh or state.teslaLaneGate.status2Fresh), "short or foreign 0x5D9/0x389 parsed"
     assert can(intent_frame("left")) == [], "a rejected 0x24A requires a new neutral"
+    assert can(intent_frame("invalid")) == [] and can(intent_frame("left")) == [] and can(stock(), warning) == [], \
+      "0x24A raw 0 (unavailable) is not the in-lane neutral"
+    assert can(intent_frame("none")) == [] and can(intent_frame("left")) == [] and can(intent_frame("right")) == []
+    assert can(stock(), warning) == [], "a reversal while waiting for a fresh 0x249 cancels the pending request"
 
     assert can(intent_frame("none")) == []
     assert can(intent_frame("left")) == []
@@ -113,7 +124,7 @@ def main():
     can(lane_frame(10, 7))
     state = gate()
     assert not state.laneChangeLeftAllowed and state.laneChangeLeftObstacle and state.laneTurnLeftBlocked, "0x247 7 must block"
-    assert state.laneChangeRightAllowed and not adapter.lane_gate.ch_available(-1, time.monotonic_ns())
+    assert state.laneChangeRightAllowed and not adapter.lane_gate.ch_available(-1, card_adapter.can_now_ns())
     can(lane_frame(10, 9, alc=6, report=8), visual_frame("none", planner=5, offset=2), car_log_frame(4, 20, 0),
         (0x5D9, bytes.fromhex("1003030000000000"), 1), car_log_frame(2), status2_frame(128 + 25))
     gate_state = gate()
@@ -130,8 +141,9 @@ def main():
     params.put_bool("TeslaChCan", False, block=True)
     adapter.nav_param_ns = 0
     adapter.service_params(params)
-    assert not adapter.lane_gate.enabled and not adapter.turn_signals.ch.enabled
+    assert adapter.lane_gate.enabled, "the params thread only snapshots; the card thread applies it"
     can(lane_frame(1))
+    assert not adapter.lane_gate.enabled and not adapter.turn_signals.ch.enabled
     state = gate()
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed and not state.teslaLaneGate.laneStatusSeen
     assert not (state.teslaLaneGate.carLogMux4Fresh or state.teslaLaneGate.carLogMux0Fresh), "TeslaChCan off clears 0x5D9"
@@ -150,7 +162,16 @@ def main():
     params.put_bool("TeslaChTurnSignal", False, block=True)
     _, cp_sp_off = car_params(params)
     assert cp_sp_off.flags == 0 and cp_sp_off.safetyParam == 0
-    print("CH_CAN_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_DIAG_OK", sends[0].dat.hex())
+    print("CH_CAN_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_DIAG_OK", f"suspend={suspend_ns // 1_000_000_000}s", sends[0].dat.hex())
+
+
+def main():
+  original = card_adapter.can_now_ns
+  try:
+    for suspend_ns in (0, 10_000_000_000):
+      run(suspend_ns)
+  finally:
+    card_adapter.can_now_ns = original
 
 
 if __name__ == "__main__":

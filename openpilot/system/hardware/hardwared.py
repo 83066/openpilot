@@ -40,6 +40,37 @@ TEMP_TAU = 5.   # 5s time constant
 DISCONNECT_TIMEOUT = 5.  # wait 5 seconds before going offroad after disconnect so you get an alert
 PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)  # 1.5x the expected pandaState frequency
 ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycle
+WIFI_PWRSAVE_BACKOFF_S = (30., 60.)  # retry delay after the 1st, then every later consecutive failure
+
+
+class WifiPowerSaveKeeper:
+  """hardware_thread requests wlan0 power save off; hw_state_thread enforces it, so a slow netlink/sudo call
+  (up to ~2 s) never delays the 2 Hz deviceState loop."""
+
+  def __init__(self):
+    self.wanted = False  # keep wlan0 power save off
+    self.failures = 0
+    self.next_ts = 0.
+
+  def request(self, wanted: bool) -> None:
+    if wanted != self.wanted:  # a state transition retries at once
+      self.failures, self.next_ts = 0, 0.
+    self.wanted = wanted
+
+  def step(self, now: float) -> None:
+    if not self.wanted or now < self.next_ts:
+      return
+    try:
+      ok = HARDWARE.ensure_wifi_power_save(False)
+    except Exception:
+      cloudlog.exception("Error disabling Wi-Fi power save")
+      ok = False
+    self.failures = 0 if ok else self.failures + 1
+    self.next_ts = now + WIFI_PWRSAVE_BACKOFF_S[min(self.failures, len(WIFI_PWRSAVE_BACKOFF_S)) - 1] if self.failures else now
+
+
+wifi_power_save = WifiPowerSaveKeeper()
+
 
 class Chestnut:
   # flash before going onroad, modeld ignores chestnut until the product string matches
@@ -200,6 +231,7 @@ def hw_state_thread(end_event, hw_queue):
       except Exception:
         cloudlog.exception("Error getting hardware state")
 
+    wifi_power_save.step(time.monotonic())
     count += 1
     time.sleep(DT_HW)
 
@@ -432,8 +464,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     should_pwrsave = not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
     if should_pwrsave != pwrsave or (count == 0):
       HARDWARE.set_power_save(should_pwrsave)
-    elif not should_pwrsave:
-      HARDWARE.ensure_wifi_power_save(False)
+    wifi_power_save.request(not should_pwrsave)  # periodic enforcement runs on hw_state_thread
     pwrsave = should_pwrsave
 
     if should_start:

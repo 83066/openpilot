@@ -45,8 +45,46 @@ def boottime_ns() -> int:
   return time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
 
 
-def find_bgm1_peers(proc_tcp_path: str = "/proc/net/tcp") -> list[str]:
-  """IPv4 addresses this device has an ESTABLISHED connection to on BGM1_PORT (bigmodeld -> phone), in table order."""
+def bigmodeld_socket_inodes(proc_root: str = "/proc") -> set[str]:
+  """Socket inodes owned by a running bigmodeld process, so unrelated *:7070 sockets never match."""
+  inodes: set[str] = set()
+  try:
+    entries = list(Path(proc_root).iterdir())
+  except OSError:
+    return inodes
+  for entry in entries:
+    if not entry.name.isdigit():
+      continue
+    try:
+      comm = (entry / "comm").read_text().strip()
+    except OSError:
+      continue
+    if comm != "bigmodeld":
+      try:
+        argv0 = (entry / "cmdline").read_bytes().split(b"\x00", 1)[0].decode(errors="ignore")
+      except OSError:
+        continue
+      if Path(argv0).name != "bigmodeld":
+        continue
+    try:
+      fds = list((entry / "fd").iterdir())
+    except OSError:
+      continue
+    for fd in fds:
+      try:
+        target = os.readlink(fd)
+      except OSError:
+        continue
+      if target.startswith("socket:[") and target.endswith("]"):
+        inodes.add(target[8:-1])
+  return inodes
+
+
+def find_bgm1_peers(proc_tcp_path: str = "/proc/net/tcp", proc_root: str = "/proc") -> list[str]:
+  """IPv4 addresses bigmodeld has an ESTABLISHED connection to on BGM1_PORT (bigmodeld -> phone), in table order."""
+  inodes = bigmodeld_socket_inodes(proc_root)
+  if not inodes:
+    return []
   try:
     lines = Path(proc_tcp_path).read_text().splitlines()[1:]
   except OSError:  # not Linux / no procfs
@@ -54,7 +92,7 @@ def find_bgm1_peers(proc_tcp_path: str = "/proc/net/tcp") -> list[str]:
   peers = []
   for line in lines:
     fields = line.split()
-    if len(fields) < 4 or fields[3] != TCP_ESTABLISHED:
+    if len(fields) < 10 or fields[3] != TCP_ESTABLISHED or fields[9] not in inodes:
       continue
     try:
       addr, port = fields[2].split(":")  # rem_address: little-endian hex IPv4 ':' hex port
@@ -295,9 +333,9 @@ def configured_host(params=None) -> str | None:
   return host if host and host != "auto" else None
 
 
-def companion_peer(params=None, proc_tcp_path: str = "/proc/net/tcp") -> str | None:
+def companion_peer(params=None, proc_tcp_path: str = "/proc/net/tcp", proc_root: str = "/proc") -> str | None:
   """The phone: bigmodeld's established BGM1 peer, else a manual BigmodelServerHost IP."""
-  peers = find_bgm1_peers(proc_tcp_path)
+  peers = find_bgm1_peers(proc_tcp_path, proc_root)
   return peers[0] if peers else configured_host(params)
 
 

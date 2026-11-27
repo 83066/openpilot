@@ -339,6 +339,15 @@ class TestOvertakePulse(TestCase):
     self.setUp()
     t0 = self.start_pulse()
     self.assert_aborted(t0, lane_frame(29))  # fresh explicit 0x247 BLOCKED_LEFT
+    for name, bs in (("0x399 raw warning", (1, 0)), ("0x399 raw SNA", (3, 0))):
+      with self.subTest(name=name):
+        self.setUp()
+        t0 = self.start_pulse()
+        for t in (t0 + STEP, t0 + 2 * STEP):
+          self.assertEqual(self.tick(t, blindspot=bs), [], t - t0)
+        ot = self.adapter.turn_signals.auto_overtake
+        self.assertNotIn(ot.state, (S.OVERTAKING_LEFT, S.OVERTAKING_RIGHT))
+        self.assertEqual((ot.direction, self.adapter.turn_signals.overtake_turn), (0, 0))
     self.setUp()
     t0 = self.start_pulse()
     self.cs.rightBlindspot = True  # the other side does not matter

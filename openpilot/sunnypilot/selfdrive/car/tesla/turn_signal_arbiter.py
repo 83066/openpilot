@@ -36,12 +36,12 @@ class TurnSignalArbiter:
     # navigation or auto-overtake pulse at once instead of at the next update.
     if not self.ch.observe_frame(now_ns, address, data, source):
       self._cancel_overtake()
-      self.nav_turn = 0
+      self._release_nav()
     elif (address, source) == (0x311, 0):
       if self.overtake_turn and self._status_conflict(self.overtake_turn):
         self._cancel_overtake()
       if self.nav_turn and self._status_conflict(self.nav_turn):
-        self.nav_turn = 0
+        self._release_nav()
 
   def _status_conflict(self, direction: int) -> bool:
     own_status, opposite_status = self.stalk.blinker_status(DIRECTION_NAMES[direction])
@@ -89,11 +89,13 @@ class TurnSignalArbiter:
       return []
     name = DIRECTION_NAMES[self.overtake_turn]
     left = name == "left"
-    # Rechecked before every frame: TeslaAutoOvertake off, driver input, the opposite blinker, a same-side blind spot, a new
-    # explicit CH block, 0x311 hazards / opposite side, a stale 0x311, navigation or 0x24A abort the pulse.
+    # Rechecked before every frame: TeslaAutoOvertake off, driver input, the opposite blinker, loss of raw blind-spot
+    # clearance (warning or SNA), a new explicit CH block, 0x311 hazards / opposite side, a stale 0x311, navigation or
+    # 0x24A abort the pulse and clear the HUD.
+    raw_clear = gate is not None and (gate.blindSpotClearLeft if left else gate.blindSpotClearRight)
     if (not self.auto_overtake.enabled or not (car_control.enabled and car_control.latActive and cs.canValid) or
         driver_input(cs) or (cs.rightBlinker if left else cs.leftBlinker) or (cs.leftBlindspot if left else cs.rightBlindspot) or
-        not ch_available(self.overtake_turn, now_ns) or not self.stalk.warning_fresh(now_ns) or
+        not raw_clear or not ch_available(self.overtake_turn, now_ns) or not self.stalk.warning_fresh(now_ns) or
         self._status_conflict(self.overtake_turn) or nav_active or ch_conflict):
       self._cancel_overtake()
       return []
@@ -132,7 +134,7 @@ class TurnSignalArbiter:
           nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)):
       # Navigation turn signal (xpilot): below lane-change speed, no lateral/model gates; panda still needs engagement.
       turn = self.nav_turn_signal.update(self.sm['navStateSP'], cs.vEgo, cs.leftBlinker or cs.rightBlinker, ch_conflict)
-      if turn:
+      if turn and not (cs.leftBlindspot if turn == LEFT else cs.rightBlindspot) and ch_available(turn, now_ns):
         self._start_nav(turn, now_ns, True)
 
     if self.nav_own_until:
@@ -145,12 +147,18 @@ class TurnSignalArbiter:
     self.nav_owned = now_ns < self.nav_own_until
 
     pulse_over = now_ns - self.nav_pulse_ns >= PULSE_NS
-    if self.nav_turn_signal_pulse:
-      stop = not self.nav_enabled or not car_control.enabled or driver_input(cs) or pulse_over
-    else:
-      stop = not safe or not fresh or not model.navigationActive or not model.navigationModel or pulse_over
-    if stop or self.nav_turn == ch_conflict:
-      self.nav_turn = 0
+    if self.nav_turn:
+      nav_left = self.nav_turn == LEFT
+      if self.nav_turn_signal_pulse:
+        nav_obstructed = (cs.leftBlindspot if nav_left else cs.rightBlindspot) or not ch_available(self.nav_turn, now_ns)
+        cancel = not self.nav_enabled or not car_control.enabled or driver_input(cs) or nav_obstructed
+      else:
+        nav_obstructed = not ch_available(self.nav_turn, now_ns)
+        cancel = not safe or not fresh or not model.navigationActive or not model.navigationModel or nav_obstructed
+      if cancel or self.nav_turn == ch_conflict:
+        self._release_nav()
+      elif pulse_over:
+        self.nav_turn = 0
     # Auto-overtake only while 0x24A has nothing pending and navigation neither requests, signals nor owns the blinker.
     nav_active = bool(self.nav_turn or self.nav_owned or direction in (LEFT, RIGHT) or self.ch.pending != "none")
     overtake_sends = self._update_overtake(cs, car_control, now_ns, ch_available, gate, ch_conflict, nav_active, sm_now_ns)
@@ -161,6 +169,6 @@ class TurnSignalArbiter:
     if self.stalk.warning_fresh(now_ns):
       own_status, opposite_status = self.stalk.blinker_status(name)
       if opposite_status != 0 or own_status == 3:
-        self.nav_turn = 0
+        self._release_nav()
         return []
     return self.stalk.send(name, now_ns)

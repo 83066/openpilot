@@ -162,14 +162,30 @@ def test_wait_for_update_wakes_within_20ms_and_times_out():
   assert bridge.wait_for_update(1, 0.05) == 1 and 0.04 < time.monotonic() - start < 0.5
 
 
+def fake_proc(tmp_path, rows):
+  """Create a fake procfs tree with bigmodeld owning inode 1001 and an unrelated process owning inode 2002."""
+  proc = tmp_path / "proc"
+  for pid, comm, inode in (("101", "bigmodeld", "1001"), ("202", "otherd", "2002")):
+    fd_dir = proc / pid / "fd"
+    fd_dir.mkdir(parents=True)
+    (proc / pid / "comm").write_text(f"{comm}\n")
+    (fd_dir / "3").symlink_to(f"socket:[{inode}]")
+  tcp = tmp_path / "tcp"
+  tcp.write_text(PROC_TCP_HEADER + "".join(
+    f"   {i}: 0100007F:9C40 {rem} {st} 00000000:00000000 00:00000000 00000000  0 0 {inode}\n"
+    for i, (rem, st, inode) in enumerate(rows)))
+  return str(tcp), str(proc)
+
+
 def test_find_bgm1_peers_and_companion_peer_and_token(tmp_path, monkeypatch):
-  path = tmp_path / "tcp"
-  rows = (("1401A8C0:1B9E", "01"), ("1401A8C0:1B9E", "01"), ("1501A8C0:1B9E", "0A"), ("1601A8C0:1F90", "01"),
-          ("1701A8C0:1B9E", "01"), ("garbage", "01"))
-  path.write_text(PROC_TCP_HEADER + "".join(f"   {i}: 0100007F:9C40 {rem} {st} 00000000:00000000 00:00000000 00000000  0 0 1\n"
-                                            for i, (rem, st) in enumerate(rows)))
-  assert find_bgm1_peers(str(path)) == ["192.168.1.20", "192.168.1.23"]
-  assert find_bgm1_peers(str(tmp_path / "missing")) == []
+  rows = (("1401A8C0:1B9E", "01", "1001"), ("1401A8C0:1B9E", "01", "1001"), ("1501A8C0:1B9E", "0A", "1001"),
+          ("1601A8C0:1F90", "01", "1001"), ("1701A8C0:1B9E", "01", "1001"),
+          ("1801A8C0:1B9E", "01", "2002"),  # unrelated process on *:7070 must NOT be trusted
+          ("garbage", "01", "1001"))
+  path, proc = fake_proc(tmp_path, rows)
+  assert find_bgm1_peers(path, proc) == ["192.168.1.20", "192.168.1.23"]
+  assert find_bgm1_peers(str(tmp_path / "missing"), proc) == []
+  assert find_bgm1_peers(path, str(tmp_path / "no_proc")) == []
 
   class Params(dict):
     def get(self, key):
@@ -177,10 +193,10 @@ def test_find_bgm1_peers_and_companion_peer_and_token(tmp_path, monkeypatch):
         raise KeyError(key)  # UnknownKeyName on builds without the key
       return self[key]
 
-  assert companion_peer(Params(BigmodelServerHost=b"10.0.0.9"), str(path)) == "192.168.1.20"
-  assert companion_peer(Params(BigmodelServerHost=b"10.0.0.9"), str(tmp_path / "missing")) == "10.0.0.9"
-  assert companion_peer(Params(BigmodelServerHost="auto"), str(tmp_path / "missing")) is None
-  assert companion_peer(Params(BigmodelServerHost=None), str(tmp_path / "missing")) is None
+  assert companion_peer(Params(BigmodelServerHost=b"10.0.0.9"), path, proc) == "192.168.1.20"
+  assert companion_peer(Params(BigmodelServerHost=b"10.0.0.9"), str(tmp_path / "missing"), proc) == "10.0.0.9"
+  assert companion_peer(Params(BigmodelServerHost="auto"), str(tmp_path / "missing"), proc) is None
+  assert companion_peer(Params(BigmodelServerHost=None), str(tmp_path / "missing"), proc) is None
   monkeypatch.delenv("XLINK_COMPANION_TOKEN", raising=False)
   assert companion_token(Params()) is None and companion_token(Params(XlinkCompanionToken=b" t1 ")) == "t1"
   assert companion_token(Params(XlinkCompanionToken="")) is None

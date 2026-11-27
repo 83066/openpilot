@@ -303,3 +303,19 @@ class TestTurnSignalPriority(TestCase):
     self.cs.rightBlinker, self.cs.leftBlinker = False, True
     self.send(BASE + 600_000_000)
     self.assertFalse(self.arbiter.nav_owned)  # released ownership does not return
+
+  def test_nav_turn_aborts_and_releases_ownership_on_new_obstruction(self):
+    for name, obstruct in (
+      ("0x247 BLOCKED_LEFT", lambda now: setattr(self.adapter.lane_gate, "lane_status", 29) or setattr(self.adapter.lane_gate, "lane_status_ns", now)),
+      ("leftBlindspot", lambda _now: setattr(self.cs, "leftBlindspot", True)),
+    ):
+      with self.subTest(name=name):
+        self.setUp()
+        self.nav_turn_left(BASE, BASE / 1e9)
+        self.assertEqual([send.dat[2] & 15 for send in self.send()], [6])
+        self.assertTrue(self.arbiter.nav_owned)
+        now = BASE + 50_000_000
+        self.arbiter.observe_frame(now, 0x249, stock(6), 1)
+        obstruct(now)
+        self.assertEqual(self.send(now), [])
+        self.assertEqual((self.arbiter.nav_turn, self.arbiter.nav_owned, self.arbiter.nav_owned_dir), (0, False, 0))

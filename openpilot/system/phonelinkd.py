@@ -23,19 +23,20 @@ FRESH_S = 1.5         # a sample older than this (at receive, or vs the newest s
 SSE_KEEPALIVE_S = 10.0
 
 
-def is_bgm1_peer(ip: str, proc_tcp_path: str = '/proc/net/tcp') -> bool:
-  """True when this device has an ESTABLISHED IPv4 connection to ip:BGM1_PORT (bigmodeld -> phone)."""
-  return ip in find_bgm1_peers(proc_tcp_path)
+def is_bgm1_peer(ip: str, proc_tcp_path: str = '/proc/net/tcp', proc_root: str = '/proc') -> bool:
+  """True when bigmodeld has an ESTABLISHED IPv4 connection to ip:BGM1_PORT (bigmodeld -> phone)."""
+  return ip in find_bgm1_peers(proc_tcp_path, proc_root)
 
 
-def is_gps_authorized(client_ip: str, proc_tcp_path: str = '/proc/net/tcp', configured_host: str | None = None) -> bool:
-  """GPS is only for the phone: an active BGM1 peer, the configured BigmodelServerHost, or loopback for on-device tests."""
+def is_gps_authorized(client_ip: str, proc_tcp_path: str = '/proc/net/tcp', configured_host: str | None = None,
+                      proc_root: str = '/proc') -> bool:
+  """GPS is only for the phone: an active bigmodeld BGM1 peer, the configured BigmodelServerHost, or loopback for on-device tests."""
   try:
     if ipaddress.ip_address(client_ip).is_loopback:
       return True
   except ValueError:
     return False
-  return client_ip == configured_host or is_bgm1_peer(client_ip, proc_tcp_path)
+  return client_ip == configured_host or is_bgm1_peer(client_ip, proc_tcp_path, proc_root)
 
 
 class SampleBuffer:

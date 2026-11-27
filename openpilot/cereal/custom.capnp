@@ -519,7 +519,21 @@ struct TeslaLaneGate {
   turnIntentFresh @11 :Bool;
   turnArmed @12 :Bool;  # a neutral 0x24A was seen; the next request may pulse
   turnPending @13 :UInt8;  # requested or pulsing direction
-  rejectedFrames @14 :UInt32;  # bus 1 0x24A / 0x247 / 0x399 frames whose length is not 8
+  rejectedFrames @14 :UInt32;  # bus 1 0x24A / 0x247 / 0x399 / 0x5D9 / 0x389 frames whose length is not 8
+  # Read-only CH diagnostics (never block a lane change). Stale values stay readable next to their fresh flag.
+  plannerState @15 :UInt8;  # 0x24A DAS_plannerState: 5 wait for side obstacle, 6 wait for forward obstacle
+  offsetSide @16 :UInt8;  # 0x24A DAS_offsetSide: 0 none, 1 right object, 2 left object, 3 both
+  visualDebugFresh @17 :Bool;  # 0x24A within 750 ms
+  alcInternalState @18 :UInt8;  # 0x247 DAS_alcInternalState (laneStatusFresh)
+  behaviorReport @19 :UInt8;  # 0x247 DAS_behaviorReport (laneStatusFresh)
+  leftLaneTargetDx @20 :Float32;  # 0x5D9 mux 4 DAS_closestLeftLaneTargetDx in m; 0 = NO_TARGET
+  rightLaneTargetDx @21 :Float32;  # 0x5D9 mux 4 DAS_closestRightLaneTargetDx in m; 0 = NO_TARGET
+  carLogMux4Fresh @22 :Bool;  # 0x5D9 mux 4 within 2.5 s (each mux repeats at ~1 Hz)
+  carLogAlcState @23 :UInt8;  # 0x5D9 mux 0 bits 15..17
+  carLogAlcAbortReason @24 :UInt8;  # 0x5D9 mux 0 bits 11..14
+  carLogMux0Fresh @25 :Bool;  # 0x5D9 mux 0 within 2.5 s
+  ppOffsetDesiredM @26 :Float32;  # 0x389 DAS_ppOffsetDesiredRamp in m; 0 when never seen
+  status2Fresh @27 :Bool;  # 0x389 within 750 ms
 }
 
 struct TeslaRoadContext {

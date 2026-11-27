@@ -12,11 +12,15 @@ def test_each_obstacle_switch_both_sides():
   for key, request, status in [('TeslaLaneRequestCheck', 20, 0), ('TeslaLaneRequestCheck', 21, 0),
                               ('TeslaLaneSideCheck', 0, 11), ('TeslaLaneSideCheck', 0, 12),
                               ('TeslaLaneFrontCheck', 0, 13), ('TeslaLaneFrontCheck', 0, 14),
-                              ('TeslaLaneTtcCheck', 0, 22), ('TeslaLaneTtcCheck', 0, 24)]:
+                              ('TeslaLaneTtcCheck', 0, 22), ('TeslaLaneTtcCheck', 0, 24),
+                              ('TeslaLaneSideCheck', 7, 0), ('TeslaLaneSideCheck', 8, 0), ('TeslaLaneSideCheck', 10, 0),
+                              ('TeslaLaneSideCheck', 12, 0), ('TeslaLaneSideCheck', 13, 0), ('TeslaLaneSideCheck', 15, 0),
+                              ('TeslaLaneSideCheck', 0, 15), ('TeslaLaneSideCheck', 0, 16),
+                              ('TeslaLaneTtcCheck', 0, 23), ('TeslaLaneTtcCheck', 0, 25)]:
     a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
     a.lane_gate.lane_status, a.lane_gate.lane_status_ns = 10, 1_000_000_000
     a.lane_gate.request_status, a.lane_gate.auto_lane_status, a.lane_gate.auto_lane_status_ns = request, status, 1_000_000_000
-    side = 'Left' if request == 20 or status in (11, 13, 22) else 'Right'
+    side = 'Left' if request in (20, 7, 8, 10) or status in (11, 13, 15, 22, 23) else 'Right'
     state = messaging.new_message('carStateSP').carStateSP
     cs = SimpleNamespace(leftBlindspot=False, rightBlindspot=False)
     for enabled in (True, False, True):
@@ -136,6 +140,20 @@ def test_ch_debug_lines_and_overlay():
   text = '\n'.join(hud.ch_debug_lines(gate))
   for part in ('0x24A=right (stale)', 'pending=none', 'TX=off', '(missing)'):
     assert part in text, (part, text)
+
+  # Third line: read-only diagnostics; stale or NO_TARGET values show as --.
+  lines = hud.ch_debug_lines(gate)
+  assert len(lines) == 3 and lines[2] == '0x5D9 L=-- R=-- m0=-- 0x24A plan=-- off=-- 0x247 alc=-- rep=-- 0x389 off=--', lines
+  gate.carLogMux4Fresh = gate.carLogMux0Fresh = gate.visualDebugFresh = gate.status2Fresh = gate.laneStatusFresh = True
+  gate.leftLaneTargetDx, gate.rightLaneTargetDx = 1.25, 0.0
+  gate.carLogAlcState, gate.carLogAlcAbortReason = 6, 0
+  gate.plannerState, gate.offsetSide, gate.alcInternalState, gate.behaviorReport = 5, 2, 6, 8
+  gate.ppOffsetDesiredM = -0.28
+  assert hud.ch_debug_lines(gate)[2] == \
+    '0x5D9 L=1.2m R=-- m0=6/0 0x24A plan=5 off=2 0x247 alc=6 rep=8 0x389 off=-0.28m', hud.ch_debug_lines(gate)
+  gate.ppOffsetDesiredM, gate.rightLaneTargetDx, gate.carLogMux4Fresh = 0.0, 3.0, False
+  assert hud.ch_debug_lines(gate)[2].startswith('0x5D9 L=-- R=-- m0=6/0'), hud.ch_debug_lines(gate)
+  assert hud.ch_debug_lines(gate)[2].endswith('0x389 off=+0.00m'), hud.ch_debug_lines(gate)
 
   class SM(dict):
     recv_frame = {'carStateSP': 1}

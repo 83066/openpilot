@@ -1,5 +1,7 @@
 """Offline Params -> CarParamsSP -> bus 1 CH CAN over IPC -> card adapter -> Panda safety. No vehicle or radio I/O.
 
+Also covers the 0x247 side-obstacle codes and the read-only 0x24A / 0x5D9 / 0x389 diagnostics.
+
 python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ch_can_e2e
 """
 import time
@@ -17,7 +19,8 @@ from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CONTEXT_SERVICES, TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import initialization_snapshot
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import auto_frame, intent_frame, lane_frame
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import (auto_frame, car_log_frame, intent_frame, lane_frame,
+                                                                       status2_frame, visual_frame)
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import create_stalk_frame, stalk_checksum
 
 
@@ -82,11 +85,13 @@ def main():
     assert can(stock(), warning, intent_frame("left")) == [], "first request must wait for a neutral"
     assert can(intent_frame("none")) == []
     misparse = (intent_frame("left", dlc=1), intent_frame("left", src=0), intent_frame("left", src=2),
-                auto_frame(14, dlc=3), lane_frame(1, 21, dlc=7))
+                auto_frame(14, dlc=3), lane_frame(1, 21, dlc=7), car_log_frame(4, 99, 99, dlc=7), status2_frame(200, dlc=3),
+                car_log_frame(4, 99, 99, src=0), status2_frame(200, src=2))
     assert can(*misparse) == [] and can(stock(), warning) == [], "short or foreign 0x24A must not trigger"
     assert adapter.turn_signals.ch.direction == "none"
     state = gate()
-    assert state.teslaLaneGate.rejectedFrames == 3 and state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+    assert state.teslaLaneGate.rejectedFrames == 5 and state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+    assert not (state.teslaLaneGate.carLogMux4Fresh or state.teslaLaneGate.status2Fresh), "short or foreign 0x5D9/0x389 parsed"
     assert can(intent_frame("left")) == [], "a rejected 0x24A requires a new neutral"
 
     assert can(intent_frame("none")) == []
@@ -104,6 +109,24 @@ def main():
     state = gate()
     assert state.laneChangeLeftAllowed and not state.teslaLaneGate.laneStatusFresh, "0x247 must expire after 750 ms"
 
+    # 0x247 side obstacle 7 blocks left; camera-invalid 9 does not; diagnostics decode but never block.
+    can(lane_frame(10, 7))
+    state = gate()
+    assert not state.laneChangeLeftAllowed and state.laneChangeLeftObstacle and state.laneTurnLeftBlocked, "0x247 7 must block"
+    assert state.laneChangeRightAllowed and not adapter.lane_gate.ch_available(-1, time.monotonic_ns())
+    can(lane_frame(10, 9, alc=6, report=8), visual_frame("none", planner=5, offset=2), car_log_frame(4, 20, 0),
+        (0x5D9, bytes.fromhex("1003030000000000"), 1), car_log_frame(2), status2_frame(128 + 25))
+    gate_state = gate()
+    lg = gate_state.teslaLaneGate
+    assert gate_state.laneChangeLeftAllowed and gate_state.laneChangeRightAllowed and not gate_state.laneTurnLeftBlocked
+    assert (lg.plannerState, lg.offsetSide, lg.alcInternalState, lg.behaviorReport) == (5, 2, 6, 8), lg
+    assert (lg.leftLaneTargetDx, lg.rightLaneTargetDx, lg.carLogAlcState, lg.carLogAlcAbortReason) == (1.25, 0.0, 6, 0), lg
+    assert abs(lg.ppOffsetDesiredM - 0.25) < 1e-5 and lg.visualDebugFresh and lg.carLogMux4Fresh and lg.carLogMux0Fresh
+    assert lg.status2Fresh and lg.rejectedFrames == 5, lg
+    time.sleep(.8)
+    lg = gate().teslaLaneGate
+    assert not (lg.visualDebugFresh or lg.status2Fresh) and lg.carLogMux4Fresh and lg.carLogMux0Fresh, "0x5D9 uses 2.5 s"
+
     params.put_bool("TeslaChCan", False, block=True)
     adapter.nav_param_ns = 0
     adapter.service_params(params)
@@ -111,6 +134,7 @@ def main():
     can(lane_frame(1))
     state = gate()
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed and not state.teslaLaneGate.laneStatusSeen
+    assert not (state.teslaLaneGate.carLogMux4Fresh or state.teslaLaneGate.carLogMux0Fresh), "TeslaChCan off clears 0x5D9"
 
     stock()  # fresh template, so only the missing engagement rejects the clone
     safety.set_controls_allowed(False)
@@ -126,7 +150,7 @@ def main():
     params.put_bool("TeslaChTurnSignal", False, block=True)
     _, cp_sp_off = car_params(params)
     assert cp_sp_off.flags == 0 and cp_sp_off.safetyParam == 0
-    print("CH_CAN_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_OK", sends[0].dat.hex())
+    print("CH_CAN_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_DIAG_OK", sends[0].dat.hex())
 
 
 if __name__ == "__main__":

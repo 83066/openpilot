@@ -32,7 +32,7 @@ CONTEXT_SERVICES = ("selfdriveStateSP", "modelV2", "modelDataV2SP", "navStateSP"
 CH_BUS = 1
 CH_DLC = 8
 CH_INTENT_ADDRESS = 0x24A
-CH_ADDRESSES = (CH_INTENT_ADDRESS, 0x247, 0x399)
+CH_ADDRESSES = (CH_INTENT_ADDRESS, 0x247, 0x399, 0x5D9, 0x389)
 DIRECTION_CODES = {"none": 0, "left": 1, "right": 2}
 
 
@@ -150,11 +150,10 @@ class TeslaCardAdapter:
       self.lane_gate.rejected_frames += 1
       if address == CH_INTENT_ADDRESS:
         self.turn_signals.ch.reject()
-      return  # never parsed; 0x247 / 0x399 keep their own timestamps and expire on their own
+      return  # never parsed; cached lane gate frames keep their own timestamps and expire on their own
     if address == CH_INTENT_ADDRESS:
       self.turn_signals.ch.observe_intent(decode_intent(data), mono_time)
-    else:
-      self.lane_gate.observe_status(address, data, mono_time)
+    self.lane_gate.observe_status(address, data, mono_time)  # 0x24A also carries read-only planner diagnostics
 
   def configure_ch(self, enabled: bool, turn_signal: bool) -> None:
     """TeslaChCan selects bus 1 CH frames; 0x24A may also pulse 0x249 when the CH_TURN_SIGNAL CarParamsSP flag is set."""

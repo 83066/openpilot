@@ -83,13 +83,13 @@ class LaneChangeSettingsLayout(Widget):
        tr_noop("Left 20 / right 21. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
                "is shown as skipped. Takes about one second. Change while parked.")),
       ("TeslaLaneSideCheck", tr_noop("0x399 Side Obstacle Check"),
-       tr_noop("Left 11 / right 12. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
-               "is shown as skipped. Takes about one second. Change while parked.")),
+       tr_noop("0x399 left 11/15, right 12/16; 0x247 left 7/8/10, right 12/13/15. On by default. When off, this check does not "
+               "block the start or trigger a recheck, but the reason is shown as skipped. Takes about one second. Change while parked.")),
       ("TeslaLaneFrontCheck", tr_noop("0x399 Front Obstacle Check"),
        tr_noop("Left 13 / right 14. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
                "is shown as skipped. Takes about one second. Change while parked.")),
       ("TeslaLaneTtcCheck", tr_noop("0x399 Time-to-Collision Check"),
-       tr_noop("Left 22 / right 24. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
+       tr_noop("Left 22/23 / right 24/25. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
                "is shown as skipped. Takes about one second. Change while parked.")),
       ("LaneChangeRecheck", tr_noop("Recheck Obstacles During Lane Change"),
        tr_noop("When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, "

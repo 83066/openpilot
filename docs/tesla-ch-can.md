@@ -11,28 +11,33 @@
 
 | ID | 频率 | 字段 |
 | --- | --- | --- |
-| `0x24A` | 10 Hz | `data[7] & 3`：2 左、3 右、0/1 无 |
-| `0x247` | 10 Hz | `val = int.from_bytes(data, "little")`；`laneChangeState = (val >> 50) & 0x3F`，`requestedBehaviorStatus = (val >> 40) & 0x1F` |
+| `0x24A` | 10 Hz | `data[7] & 3`：2 左、3 右、0/1 无；只读诊断 `plannerState = (val >> 28) & 0xF`（5 等待侧方障碍、6 等待前方障碍），`offsetSide = (val >> 14) & 0x3`（0 无、1 右侧物体、2 左侧物体、3 两侧） |
+| `0x247` | 10 Hz | `val = int.from_bytes(data, "little")`；`laneChangeState = (val >> 50) & 0x3F`，`requestedBehaviorStatus = (val >> 40) & 0x1F`；只读诊断 `alcInternalState = (val >> 12) & 0xF`，`behaviorReport = (val >> 16) & 0x7F` |
 | `0x399` | ~3.6 Hz | `autoLaneChangeState = (val >> 46) & 0x1F` |
+| `0x5D9` | ~5 Hz（5 个 mux 轮换，单个 mux 约 1 Hz） | 只读诊断。`mux = val & 0xF`。mux 4：`leftLaneTargetDx = ((val >> 28) & 0xFFF) * 0.0625`，`rightLaneTargetDx = ((val >> 40) & 0xFFF) * 0.0625`（m，0 为 NO_TARGET）。mux 0：`carLogAlcAbortReason = (val >> 11) & 0xF`，`carLogAlcState = (val >> 15) & 0x7`（实车样本 `10 03 03 00 00 00 00 00` 为 6/0）。其他 mux 忽略 |
+| `0x389` | ~2.5–3.6 Hz | 只读诊断。`ppOffsetDesiredM = (((val >> 40) & 0xFF) - 128) * 0.01`（原始值 128 为 0.00 m，无偏移） |
 
 防误解析：
 
 - bus 0 / 2 上的同 ID 帧完全忽略（bus 0 的 `0x399` 是 TrafficLight）。
 - bus 1 上长度不是 8 的 `0x24A`：不解析、不续期，并解除武装，下一次请求必须先见到无方向。
-- bus 1 上长度不是 8 的 `0x247` / `0x399`：不解析、不续期、也不撤销，已缓存状态按 750 ms 自然过期。
-  门控在缺数据时放行，所以撤销反而会放宽限制。
+- bus 1 上长度不是 8 的 `0x247` / `0x399` / `0x5D9` / `0x389`：不解析、不续期、也不撤销，已缓存状态按各自窗口自然过期。
+  门控在缺数据时放行，所以撤销反而会放宽限制。长度错误的 `0x24A` 同样不会清掉已缓存的 `plannerState` / `offsetSide`。
+- 8 字节 `0x5D9` 的 mux 1/2/3 等是合法帧：直接忽略，不计入 `rejectedFrames`，也不续期 mux 0 / mux 4。
 - 每类错误长度帧都计入 `teslaLaneGate.rejectedFrames`，方便确认网关配置。
 - card 的 `can` 列表不带 IDE 位，所以 Python 无法区分标准帧和数值相同的扩展帧，只能依赖 bus + 长度。
 
 时间戳使用帧所属 `can` 消息的 `logMonoTime`（pandad 的 CLOCK_MONOTONIC，与 card 的 `time.monotonic_ns()` 同源）。
-三类帧各自独立计时：`0x24A` 2 s（`INTENT_FRESH_NS`），`0x247` / `0x399` 750 ms（`CH_FRESH_NS`）。
+各类帧各自独立计时：`0x24A` 转向意图 2 s（`INTENT_FRESH_NS`）；`0x24A` 诊断、`0x247`、`0x399`、`0x389` 750 ms（`CH_FRESH_NS`）；
+`0x5D9` mux 0 和 mux 4 各自 2.5 s（`CAR_LOG_FRESH_NS`，因为每个 mux 约 1 Hz）。`0x247` 的诊断字段 `alcInternalState` /
+`behaviorReport` 没有单独的 fresh 标志，与 `laneStatus` / `requestStatus` 共用 `laneStatusFresh`。
 其他 CAN 帧不会续期或撤销它们。同一 `can` 消息里的多帧共用时间戳，按顺序逐帧处理。
 
 ## 设置
 
 设置 → 转向 → 变道：
 
-- `TeslaChCan`（CH CAN 报文（Bus 1），默认关）：读取上述三类帧，驱动变道门控和 CH 意图跟踪；同时在驾驶界面显示 CH CAN 调试信息，
+- `TeslaChCan`（CH CAN 报文（Bus 1），默认关）：读取上述报文，驱动变道门控和 CH 意图跟踪；同时在驾驶界面显示 CH CAN 调试信息，
   不需要开 Developer UI。运行中切换约 1 秒内生效；关闭时立即清空缓存的 CH 状态。
 - `TeslaChTurnSignal`（CH CAN 转向灯，默认关，依赖 `TeslaChCan`）：允许 `0x24A` 触发 `0x249` 拨杆脉冲。
   它在指纹识别时写入 `CarParamsSP.flags` 的 `CH_TURN_SIGNAL` 和 Panda `safetyParam` 的 `CH_TURN_SIGNAL = 4096`，下次驾驶生效。
@@ -55,21 +60,62 @@ checksum、≥50 ms 间隔、每 10 s 最多 30 帧。所以没有 `0x3DF` 指�
 `TeslaChTurnSignal` 关闭时，CH 意图仍会被跟踪：新鲜的反向 CH 请求仍会阻止导航往反方向打灯，但不会发送 `0x249`。
 CH 请求受阻时不回退到导航来绕过限制，CH 请求会打断导航脉冲，来源切换保留冷却。
 
-## CH 变道门控（未变）
+## CH 变道门控
 
-`0x247.laneChangeState`：8 左、9 右、10 双侧可用；0、2、3、4 不阻止；其他新鲜值阻止。
-`requestedBehaviorStatus` 20/21 为左/右慢车；`0x399` 11/12 侧方、13/14 前方、22/24 TTC。
+`0x247.laneChangeState` 放行值（`ch_lane_gate.py` 的 `SIDES`）：左侧 8（左侧可用）/ 10（双侧可用）/ 27（正在向左变道），
+右侧 9（右侧可用）/ 10 / 28（正在向右变道）；0、2、3、4 不阻止；其他新鲜值阻止该侧（`TeslaLanePermissionCheck`）。
+
+| 报文 | 左 | 右 | 开关 | 含义 |
+| --- | --- | --- | --- | --- |
+| `0x247.requestedBehaviorStatus` | 20 | 21 | `TeslaLaneRequestCheck` | 目标车道慢车 |
+| `0x247.requestedBehaviorStatus` | 7 / 8 / 10 | 12 / 13 / 15 | `TeslaLaneSideCheck` | 超声波 / 盲区摄像头 / 两者受阻 |
+| `0x399.autoLaneChangeState` | 11 / 15 | 12 / 16 | `TeslaLaneSideCheck` | 等待侧方障碍 / 因侧方障碍中止 |
+| `0x399.autoLaneChangeState` | 13 | 14 | `TeslaLaneFrontCheck` | 等待前方障碍 |
+| `0x399.autoLaneChangeState` | 22 / 23 | 24 / 25 | `TeslaLaneTtcCheck` | TTC / TTC 加超声波受限 |
+
+`requestedBehaviorStatus` 9/14（盲区摄像头无效）和 11/16（车道线类型）**不**当作侧方障碍，不阻止，
+避免把摄像头失效或车道线类型误判成“旁边有车”。上表除慢车 20/21 外都计入 `laneChange*Obstacle` 和路口转弯阻止
+`laneTurn*Blocked`；慢车 20/21 只计入 `laneChange*Obstacle`。关闭对应开关后，原因显示为已跳过。
 缺失或过期数据放行，HUD 显示为已跳过（missing/stale）。
+
+`0x24A` / `0x5D9` / `0x389` 和 `0x247` 的 `alcInternalState` / `behaviorReport` 只读：发布到 `teslaLaneGate` 并显示在 HUD，
+不影响任何变道或转弯判定。
 
 ## 调试信息
 
 `carStateSP.teslaLaneGate` 新增字段（只追加，旧字段编号不变）：`chEnabled`、`turnSignalEnabled`、`turnIntent`、
-`turnIntentFresh`、`turnArmed`、`turnPending`、`rejectedFrames`。HUD 顶部两行：
+`turnIntentFresh`、`turnArmed`、`turnPending`、`rejectedFrames`（@8–@14），以及只读诊断（@15–@27）：
+`plannerState`、`offsetSide`、`visualDebugFresh`、`alcInternalState`、`behaviorReport`、`leftLaneTargetDx`、`rightLaneTargetDx`、
+`carLogMux4Fresh`、`carLogAlcState`、`carLogAlcAbortReason`、`carLogMux0Fresh`、`ppOffsetDesiredM`、`status2Fresh`。
+过期值保留可读，旁边的 fresh 标志说明是否新鲜；从未收到 `0x389` 时 `ppOffsetDesiredM` 为 0。HUD 顶部三行：
 
 ```
 CH CAN 0x24A=left (fresh) armed=no pending=left TX=on
 0x247 lane=10 req=0 (fresh) 0x399 auto=0 (fresh) bad DLC=0
+0x5D9 L=1.2m R=-- m0=6/0 0x24A plan=0 off=0 0x247 alc=6 rep=8 0x389 off=+0.00m
 ```
+
+第三行每组按各自的 fresh 标志显示，不新鲜时为 `--`：
+`0x5D9` `L`/`R` 用 `carLogMux4Fresh`（为 0 即 NO_TARGET 时也显示 `--`），`m0` 用 `carLogMux0Fresh`，
+`0x24A` `plan`/`off` 用 `visualDebugFresh`，`0x389` `off` 用 `status2Fresh`。这四个标志是 @15–@27 新增字段，
+回放旧日志时默认为 false，所以显示 `--`。`0x247` `alc`/`rep` 用 `laneStatusFresh`：`0x247` 缺失或过期时显示 `--`；
+但旧日志（Phase 1 之前，schema 里没有 @18/@19）只要 `laneStatusFresh` 为 true，就会显示默认值 `0`，不是 `--`。
+
+## 离线侧车对齐
+
+```sh
+tools/tesla_ch_side_audit.py <rlog> [--threshold 8] [--csv out.csv]
+tools/tesla_ch_side_audit.py --self-test
+```
+
+按时间输出 bus 1 的 `0x5D9`（mux 4 L/R Dx、mux 0 alc/abort）、`0x247`、`0x24A`、`0x399`、`0x389`、`0x3E9`、`0x5E9`（m329/m271/m272），
+bus 0/2 的 AP-PARTY `0x39B`，以及 `carState`（vEgo、转向灯、盲区、cruise）。它标出场景 1：新鲜的同侧 `0 < Dx <= threshold`
+（mux 4 在 2.5 s 内），且至少一个新鲜（750 ms 内）有效的盲区来源（`0x399`、`0x39B`、`carState`）报告同侧无车、
+没有新鲜来源报警的时间窗，并给出该窗口到同侧 `0x399` / `0x39B` `blindSpotRear` 首次变为 1/2 的提前量。
+盲区电平与 `opendbc/car/tesla/carstate.py` 一致：1/2 报警，0 无车，3（SNA）无效，既不算无车也不算报警。
+没有盲区数据或只有过期/SNA 数据时不开窗口。mux 4 或盲区证据过期时，窗口在确切过期时刻结束，之后的新帧开新窗口。
+同一 `can` 消息里的帧先全部应用，再判定窗口。
+`0x3E9` / `0x5E9` 布局取自 talas9/tesla-can-signal-db 的 Model Y 2026.26.6.5（提交 4850104d）VEH/CH DBC，未在本车逐位核验。
 
 `bleTurnIntent`（Event 槽 138）和 `services.py` 里的同名服务保留，但已经没有发布者，只用于回放旧日志。
 用新代码重跑旧 BLE 日志不会复现当时的 CH 行为，因为那些日志的 bus 1 上没有 CH 帧。
@@ -82,6 +128,7 @@ pytest openpilot/sunnypilot/selfdrive/car/tesla/tests openpilot/sunnypilot/selfd
   openpilot/selfdrive/ui/tests/test_ch_gate_switches.py
 pytest opendbc_repo/opendbc/safety/tests/test_tesla.py opendbc_repo/opendbc/car/tesla/tests/test_tesla.py
 python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ch_can_e2e
+python tools/tesla_ch_side_audit.py --self-test
 ```
 
 E2E 使用隔离的 Params/IPC：序列化的 `can` 消息 → `can_capnp_to_list` → card 适配器 → 编译后的 Panda 安全库，不向真实 CAN 发包。

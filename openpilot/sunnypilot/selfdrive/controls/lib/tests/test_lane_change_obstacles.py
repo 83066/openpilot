@@ -104,12 +104,16 @@ class TestObstaclePath(OpenpilotTestCase):
     for key, request, status in [('TeslaLaneRequestCheck', 20, 0), ('TeslaLaneRequestCheck', 21, 0),
                                  ('TeslaLaneSideCheck', 0, 11), ('TeslaLaneSideCheck', 0, 12),
                                  ('TeslaLaneFrontCheck', 0, 13), ('TeslaLaneFrontCheck', 0, 14),
-                                 ('TeslaLaneTtcCheck', 0, 22), ('TeslaLaneTtcCheck', 0, 24)]:
+                                 ('TeslaLaneTtcCheck', 0, 22), ('TeslaLaneTtcCheck', 0, 24),
+                                 ('TeslaLaneSideCheck', 7, 0), ('TeslaLaneSideCheck', 8, 0), ('TeslaLaneSideCheck', 10, 0),
+                                 ('TeslaLaneSideCheck', 12, 0), ('TeslaLaneSideCheck', 13, 0), ('TeslaLaneSideCheck', 15, 0),
+                                 ('TeslaLaneSideCheck', 0, 15), ('TeslaLaneSideCheck', 0, 16),
+                                 ('TeslaLaneTtcCheck', 0, 23), ('TeslaLaneTtcCheck', 0, 25)]:
       adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
       gate = adapter.lane_gate
       gate.lane_status, gate.lane_status_ns = 10, STAMP
       gate.request_status, gate.auto_lane_status, gate.auto_lane_status_ns = request, status, STAMP
-      side = 'Left' if request == 20 or status in (11, 13, 22) else 'Right'
+      side = 'Left' if request in (20, 7, 8, 10) or status in (11, 13, 15, 22, 23) else 'Right'
       state = messaging.new_message('carStateSP').carStateSP
       for enabled in (True, False, True):
         gate.checks[key] = enabled
@@ -130,8 +134,9 @@ class TestObstaclePath(OpenpilotTestCase):
         adapter = ch_adapter(lane_frame(10, req), auto_frame(alc))
         state = messaging.new_message('carStateSP').carStateSP
         adapter.publish_state(state, STAMP + 1)
-        assert state.laneChangeLeftObstacle == (req == 20 or alc in (11, 13, 22))
-        assert state.laneChangeRightObstacle == (req == 21 or alc in (12, 14, 24))
+        # 0x247 9/14 (camera invalid) and 11/16 (lane type) are never side obstacles.
+        assert state.laneChangeLeftObstacle == (req in (20, 7, 8, 10) or alc in (11, 13, 15, 22, 23))
+        assert state.laneChangeRightObstacle == (req in (21, 12, 13, 15) or alc in (12, 14, 16, 24, 25))
     # A short same-ID frame neither replaces, renews nor revokes the cached 8-byte CH state.
     for invalid in (auto_frame(0, dlc=3), auto_frame(0, dlc=7), lane_frame(1, dlc=7)):
       adapter = ch_adapter(lane_frame(10), auto_frame(14))

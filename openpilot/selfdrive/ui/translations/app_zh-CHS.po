@@ -959,6 +959,14 @@ msgstr "0x399 碰撞时间限制检查"
 msgid "0x399 lane change status"
 msgstr "0x399 变道状态"
 
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Aborted: left-side obstacle present"
+msgstr "已中止：左侧有障碍物"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Aborted: right-side obstacle present"
+msgstr "已中止：右侧有障碍物"
+
 #: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
 msgid "Autopilot is canceling"
 msgstr "Autopilot 正在中止"
@@ -1208,8 +1216,8 @@ msgid "Left"
 msgstr "左"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
-msgid "Left 11 / right 12. On by default. When off, this check does not block the start or trigger a recheck, but the reason is shown as skipped. Takes about one second. Change while parked."
-msgstr "左11/右12。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"
+msgid "0x399 left 11/15, right 12/16; 0x247 left 7/8/10, right 12/13/15. On by default. When off, this check does not block the start or trigger a recheck, but the reason is shown as skipped. Takes about one second. Change while parked."
+msgstr "0x399 左11/15、右12/16；0x247 左7/8/10、右12/13/15。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
 msgid "Left 13 / right 14. On by default. When off, this check does not block the start or trigger a recheck, but the reason is shown as skipped. Takes about one second. Change while parked."
@@ -1220,8 +1228,8 @@ msgid "Left 20 / right 21. On by default. When off, this check does not block th
 msgstr "左20/右21。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
-msgid "Left 22 / right 24. On by default. When off, this check does not block the start or trigger a recheck, but the reason is shown as skipped. Takes about one second. Change while parked."
-msgstr "左22/右24。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"
+msgid "Left 22/23 / right 24/25. On by default. When off, this check does not block the start or trigger a recheck, but the reason is shown as skipped. Takes about one second. Change while parked."
+msgstr "左22/23/右24/25。默认开启；关闭后此项不再阻止启动或触发中途复查，命中原因仍显示为已跳过。约1秒生效，请停车操作。"
 
 #: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
 msgid "Left side blocked"
@@ -1234,6 +1242,22 @@ msgstr "左侧目标车过慢"
 #: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
 msgid "Left-side time-to-collision restriction"
 msgstr "左侧车辆碰撞时间受限"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Left blind-spot camera blocked"
+msgstr "左侧盲区摄像头受阻"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Left ultrasound and camera blocked"
+msgstr "左侧超声波和摄像头受阻"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Left ultrasound blocked"
+msgstr "左侧超声波受阻"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Left-side TTC and ultrasonic restriction"
+msgstr "左侧碰撞时间及超声波受限"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/vehicle/brands/tesla.py
 msgid "Light the affected side in steady red when a vehicle is detected in the blind spot. Brightness follows the car's light or dark theme, with low beams as a fallback."
@@ -1350,6 +1374,22 @@ msgstr "右侧目标车过慢"
 #: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
 msgid "Right-side time-to-collision restriction"
 msgstr "右侧车辆碰撞时间受限"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Right blind-spot camera blocked"
+msgstr "右侧盲区摄像头受阻"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Right ultrasound and camera blocked"
+msgstr "右侧超声波和摄像头受阻"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Right ultrasound blocked"
+msgstr "右侧超声波受阻"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Right-side TTC and ultrasonic restriction"
+msgstr "右侧碰撞时间及超声波受限"
 
 #: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
 msgid "Road not suitable"

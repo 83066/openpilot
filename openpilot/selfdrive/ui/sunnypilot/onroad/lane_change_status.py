@@ -46,11 +46,23 @@ def ch_debug_lines(gate):
   def direction(code):
     return DIRECTIONS[code] if code < len(DIRECTIONS) else str(code)
 
+  def dx(value):
+    return f"{value:.1f}m" if gate.carLogMux4Fresh and value > 0 else "--"
+
+  def shown(fresh, text):
+    return text if fresh else "--"
+
   return [
     f"CH CAN 0x24A={direction(gate.turnIntent)} ({age(gate.turnIntentFresh)}) armed={'yes' if gate.turnArmed else 'no'} " +
     f"pending={direction(gate.turnPending)} TX={'on' if gate.turnSignalEnabled else 'off'}",
     f"0x247 lane={gate.laneStatus} req={gate.requestStatus} ({age(gate.laneStatusFresh, gate.laneStatusSeen)}) " +
     f"0x399 auto={gate.autoLaneStatus} ({age(gate.autoLaneStatusFresh)}) bad DLC={gate.rejectedFrames}",
+    # Read-only diagnostics; -- is stale/missing (or NO_TARGET for Dx). alc/rep share laneStatusFresh, so logs without @18/@19 show 0.
+    f"0x5D9 L={dx(gate.leftLaneTargetDx)} R={dx(gate.rightLaneTargetDx)} " +
+    f"m0={shown(gate.carLogMux0Fresh, f'{gate.carLogAlcState}/{gate.carLogAlcAbortReason}')} " +
+    f"0x24A plan={shown(gate.visualDebugFresh, gate.plannerState)} off={shown(gate.visualDebugFresh, gate.offsetSide)} " +
+    f"0x247 alc={shown(gate.laneStatusFresh, gate.alcInternalState)} rep={shown(gate.laneStatusFresh, gate.behaviorReport)} " +
+    f"0x389 off={shown(gate.status2Fresh, f'{gate.ppOffsetDesiredM:+.2f}m')}",
   ]
 
 

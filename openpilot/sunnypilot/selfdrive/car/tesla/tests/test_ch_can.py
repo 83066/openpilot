@@ -1,4 +1,4 @@
-"""Bus 1 CH CAN (0x24A / 0x247 / 0x399) -> TeslaCardAdapter -> 0x249 and the lane gate."""
+"""Bus 1 CH CAN (0x24A / 0x247 / 0x399 / 0x5D9 / 0x389) -> TeslaCardAdapter -> 0x249 and the lane gate."""
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock
@@ -11,7 +11,7 @@ from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import 
 
 MS = 1_000_000
 INTENT_RAW = {"none": 0, "left": 2, "right": 3}
-LANE_FIELDS = (0x1F << 40) | (0x3F << 50)
+LANE_FIELDS = (0x1F << 40) | (0x3F << 50) | (0xF << 12) | (0x7F << 16)
 AUTO_FIELD = 0x1F << 46
 ALL_BITS = (1 << 64) - 1
 
@@ -22,9 +22,30 @@ def intent_frame(direction, src=1, dlc=8, noise=0xFC):
   return (0x24A, data[8 - dlc:] if dlc else b"", src)
 
 
-def lane_frame(lane, request=0, src=1, dlc=8, noise=True):
-  value = (lane << 50) | (request << 40) | ((ALL_BITS & ~LANE_FIELDS) if noise else 0)
+def lane_frame(lane, request=0, src=1, dlc=8, noise=True, alc=0, report=0):
+  value = (lane << 50) | (request << 40) | (alc << 12) | (report << 16) | ((ALL_BITS & ~LANE_FIELDS) if noise else 0)
   return (0x247, value.to_bytes(8, "little")[:dlc], src)
+
+
+def visual_frame(direction="none", planner=0, offset=0, src=1, dlc=8):
+  value = (planner << 28) | (offset << 14) | (INTENT_RAW[direction] << 56)
+  value |= ALL_BITS & ~((0xF << 28) | (0x3 << 14) | (0xFF << 56))  # noise outside the decoded fields
+  return (0x24A, value.to_bytes(8, "little")[:dlc], src)
+
+
+def car_log_frame(mux, left_raw=0, right_raw=0, alc=0, abort=0, src=1, dlc=8):
+  if mux == 4:
+    value = 4 | (left_raw << 28) | (right_raw << 40) | (0x5A5 << 4) | (0x3FF << 52)  # in-lane fields as noise
+  elif mux == 0:
+    value = (abort << 11) | (alc << 15)
+  else:
+    value = mux | (0xFFF << 28) | (0xFFF << 40) | (0xF << 11) | (0x7 << 15)  # other muxes reuse these bits
+  return (0x5D9, value.to_bytes(8, "little")[:dlc], src)
+
+
+def status2_frame(raw, src=1, dlc=8):
+  value = (raw << 40) | (ALL_BITS & ~(0xFF << 40))
+  return (0x389, value.to_bytes(8, "little")[:dlc], src)
 
 
 def auto_frame(auto, src=1, dlc=8, noise=True):
@@ -122,6 +143,15 @@ class TestChCan(TestCase):
     self.assertFalse(state.teslaLaneGate.laneStatusSeen or state.teslaLaneGate.autoLaneStatusFresh)
     self.assertEqual((adapter.turn_signals.ch.received_ns, adapter.turn_signals.ch.armed), (0, False))
 
+    adapter = make_adapter()  # turning TeslaChCan off also forgets every diagnostic timestamp
+    adapter.observe_can([(BASE, [visual_frame(planner=5), car_log_frame(4, 16), car_log_frame(0, alc=6), status2_frame(150)])])
+    gate = self.published(adapter, BASE).teslaLaneGate
+    self.assertTrue(gate.visualDebugFresh and gate.carLogMux4Fresh and gate.carLogMux0Fresh and gate.status2Fresh)
+    adapter.configure_ch(False, True)
+    gate = self.published(adapter, BASE).teslaLaneGate
+    self.assertFalse(gate.visualDebugFresh or gate.carLogMux4Fresh or gate.carLogMux0Fresh or gate.status2Fresh)
+    self.assertEqual((gate.leftLaneTargetDx, gate.ppOffsetDesiredM), (0.0, 0.0))
+
   def test_gate_decodes_fields_from_noisy_frames(self):
     for lane, request, auto, left_allowed, right_allowed in (
       (10, 0, 0, True, True), (1, 0, 0, False, False), (8, 0, 0, True, False), (9, 0, 0, False, True),
@@ -197,3 +227,157 @@ class TestChCan(TestCase):
                                flags=TeslaFlagsSP.CH_TURN_SIGNAL if flag else TeslaFlagsSP.HAS_VEHICLE_BUS)
         adapter.service_params(FakeParams(TeslaChCan=ch))
         self.assertEqual((adapter.lane_gate.enabled, adapter.turn_signals.ch.enabled), (ch_enabled, tx_enabled))
+
+  def gate_state(self, adapter, frames, now=BASE + 1, **checks):
+    adapter.lane_gate.checks.update(checks)
+    adapter.observe_can([(BASE, frames)])
+    return self.published(adapter, now)
+
+  def test_0x247_side_obstacle_request_codes(self):
+    # 7/8/10 left and 12/13/15 right: ultrasound / blind-spot camera / both blocked. TeslaLaneSideCheck owns them.
+    for request, side in ((7, "Left"), (8, "Left"), (10, "Left"), (12, "Right"), (13, "Right"), (15, "Right")):
+      other = "Right" if side == "Left" else "Left"
+      with self.subTest(request=request):
+        adapter = make_adapter()
+        state = self.gate_state(adapter, [lane_frame(10, request), auto_frame(0)])
+        self.assertFalse(getattr(state, f"laneChange{side}Allowed"))
+        self.assertTrue(getattr(state, f"laneChange{other}Allowed"))
+        self.assertTrue(getattr(state, f"laneChange{side}Obstacle"))
+        self.assertFalse(getattr(state, f"laneChange{other}Obstacle"))
+        self.assertTrue(getattr(state, f"laneTurn{side}Blocked"))
+        self.assertFalse(getattr(state, f"laneTurn{other}Blocked"))
+        direction = -1 if side == "Left" else 1
+        self.assertFalse(adapter.lane_gate.ch_available(direction, BASE + 1))
+        self.assertTrue(adapter.lane_gate.ch_available(-direction, BASE + 1))
+        blocks, _ = describe_lane_gate(state.teslaLaneGate, side)
+        self.assertEqual(len(blocks), 1)
+        self.assertTrue(blocks[0].startswith(f"0x247 request status={request}: {side} "), blocks)
+
+        # The slow-target switch does not own side obstacles; the side switch does.
+        state = self.gate_state(make_adapter(), [lane_frame(10, request)], TeslaLaneRequestCheck=False)
+        self.assertFalse(getattr(state, f"laneChange{side}Allowed"))
+        adapter = make_adapter()
+        state = self.gate_state(adapter, [lane_frame(10, request)], TeslaLaneSideCheck=False)
+        self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
+        self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
+        self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+        self.assertTrue(adapter.lane_gate.ch_available(direction, BASE + 1))
+        _, ignored = describe_lane_gate(state.teslaLaneGate, side)
+        self.assertTrue(any(reason.startswith(f"0x247 request status={request}: ") for reason in ignored), ignored)
+
+  def test_0x247_camera_invalid_and_lane_type_are_not_side_obstacles(self):
+    for request in (9, 14, 11, 16):
+      with self.subTest(request=request):
+        adapter = make_adapter()
+        state = self.gate_state(adapter, [lane_frame(10, request), auto_frame(0)])
+        self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
+        self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
+        self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+        self.assertTrue(adapter.lane_gate.ch_available(-1, BASE + 1) and adapter.lane_gate.ch_available(1, BASE + 1))
+        for side in ("Left", "Right"):
+          self.assertEqual(describe_lane_gate(state.teslaLaneGate, side), ([], []))
+
+  def test_0x247_slow_target_keeps_request_switch_and_does_not_block_turns(self):
+    for request, side in ((20, "Left"), (21, "Right")):
+      with self.subTest(request=request):
+        state = self.gate_state(make_adapter(), [lane_frame(10, request)])
+        self.assertFalse(getattr(state, f"laneChange{side}Allowed"))
+        self.assertTrue(getattr(state, f"laneChange{side}Obstacle"))
+        self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+        self.assertEqual(describe_lane_gate(state.teslaLaneGate, side)[0],
+                         [f"0x247 request status={request}: {side} target vehicle too slow"])
+        state = self.gate_state(make_adapter(), [lane_frame(10, request)], TeslaLaneSideCheck=False)
+        self.assertFalse(getattr(state, f"laneChange{side}Allowed"))
+        state = self.gate_state(make_adapter(), [lane_frame(10, request)], TeslaLaneRequestCheck=False)
+        self.assertTrue(getattr(state, f"laneChange{side}Allowed"))
+
+  def test_0x399_new_side_and_ttc_codes(self):
+    for auto, side, key, reason in ((15, "Left", "TeslaLaneSideCheck", "Aborted: left-side obstacle present"),
+                                    (16, "Right", "TeslaLaneSideCheck", "Aborted: right-side obstacle present"),
+                                    (23, "Left", "TeslaLaneTtcCheck", "Left-side TTC and ultrasonic restriction"),
+                                    (25, "Right", "TeslaLaneTtcCheck", "Right-side TTC and ultrasonic restriction")):
+      other = "Right" if side == "Left" else "Left"
+      with self.subTest(auto=auto):
+        adapter = make_adapter()
+        state = self.gate_state(adapter, [lane_frame(10), auto_frame(auto)])
+        self.assertFalse(getattr(state, f"laneChange{side}Allowed"))
+        self.assertTrue(getattr(state, f"laneChange{other}Allowed"))
+        self.assertTrue(getattr(state, f"laneChange{side}Obstacle") and getattr(state, f"laneTurn{side}Blocked"))
+        self.assertFalse(getattr(state, f"laneChange{other}Obstacle") or getattr(state, f"laneTurn{other}Blocked"))
+        self.assertFalse(adapter.lane_gate.ch_available(-1 if side == "Left" else 1, BASE + 1))
+        self.assertEqual(describe_lane_gate(state.teslaLaneGate, side)[0], [f"0x399 lane change status={auto}: {reason}"])
+        for wrong in {"TeslaLaneSideCheck", "TeslaLaneFrontCheck", "TeslaLaneTtcCheck", "TeslaLaneRequestCheck"} - {key}:
+          state = self.gate_state(make_adapter(), [lane_frame(10), auto_frame(auto)], **{wrong: False})
+          self.assertFalse(getattr(state, f"laneChange{side}Allowed"), wrong)
+        state = self.gate_state(make_adapter(), [lane_frame(10), auto_frame(auto)], **{key: False})
+        self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
+        self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+        self.assertEqual(describe_lane_gate(state.teslaLaneGate, side)[1], [f"0x399 lane change status={auto}: {reason}"])
+
+  def test_diagnostic_fields_decode_without_gating(self):
+    adapter = make_adapter()
+    adapter.observe_can([(BASE - 200 * MS, [visual_frame("none")]),
+                         (BASE, [visual_frame("left", planner=5, offset=2), lane_frame(10, alc=6, report=8),
+                                 car_log_frame(4, left_raw=20, right_raw=0),
+                                 (0x5D9, bytes.fromhex("1003030000000000"), 1),  # real HW4 mux 0 capture
+                                 status2_frame(128 + 25)])])
+    state = self.published(adapter, BASE + 1)
+    gate = state.teslaLaneGate
+    self.assertEqual((gate.plannerState, gate.offsetSide, gate.visualDebugFresh), (5, 2, True))
+    self.assertEqual((gate.alcInternalState, gate.behaviorReport), (6, 8))
+    self.assertEqual((gate.leftLaneTargetDx, gate.rightLaneTargetDx, gate.carLogMux4Fresh), (1.25, 0.0, True))
+    self.assertEqual((gate.carLogAlcState, gate.carLogAlcAbortReason, gate.carLogMux0Fresh), (6, 0, True))
+    self.assertAlmostEqual(gate.ppOffsetDesiredM, 0.25, places=5)
+    self.assertTrue(gate.status2Fresh)
+    self.assertEqual(gate.rejectedFrames, 0)
+    # The 8-byte 0x24A still drives turn intent, and diagnostics never block a lane change.
+    self.assertEqual((adapter.turn_signals.ch.direction, gate.turnIntentFresh), ("left", True))
+    self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
+    self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+
+    adapter.observe_can([(BASE + 10 * MS, [car_log_frame(0, alc=3, abort=9), car_log_frame(4, 4095, 3), status2_frame(100)])])
+    gate = self.published(adapter, BASE + 11 * MS).teslaLaneGate
+    self.assertEqual((gate.carLogAlcState, gate.carLogAlcAbortReason), (3, 9))
+    self.assertEqual((gate.leftLaneTargetDx, gate.rightLaneTargetDx), (4095 * 0.0625, 3 * 0.0625))
+    self.assertAlmostEqual(gate.ppOffsetDesiredM, -0.28, places=5)
+
+  def test_diagnostic_freshness_windows_are_independent(self):
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [car_log_frame(4, 16, 32), visual_frame(planner=6), status2_frame(128)]),
+                         (BASE + 1_000 * MS, [car_log_frame(0, alc=2, abort=1)])])
+    # Muxes 1/2/3 are valid frames that refresh neither mux 0 nor mux 4 and are not rejected.
+    adapter.observe_can([(BASE + 2_000 * MS, [car_log_frame(1), car_log_frame(2), car_log_frame(3)])])
+    gate = self.published(adapter, BASE + 2_500 * MS).teslaLaneGate
+    self.assertEqual((gate.carLogMux4Fresh, gate.carLogMux0Fresh, gate.rejectedFrames), (True, True, 0))
+    self.assertEqual((gate.leftLaneTargetDx, gate.rightLaneTargetDx, gate.carLogAlcState, gate.carLogAlcAbortReason),
+                     (1.0, 2.0, 2, 1))  # mux 1/2/3 payloads did not overwrite the decoded values
+    self.assertFalse(gate.visualDebugFresh or gate.status2Fresh)  # 750 ms windows
+    self.assertEqual((gate.plannerState, gate.ppOffsetDesiredM), (6, 0.0))  # stale values stay readable
+    gate = self.published(adapter, BASE + 2_501 * MS).teslaLaneGate
+    self.assertEqual((gate.carLogMux4Fresh, gate.carLogMux0Fresh), (False, True))
+    self.assertFalse(self.published(adapter, BASE + 3_501 * MS).teslaLaneGate.carLogMux0Fresh)
+
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [visual_frame(planner=5), status2_frame(140)])])
+    gate = self.published(adapter, BASE + 750 * MS).teslaLaneGate
+    self.assertTrue(gate.visualDebugFresh and gate.status2Fresh)
+    gate = self.published(adapter, BASE + 751 * MS).teslaLaneGate
+    self.assertFalse(gate.visualDebugFresh or gate.status2Fresh)
+
+  def test_diagnostic_wrong_length_or_bus_never_parses(self):
+    for name, frame in (("7B 0x5D9", car_log_frame(4, 99, 99, dlc=7)), ("3B 0x389", status2_frame(200, dlc=3)),
+                        ("1B 0x24A", visual_frame("left", planner=7, offset=3, dlc=1)),
+                        ("bus0 0x5D9", car_log_frame(4, 99, 99, src=0)), ("bus2 0x389", status2_frame(200, src=2)),
+                        ("bus0 0x24A", visual_frame("left", planner=7, offset=3, src=0))):
+      with self.subTest(name=name):
+        adapter = make_adapter()
+        adapter.observe_can([(BASE, [visual_frame(planner=5, offset=1), car_log_frame(4, 16, 32), status2_frame(150)]),
+                             (BASE + 100 * MS, [frame])])
+        gate = self.published(adapter, BASE + 100 * MS).teslaLaneGate
+        self.assertEqual((gate.plannerState, gate.offsetSide, gate.leftLaneTargetDx, gate.rightLaneTargetDx),
+                         (5, 1, 1.0, 2.0))
+        self.assertAlmostEqual(gate.ppOffsetDesiredM, 0.22, places=5)
+        self.assertTrue(gate.visualDebugFresh and gate.carLogMux4Fresh and gate.status2Fresh)  # not revoked
+        self.assertEqual(gate.rejectedFrames, 1 if frame[2] == 1 else 0)
+        # Neither renewed: the 750 ms window still runs from BASE.
+        self.assertFalse(self.published(adapter, BASE + 751 * MS).teslaLaneGate.visualDebugFresh)

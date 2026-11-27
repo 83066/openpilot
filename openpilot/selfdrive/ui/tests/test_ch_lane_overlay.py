@@ -1,0 +1,214 @@
+"""Tesla CH 0x239 lane-line styles and the 3-lane / 0x5D9 card.
+
+Failure modes covered: the stock lane-line look changes while CH is inactive (non-Tesla, TeslaChCan off, stale carStateSP or
+0x239); line indices swap sides; a lane shows green despite a CH block or blind-spot vehicle; stale 0x5D9 targets stay drawn;
+an invalid vxRel reads as 0; the card leaves its rect or covers the set speed / CH debug box; the card raises on edge values;
+the CH debug box loses its last GPS line or blind-spot priority; a new label has no zh translation.
+"""
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import pyray as rl
+
+from openpilot.cereal import messaging
+from openpilot.selfdrive.ui.sunnypilot.onroad import ch_lane_overlay as overlay
+from openpilot.selfdrive.ui.sunnypilot.onroad import lane_change_status as hud
+from openpilot.selfdrive.ui.sunnypilot.onroad import model_renderer as sp_model
+from openpilot.system.ui.lib.multilang import load_translations
+
+RECT = rl.Rectangle(0, 0, 2160, 1080)
+
+
+class SM(dict):
+  def __init__(self, car_state, state_sp, fresh=True, recv_frame=5):
+    super().__init__(carState=car_state, carStateSP=state_sp)
+    self.fresh, self.recv_frame, self.frame = fresh, {'carStateSP': recv_frame}, 1
+
+  def all_checks(self, names):
+    return self.fresh
+
+
+def make_sm(left=True, right=False, left_allowed=True, right_allowed=True, left_blind=False, right_blind=False, **kw):
+  state = messaging.new_message('carStateSP').carStateSP
+  gate = state.teslaLaneGate
+  gate.chEnabled = gate.lanesFresh = True
+  gate.leftLaneExists, gate.rightLaneExists = left, right
+  gate.virtualLaneWidth, gate.virtualLaneViewRange = 3.5625, 60
+  state.laneChangeLeftAllowed, state.laneChangeRightAllowed = left_allowed, right_allowed
+  for key, value in kw.items():
+    setattr(gate, key, value)
+  car_state = SimpleNamespace(leftBlindspot=left_blind, rightBlindspot=right_blind)
+  return SM(car_state, state)
+
+
+def test_inactive_keeps_stock_lane_lines():
+  sm = make_sm()
+  assert overlay.lane_line_styles(sm, True, 0) is not None
+  assert overlay.lane_line_styles(sm, False, 0) is None  # non-Tesla
+  assert overlay.lane_line_styles(sm, True, 6) is None  # carStateSP from before this drive
+  sm.fresh = False
+  assert overlay.lane_line_styles(sm, True, 0) is None  # invalid / not alive
+  for field in ('chEnabled', 'lanesFresh'):
+    sm = make_sm(**{field: False})
+    assert overlay.lane_line_styles(sm, True, 0) is None, field
+  assert overlay.build_lane_strip_state(make_sm(chEnabled=False, carLogMux4Fresh=True), True, 0) is None
+  assert overlay.build_lane_strip_state(make_sm(lanesFresh=False), True, 0) is None
+
+  # ModelRendererSP returns the exact stock width and color whenever the styles are None.
+  renderer = object.__new__(sp_model.ModelRendererSP)
+  renderer._ch_styles_frame, renderer._ch_styles = -1, None
+  ui = SimpleNamespace(sm=make_sm(chEnabled=False), CP=SimpleNamespace(brand='tesla'), started_frame=0)
+  with patch.object(sp_model, 'ui_state', ui):
+    for i in range(4):
+      for prob in (0.0, 0.3, 0.7, 0.95):
+        assert renderer._lane_line_width(i, prob) == 0.025 * prob
+        color = renderer._lane_line_color(i, prob)
+        stock = int(np.clip(prob, 0.0, 0.7) * 255)
+        assert (color.r, color.g, color.b, color.a) == (255, 255, 255, stock)
+
+
+def test_0x239_left_lane_changeable_right_absent():
+  styles = overlay.lane_line_styles(make_sm(left=True, right=False), True, 0)
+  assert styles == [(0.05, overlay.OUTER_ON), (0.08, overlay.GREEN), (0.08, overlay.GREY), (0.05, overlay.OUTER_OFF)]
+
+  renderer = object.__new__(sp_model.ModelRendererSP)
+  renderer._ch_styles_frame, renderer._ch_styles = -1, None
+  ui = SimpleNamespace(sm=make_sm(left=True, right=False), CP=SimpleNamespace(brand='tesla'), started_frame=0)
+  with patch.object(sp_model, 'ui_state', ui):
+    assert renderer._lane_line_width(1, 0.9) == 0.08 * 0.9 and renderer._lane_line_width(0, 0.9) == 0.05 * 0.9
+    ego_left, ego_right = renderer._lane_line_color(1, 0.9), renderer._lane_line_color(2, 0.9)
+    assert (ego_left.r, ego_left.g, ego_left.b, ego_left.a) == (0, 255, 64, int(0.75 * 255))
+    assert (ego_right.r, ego_right.g, ego_right.b) == overlay.GREY
+    assert renderer._lane_line_color(3, 0.0).a == 0
+    ui.sm = make_sm(left=False, right=True)  # cached per SubMaster frame: a new frame recomputes
+    assert renderer._lane_line_color(1, 0.9).g == 255
+    ui.sm.frame = 2
+    assert (renderer._lane_line_color(1, 0.9).r, renderer._lane_line_color(2, 0.9).g) == (150, 255)
+
+
+def test_block_or_blindspot_turns_lane_grey():
+  for kwargs in ({'left_allowed': False}, {'left_blind': True}, {'left': False}):
+    styles = overlay.lane_line_styles(make_sm(**{'left': True, 'right': True, **kwargs}), True, 0)
+    assert styles[1][1] == overlay.GREY and styles[2][1] == overlay.GREEN, kwargs
+  styles = overlay.lane_line_styles(make_sm(left=True, right=True, right_blind=True), True, 0)
+  assert styles[1][1] == overlay.GREEN and styles[2][1] == overlay.GREY
+
+
+def test_strip_state_targets_and_overtake():
+  sm = make_sm(left=True, right=True, right_blind=True, carLogMux4Fresh=True, leadTargetDx=16.5, leadTargetVxRel=-2.3,
+               leadTargetVxRelValid=True, secondLeadTargetDx=24.0, leftLaneTargetDx=45.0, rightLaneTargetDx=6.0,
+               nearSideTargetRight=True, autoOvertakeState=2, autoOvertakeDirection=1, autoOvertakeReason=10)
+  s = overlay.build_lane_strip_state(sm, True, 0)
+  assert (s['left_changeable'], s['right_changeable'], s['lane_width_m'], s['lane_view_range_m']) == (True, False, 3.5625, 60)
+  assert (s['lead_dx'], round(s['lead_vx_rel'], 3), s['second_lead_dx']) == (16.5, -2.3, 24.0)
+  assert (s['left_dx'], s['right_dx'], s['right_near_blocked'], s['right_blindspot']) == (45.0, 6.0, True, True)
+  assert (s['overtake_state'], s['overtake_dir'], s['overtake_reason']) == (2, 1, 10)
+
+  sm['carStateSP'].teslaLaneGate.leadTargetVxRelValid = False
+  assert overlay.build_lane_strip_state(sm, True, 0)['lead_vx_rel'] is None
+  sm['carStateSP'].teslaLaneGate.carLogMux4Fresh = False  # stale 0x5D9: targets hidden, lanes kept
+  s = overlay.build_lane_strip_state(sm, True, 0)
+  assert (s['lead_dx'], s['left_dx'], s['right_dx'], s['second_lead_dx'], s['lanes_fresh']) == (0.0, 0.0, 0.0, 0.0, True)
+  # 0x5D9 alone (no 0x239) still shows targets; lanes read absent and never changeable.
+  s = overlay.build_lane_strip_state(make_sm(lanesFresh=False, carLogMux4Fresh=True, leadTargetDx=30.0), True, 0)
+  assert s['lead_dx'] == 30.0 and not (s['left_exists'] or s['left_changeable']) and s['lane_width_m'] is None
+
+  assert overlay.lead_color(12.0, None) == overlay.RED  # inside 15 m
+  assert overlay.lead_color(30.0, -9.0) == overlay.RED  # TTC 3.3 s
+  assert overlay.lead_color(30.0, -2.0) == overlay.AMBER
+  assert overlay.lead_color(30.0, 2.0) == overlay.GREEN
+  assert overlay.lead_color(30.0, None) == overlay.WHITE
+  assert overlay.side_color(40.0, True) == overlay.RED
+  assert overlay.side_color(20.0, False) == overlay.AMBER
+  assert overlay.side_color(40.0, False) == overlay.CYAN
+
+
+def _render(sm, rect=RECT):
+  ui = SimpleNamespace(sm=sm, CP=SimpleNamespace(brand='tesla'), started_frame=0)
+  draws = {name: patch.object(overlay.rl, name) for name in
+           ('draw_rectangle_rounded', 'draw_rectangle_rec', 'draw_line_ex', 'draw_text_ex', 'draw_rectangle_rounded_lines_ex')}
+  with patch.object(overlay, 'ui_state', ui), patch.object(overlay.gui_app, 'font', return_value=rl.Font()), \
+       patch.object(overlay, 'measure_text_cached', return_value=rl.Vector2(60, 26)):
+    mocks = {name: p.start() for name, p in draws.items()}
+    try:
+      overlay.ChLaneOverlayRenderer().render(rect)
+    finally:
+      for p in draws.values():
+        p.stop()
+  return mocks
+
+
+def test_renderer_bounds_and_labels():
+  sm = make_sm(left=True, right=True, left_blind=True, carLogMux4Fresh=True, leadTargetDx=60.0, leadTargetVxRel=-8.0,
+               leadTargetVxRelValid=True, secondLeadTargetDx=62.0, leftLaneTargetDx=0.5, rightLaneTargetDx=30.0,
+               autoOvertakeState=4, autoOvertakeReason=6)
+  mocks = _render(sm)
+  card = overlay.ChLaneOverlayRenderer().card_rect(RECT)
+  assert card.x >= RECT.width * 0.42  # right of the CH debug box (left 40 %)
+  assert card.y >= 45 + 230  # below the set-speed box
+  assert card.x + card.width <= RECT.width and card.y + card.height <= RECT.height
+
+  def inside(x, y):
+    return card.x - 1 <= x <= card.x + card.width + 1 and card.y - 1 <= y <= card.y + card.height + 1
+  for name in ('draw_rectangle_rounded', 'draw_rectangle_rec', 'draw_rectangle_rounded_lines_ex'):
+    for call in mocks[name].call_args_list:
+      r = call.args[0]
+      assert inside(r.x, r.y) and inside(r.x + r.width, r.y + r.height), (name, r.x, r.y, r.width, r.height)
+  for call in mocks['draw_line_ex'].call_args_list:
+    assert inside(call.args[0].x, call.args[0].y) and inside(call.args[1].x, call.args[1].y)
+  texts = [call.args[1] for call in mocks['draw_text_ex'].call_args_list]
+  for call in mocks['draw_text_ex'].call_args_list:
+    assert inside(call.args[2].x, call.args[2].y), call.args[1]
+  assert {'3.6m', '2nd', '60.0m', '-8.0m/s', '0.5m', '30.0m', 'Overtake: Blocked'} <= set(texts), texts
+  lead_box, second_box = (next(c.args[0] for c in mocks[name].call_args_list if c.args[0].width < card.width / 3 and
+                                              abs(c.args[0].x + c.args[0].width / 2 - (card.x + card.width / 2)) < 1)
+                          for name in ('draw_rectangle_rounded', 'draw_rectangle_rounded_lines_ex'))
+  assert second_box.y + second_box.height < lead_box.y  # 2 m apart in 0x5D9, still drawn without overlap
+  lines = [call.args[3] for call in mocks['draw_line_ex'].call_args_list if call.args[2] == 6]
+  assert [(c.r, c.g, c.b) for c in lines] == [overlay.GREY, overlay.GREEN]  # left blind spot: grey; right clear: green
+
+  # Lead and 2nd lead beyond the 80 m range: the lead pins to the top, the 2nd marker is hidden rather than drawn off the card.
+  sm['carStateSP'].teslaLaneGate.leadTargetDx, sm['carStateSP'].teslaLaneGate.secondLeadTargetDx = 200.0, 230.0
+  texts = [call.args[1] for call in _render(sm)['draw_text_ex'].call_args_list]
+  assert '200.0m' in texts and '2nd' not in texts
+
+  assert not any(m.called for m in _render(make_sm(chEnabled=False)).values())
+  mocks = _render(make_sm(left=False, right=False, virtualLaneViewRange=0), rl.Rectangle(0, 0, 400, 200))
+  texts = [call.args[1] for call in mocks['draw_text_ex'].call_args_list]
+  assert texts == []  # no width (view range 0), no targets, no overtake pill
+
+
+def test_ch_debug_lines_add_lanes_and_lead():
+  sm = make_sm(left=True, right=False, carLogMux4Fresh=True, leadTargetDx=16.5, leadTargetVxRel=2.3, leadTargetVxRelValid=True,
+               leftLaneTargetDx=8.0)
+  gate = sm['carStateSP'].teslaLaneGate
+  lines = hud.ch_debug_lines(gate)
+  assert lines[3] == '0x5D9: Lead 16.5 m +2.3 m/s / Left 8.0 m', lines
+  assert lines[-2] == '0x239: Left Lane present / Right No lane · Lane width 3.6 m', lines
+  assert lines[-1].startswith('CH GPS:')
+  gate.leadTargetVxRelValid, gate.virtualLaneViewRange = False, 0
+  lines = hud.ch_debug_lines(gate)
+  assert lines[3] == '0x5D9: Lead 16.5 m / Left 8.0 m' and lines[-2] == '0x239: Left Lane present / Right No lane'
+  gate.lanesFresh = gate.carLogMux4Fresh = False
+  assert not any(line.startswith('0x239') for line in hud.ch_debug_lines(gate))
+  assert hud.ch_debug_lines(gate)[3] == '0x5D9: No data'
+
+  # Blind-spot warning stays first ahead of the longer CH box.
+  gate.lanesFresh = True
+  sm['carState'].leftBlindspot = True
+  ui = SimpleNamespace(CP=SimpleNamespace(brand='tesla'), sm=sm, started_frame=0, developer_ui=0)
+  with patch.object(hud, 'ui_state', ui), patch.object(hud.gui_app, 'font', return_value=rl.Font()), \
+       patch.object(hud, 'wrap_text', side_effect=lambda font, line, size, width: [line]), \
+       patch.object(hud.rl, 'draw_rectangle_rec'), patch.object(hud.rl, 'draw_text_ex') as draw:
+    hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 420))
+    drawn = [call.args[1] for call in draw.call_args_list]
+    assert drawn[0] == '0x39B: Left Blind spot occupied', drawn
+
+
+def test_new_labels_translated():
+  keys = ['Lead', 'Lane present', 'No lane', 'Lane width', *overlay.OVERTAKE_LABELS.values()]
+  for po in ('app_zh-CHS.po', 'app_zh-CHT.po'):
+    translations, _ = load_translations(Path('openpilot/selfdrive/ui/translations') / po)
+    assert not [key for key in keys if key not in translations], po

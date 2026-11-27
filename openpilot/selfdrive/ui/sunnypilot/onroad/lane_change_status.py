@@ -71,6 +71,9 @@ def ch_debug_lines(gate):
   obstacle = status(gate.autoLaneStatusFresh, gate.autoLaneStatus, AUTO_LANE_REASONS, OBSTACLE_CHECKS)
 
   targets = []
+  if gate.carLogMux4Fresh and gate.leadTargetDx > 0:
+    lead = f"{tr('Lead')} {gate.leadTargetDx:.1f} m"
+    targets.append(lead + (f" {gate.leadTargetVxRel:+.1f} m/s" if gate.leadTargetVxRelValid else ""))
   if gate.carLogMux4Fresh:
     for side, dx, confirmed in (("Left", gate.leftLaneTargetDx, gate.nearSideTargetLeft),
                                 ("Right", gate.rightLaneTargetDx, gate.nearSideTargetRight)):
@@ -85,6 +88,11 @@ def ch_debug_lines(gate):
            f"0x5D9: {' / '.join(targets) or tr('No target reported' if gate.carLogMux4Fresh else 'No data')}"]
   if gate.status2Fresh and abs(gate.ppOffsetDesiredM) >= 0.005:  # float32: raw 129 reads back as 0.0099999998
     lines.append(f"0x389: {tr('Path offset')} {gate.ppOffsetDesiredM:+.2f} m")
+  if gate.lanesFresh:
+    lanes = ' / '.join(f"{tr(side)} {tr('Lane present' if exists else 'No lane')}"
+                       for side, exists in (("Left", gate.leftLaneExists), ("Right", gate.rightLaneExists)))
+    width = f" · {tr('Lane width')} {gate.virtualLaneWidth:.1f} m" if gate.virtualLaneViewRange > 0 else ""
+    lines.append(f"0x239: {lanes}{width}")
   gps = []
   if gate.gpsPositionValid:
     gps.append(f"{gate.gpsLatitude:.6f},{gate.gpsLongitude:.6f} ±{gate.gpsAccuracyM:.1f} m")

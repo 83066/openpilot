@@ -167,7 +167,7 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     # Update lane lines using raw points
     for i, lane_line in enumerate(self._lane_lines):
       lane_line.projected_points = self._map_line_to_polygon(
-        lane_line.raw_points, 0.025 * self._lane_line_probs[i], 0.0, max_idx, max_distance
+        lane_line.raw_points, self._lane_line_width(i, self._lane_line_probs[i]), 0.0, max_idx, max_distance
       )
 
     # Update road edges using raw points
@@ -261,8 +261,7 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
       if lane_line.projected_points.size == 0:
         continue
 
-      alpha = np.clip(self._lane_line_probs[i], 0.0, 0.7)
-      color = rl.Color(255, 255, 255, int(alpha * 255))
+      color = self._lane_line_color(i, self._lane_line_probs[i])
       draw_polygon(self._rect, lane_line.projected_points, color)
 
     for i, road_edge in enumerate(self._road_edges):

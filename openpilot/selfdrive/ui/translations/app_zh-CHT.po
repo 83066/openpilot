@@ -1677,3 +1677,30 @@ msgstr "等待手握方向盤"
 
 msgid "Aborted: mission plan invalid"
 msgstr "已中止：路線規劃無效"
+
+msgid "Lead"
+msgstr "前車"
+
+msgid "Lane present"
+msgstr "有車道"
+
+msgid "No lane"
+msgstr "無車道"
+
+msgid "Lane width"
+msgstr "車道寬"
+
+msgid "Overtake: Evaluating"
+msgstr "超車：評估中"
+
+msgid "Overtaking left"
+msgstr "向左超車"
+
+msgid "Overtaking right"
+msgstr "向右超車"
+
+msgid "Overtake: Blocked"
+msgstr "超車：受阻"
+
+msgid "Overtake: Cooldown"
+msgstr "超車：冷卻中"

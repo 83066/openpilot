@@ -17,6 +17,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.smart_cruise_control import SmartC
 from openpilot.selfdrive.ui.sunnypilot.onroad.turn_signal import TurnSignalController
 from openpilot.selfdrive.ui.sunnypilot.onroad.traffic_control import TrafficControlRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import draw_lane_change_status
+from openpilot.selfdrive.ui.sunnypilot.onroad.ch_lane_overlay import ChLaneOverlayRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.circular_alerts import CircularAlertsRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.speed_renderer import SpeedRenderer
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
@@ -54,6 +55,7 @@ class HudRendererSP(HudRenderer):
     self.traffic_control_renderer = TrafficControlRenderer()
     self.circular_alerts_renderer = CircularAlertsRenderer()
     self.speed_renderer = SpeedRenderer()
+    self.ch_lane_overlay = ChLaneOverlayRenderer()
     self._torque_bar = TorqueBar(scale=3.0, always=True)
     self._npu_icon = gui_app.texture('icons_mici/NPU.png', 144, 106)
     self._npu_icon_started_frame: int = -1
@@ -167,6 +169,7 @@ class HudRendererSP(HudRenderer):
     self.circular_alerts_renderer.render(rect)
     self.traffic_control_renderer.render(rect)
     draw_lane_change_status(rect)
+    self.ch_lane_overlay.render(rect)
     self.rocket_fuel.render(rect, ui_state.sm)
     self._draw_npu_icon(rect)
 

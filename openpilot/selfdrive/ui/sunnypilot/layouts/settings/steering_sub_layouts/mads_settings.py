@@ -112,11 +112,14 @@ class MadsSettingsLayout(Widget):
     self._steering_mode.show_description(True)
 
   def _update_toggles(self):
-    self._update_steering_mode_description(self._steering_mode.action_item.get_selected_button())
-    if self._mads_limited_settings():
+    steering_mode = self._steering_mode.action_item
+    limited = self._mads_limited_settings()
+    if not limited and not steering_mode.enabled:
+      steering_mode.set_selected_button(ui_state.params.get("MadsSteeringMode", return_default=True))
+    self._update_steering_mode_description(steering_mode.get_selected_button())
+    if limited:
       ui_state.params.remove("MadsMainCruiseAllowed")
       ui_state.params.put_bool("MadsUnifiedEngagementMode", True)
-      ui_state.params.put("MadsSteeringMode", MadsSteeringModeOnBrake.DISENGAGE)
 
       self._main_cruise_toggle.action_item.set_enabled(False)
       self._main_cruise_toggle.action_item.set_state(False)
@@ -127,8 +130,8 @@ class MadsSettingsLayout(Widget):
       self._unified_engagement_toggle.set_description("<b>" + DEFAULT_TO_ON + "</b><br>" + MADS_UNIFIED_ENGAGEMENT_MODE_BASE_DESC)
 
       self._steering_mode.set_description(STATUS_DISENGAGE_ONLY)
-      self._steering_mode.action_item.set_selected_button(MadsSteeringModeOnBrake.DISENGAGE)
-      self._steering_mode.action_item.set_enabled_buttons({MadsSteeringModeOnBrake.DISENGAGE})
+      steering_mode.set_selected_button(MadsSteeringModeOnBrake.DISENGAGE)
+      steering_mode.set_enabled(False)
     else:
       self._main_cruise_toggle.action_item.set_enabled(True)
       self._main_cruise_toggle.set_description(MADS_MAIN_CRUISE_BASE_DESC)
@@ -136,5 +139,4 @@ class MadsSettingsLayout(Widget):
       self._unified_engagement_toggle.action_item.set_enabled(True)
       self._unified_engagement_toggle.set_description(MADS_UNIFIED_ENGAGEMENT_MODE_BASE_DESC)
 
-      self._steering_mode.action_item.set_enabled(True)
-      self._steering_mode.action_item.set_enabled_buttons(None)
+      steering_mode.set_enabled(True)

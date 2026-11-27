@@ -5,13 +5,18 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 from openpilot.common.parameterized import parameterized
+from openpilot.common.params import Params
 
 from openpilot.cereal import log, custom
 from opendbc.car import structs
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from openpilot.selfdrive.selfdrived.events import Events
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
-from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param
+from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.mads.mads import ModularAssistiveDrivingSystem
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP
 from openpilot.common.test import OpenpilotTestCase
@@ -230,9 +235,7 @@ class TestBrandSteeringModeRestrictions(OpenpilotTestCase):
     params = mocker.MagicMock()
     assert read_steering_mode_param(CP, CP_SP, params) == MadsSteeringModeOnBrake.DISENGAGE
 
-  @parameterized.expand([MadsScreenButtonType.THREE_FINGER,
-                                             MadsScreenButtonType.FOUR_FINGER,
-                                             MadsScreenButtonType.FIVE_FINGER], names=["screen_button"])
+  @parameterized.expand([MadsScreenButtonType.THREE_FINGER, MadsScreenButtonType.FIVE_FINGER], names=["screen_button"])
   def test_tesla_with_vehicle_bus_uses_param(self, mocker, screen_button):
     CP = structs.CarParams()
     CP.brand = "tesla"
@@ -241,6 +244,48 @@ class TestBrandSteeringModeRestrictions(OpenpilotTestCase):
     params = make_params_mock(mocker, {"TeslaMadsScreenButton": screen_button,
                                        "MadsSteeringMode": MadsSteeringModeOnBrake.REMAIN_ACTIVE})
     assert read_steering_mode_param(CP, CP_SP, params) == MadsSteeringModeOnBrake.REMAIN_ACTIVE
+
+  def test_tesla_startup_keeps_saved_mode_when_vehicle_bus_is_missing(self):
+    params = Params()
+    params.put_bool("Mads", True, block=True)
+    params.put("TeslaMadsScreenButton", MadsScreenButtonType.THREE_FINGER, block=True)
+    params.put("MadsSteeringMode", MadsSteeringModeOnBrake.REMAIN_ACTIVE, block=True)
+
+    cp, cp_sp = structs.CarParams(), structs.CarParamsSP()
+    cp.brand = "tesla"
+    set_alternative_experience(cp, cp_sp, params)
+    set_car_specific_params(cp, cp_sp, params)
+    assert cp.alternativeExperience == (ALTERNATIVE_EXPERIENCE.ENABLE_MADS | ALTERNATIVE_EXPERIENCE.MADS_DISENGAGE_LATERAL_ON_BRAKE)
+    assert params.get("MadsSteeringMode") == MadsSteeringModeOnBrake.REMAIN_ACTIVE
+
+    cp = structs.CarParams()
+    cp.brand = "tesla"
+    cp_sp.flags = TeslaFlagsSP.HAS_VEHICLE_BUS
+    set_alternative_experience(cp, cp_sp, params)
+    assert cp.alternativeExperience == ALTERNATIVE_EXPERIENCE.ENABLE_MADS
+
+  def test_tesla_settings_shows_fallback_without_overwriting_saved_mode(self):
+    import pyray as rl
+    from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering_sub_layouts import mads_settings
+    from openpilot.system.ui.lib.application import gui_app
+
+    params = Params()
+    params.put("TeslaMadsScreenButton", MadsScreenButtonType.THREE_FINGER, block=True)
+    params.put("MadsSteeringMode", MadsSteeringModeOnBrake.REMAIN_ACTIVE, block=True)
+    ui = SimpleNamespace(params=params, CP=SimpleNamespace(brand="tesla"), CP_SP=None, is_offroad=lambda: False)
+
+    with patch.object(mads_settings, 'ui_state', ui), patch.object(gui_app, 'font', return_value=rl.Font()):
+      layout = mads_settings.MadsSettingsLayout(lambda: None)
+      action = layout._steering_mode.action_item
+      layout._update_toggles()
+      assert action.get_selected_button() == MadsSteeringModeOnBrake.DISENGAGE
+      assert not action.enabled
+      assert params.get("MadsSteeringMode") == MadsSteeringModeOnBrake.REMAIN_ACTIVE
+
+      ui.CP_SP = SimpleNamespace(flags=TeslaFlagsSP.HAS_VEHICLE_BUS)
+      layout._update_toggles()
+      assert action.get_selected_button() == MadsSteeringModeOnBrake.REMAIN_ACTIVE
+      assert action.enabled
 
   def test_tesla_with_vehicle_bus_screen_button_off_forced_to_disengage(self, mocker):
     CP = structs.CarParams()

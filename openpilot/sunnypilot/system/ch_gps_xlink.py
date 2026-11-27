@@ -52,54 +52,65 @@ def bigmodeld_socket_inodes(proc_root: str = "/proc", bigmodeld_exe: str = DEFAU
   """Socket inodes owned by the trusted bigmodeld binary, so renamed/unrelated executables never qualify."""
   inodes: set[str] = set()
   expected_exe = os.path.realpath(bigmodeld_exe)
+  expected_name = os.path.basename(expected_exe)
   try:
-    entries = list(Path(proc_root).iterdir())
+    with os.scandir(proc_root) as entries:
+      for entry in entries:
+        if not entry.name.isdigit():
+          continue
+        try:
+          exe_target = os.readlink(f"{entry.path}/exe")
+        except OSError:
+          continue
+        if exe_target != expected_exe:
+          if os.path.basename(exe_target) != expected_name and exe_target != bigmodeld_exe:
+            continue
+          if os.path.realpath(exe_target) != expected_exe:
+            continue
+        try:
+          with os.scandir(f"{entry.path}/fd") as fds:
+            for fd in fds:
+              try:
+                target = os.readlink(fd.path)
+              except OSError:
+                continue
+              if target.startswith("socket:[") and target.endswith("]"):
+                inodes.add(target[8:-1])
+        except OSError:
+          continue
   except OSError:
     return inodes
-  for entry in entries:
-    if not entry.name.isdigit():
-      continue
-    try:
-      exe_target = os.readlink(entry / "exe")
-    except OSError:
-      continue
-    if os.path.realpath(exe_target) != expected_exe:
-      continue
-    try:
-      fds = list((entry / "fd").iterdir())
-    except OSError:
-      continue
-    for fd in fds:
-      try:
-        target = os.readlink(fd)
-      except OSError:
-        continue
-      if target.startswith("socket:[") and target.endswith("]"):
-        inodes.add(target[8:-1])
   return inodes
 
 
 def find_bgm1_peers(proc_tcp_path: str = "/proc/net/tcp", proc_root: str = "/proc",
                     bigmodeld_exe: str = DEFAULT_BIGMODELD_EXE) -> list[str]:
   """IPv4 addresses bigmodeld has an ESTABLISHED connection to on BGM1_PORT (bigmodeld -> phone), in table order."""
-  inodes = bigmodeld_socket_inodes(proc_root, bigmodeld_exe)
-  if not inodes:
-    return []
   try:
     lines = Path(proc_tcp_path).read_text().splitlines()[1:]
   except OSError:  # not Linux / no procfs
     return []
-  peers = []
+  candidates: list[tuple[str, str]] = []
   for line in lines:
     fields = line.split()
-    if len(fields) < 10 or fields[3] != TCP_ESTABLISHED or fields[9] not in inodes:
+    if len(fields) < 10 or fields[3] != TCP_ESTABLISHED:
       continue
     try:
       addr, port = fields[2].split(":")  # rem_address: little-endian hex IPv4 ':' hex port
+      if int(port, 16) != BGM1_PORT:
+        continue
       ip = socket.inet_ntoa(struct.pack("<I", int(addr, 16)))
     except (ValueError, struct.error):
       continue
-    if int(port, 16) == BGM1_PORT and ip not in peers:
+    candidates.append((fields[9], ip))
+  if not candidates:
+    return []
+  inodes = bigmodeld_socket_inodes(proc_root, bigmodeld_exe)
+  if not inodes:
+    return []
+  peers = []
+  for inode, ip in candidates:
+    if inode in inodes and ip not in peers:
       peers.append(ip)
   return peers
 

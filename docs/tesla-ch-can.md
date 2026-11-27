@@ -34,7 +34,7 @@
 其他 CAN 帧不会续期或撤销它们。同一 `can` 消息里的多帧共用时间戳，按顺序逐帧处理。
 
 GPS HUD 从 bus 1 的 8 字节 `0x309` 读取经纬度和水平精度，从 `0x2F8` 读取地速、航向和 HDOP。
-两个报文各自按 1.5 秒判断新鲜度。缺失、超时或无效数据显示为 `--`。这些字段用于 HUD 诊断。
+两个报文各自按 1.5 秒判断新鲜度。缺失、超时或无效数据显示为「等待报文」。这些字段用于 HUD 诊断。
 
 ## 设置
 
@@ -94,20 +94,17 @@ HUD 会按侧显示 `0x5D9 车头侧方有近距离目标`，并注明已阻止�
 `plannerState`、`offsetSide`、`visualDebugFresh`、`alcInternalState`、`behaviorReport`、`leftLaneTargetDx`、`rightLaneTargetDx`、
 `carLogMux4Fresh`、`carLogAlcState`、`carLogAlcAbortReason`、`carLogMux0Fresh`、`ppOffsetDesiredM`、`status2Fresh`。
 `nearSideTargetLeft`（@28）和 `nearSideTargetRight`（@29）记录门控使用的同侧近目标确认状态。
-过期值保留可读，旁边的 fresh 标志说明是否新鲜；从未收到 `0x389` 时 `ppOffsetDesiredM` 为 0。HUD 顶部四行：
+驾驶 HUD 在画面左侧显示精简的报文含义，例如：
 
 ```
-CH CAN 0x24A=left (fresh) armed=no pending=left TX=on
-0x247 lane=10 req=0 (fresh) 0x399 auto=0 (fresh) bad DLC=0
-0x5D9 L=1.2m R=-- m0=6/0 0x24A plan=0 off=0 0x247 alc=6 rep=8 0x389 off=+0.00m
-CH GPS 0x309=-- 0x2F8=--
+0x24A: 请求向左变道
+0x247: 只允许左侧变道
+0x399: 等待右前方障碍通过
+0x5D9: 左 1.2 m · 已阻止
+CH GPS: 等待报文
 ```
 
-第三行每组按各自的 fresh 标志显示，不新鲜时为 `--`：
-`0x5D9` `L`/`R` 用 `carLogMux4Fresh`（为 0 即 NO_TARGET 时也显示 `--`），`m0` 用 `carLogMux0Fresh`，
-`0x24A` `plan`/`off` 用 `visualDebugFresh`，`0x389` `off` 用 `status2Fresh`。这四个标志是 @15–@27 新增字段，
-回放旧日志时默认为 false，所以显示 `--`。`0x247` `alc`/`rep` 用 `laneStatusFresh`：`0x247` 缺失或过期时显示 `--`；
-但旧日志（Phase 1 之前，schema 里没有 @18/@19）只要 `laneStatusFresh` 为 true，就会显示默认值 `0`，不是 `--`。
+路径偏移非零时显示 `0x389`。现有调试字段可从日志读取。
 
 ## 离线侧车对齐
 

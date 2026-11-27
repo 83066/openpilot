@@ -1629,3 +1629,24 @@ msgstr "開啟 CH CAN 後，同側連續兩幀回報選定距離內的目標，�
 
 msgid "0x5D9 Front-Side Distance"
 msgstr "0x5D9 車頭側方距離閾值"
+
+msgid "No data"
+msgstr "等待報文"
+
+msgid "No lane change requested"
+msgstr "無變道請求"
+
+msgid "Left lane change requested"
+msgstr "請求向左變道"
+
+msgid "Right lane change requested"
+msgstr "請求向右變道"
+
+msgid "Canceled: other reason"
+msgstr "變道已取消"
+
+msgid "No target reported"
+msgstr "未回報目標"
+
+msgid "Path offset"
+msgstr "路徑偏移"

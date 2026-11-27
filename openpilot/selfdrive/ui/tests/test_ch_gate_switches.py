@@ -92,13 +92,13 @@ def test_ch_gps_hud_decodes_only_fresh_valid_bus_one_frames():
     adapter.publish_state(state, now)
     return hud.ch_debug_lines(state.teslaLaneGate)[-1]
 
-  assert read(BASE, (0x309, position, 2), (0x2F8, motion[:7], 1)) == 'CH GPS 0x309=-- 0x2F8=--'
+  assert read(BASE, (0x309, position, 2), (0x2F8, motion[:7], 1)) == 'CH GPS: No data'
   assert read(BASE, (0x309, position, 1), (0x2F8, motion, 1)) == (
-    'CH GPS 0x309=37.123456,-122.456789 ±2.4 m 0x2F8=36.0 km/h 90° HDOP 0.7')
-  assert read(BASE + 1_501 * MS, (0x2F8, motion, 1)) == 'CH GPS 0x309=-- 0x2F8=36.0 km/h 90° HDOP 0.7'
+    'CH GPS: 37.123456,-122.456789 ±2.4 m / 36.0 km/h 90° HDOP 0.7')
+  assert read(BASE + 1_501 * MS, (0x2F8, motion, 1)) == 'CH GPS: 36.0 km/h 90° HDOP 0.7'
   invalid_position = (int.from_bytes(position, "little") | 127 << 57).to_bytes(8, "little")
   invalid_motion = (int.from_bytes(motion, "little") | 1 << 53).to_bytes(8, "little")
-  assert read(BASE + 1_502 * MS, (0x309, invalid_position, 1), (0x2F8, invalid_motion, 1)) == 'CH GPS 0x309=-- 0x2F8=--'
+  assert read(BASE + 1_502 * MS, (0x309, invalid_position, 1), (0x2F8, invalid_motion, 1)) == 'CH GPS: No data'
 
 
 def test_ignored_reason_is_visible_and_font_does_not_shrink():
@@ -210,34 +210,32 @@ def test_ch_debug_lines_and_overlay():
   state = messaging.new_message('carStateSP').carStateSP
   gate = state.teslaLaneGate
   assert hud.ch_debug_lines(gate) == []  # CH CAN off: no debug lines
-  gate.chEnabled = gate.turnSignalEnabled = gate.turnIntentFresh = True
-  gate.turnIntent, gate.turnPending, gate.turnArmed = 1, 1, False
-  gate.laneStatusSeen = gate.laneStatusFresh = True
-  gate.laneStatus, gate.requestStatus, gate.autoLaneStatus, gate.rejectedFrames = 10, 21, 12, 3
-  text = '\n'.join(hud.ch_debug_lines(gate))
-  for part in ('0x24A=left (fresh)', 'armed=no', 'pending=left', 'TX=on', '0x247 lane=10 req=21 (fresh)',
-               '0x399 auto=12 (stale)', 'bad DLC=3'):
-    assert part in text, (part, text)
-  gate.laneStatusFresh = gate.turnIntentFresh = False
-  gate.laneStatusSeen = False
-  gate.turnIntent, gate.turnPending, gate.turnSignalEnabled = 2, 0, False
-  text = '\n'.join(hud.ch_debug_lines(gate))
-  for part in ('0x24A=right (stale)', 'pending=none', 'TX=off', '(missing)'):
-    assert part in text, (part, text)
-
-  # Third line: read-only diagnostics; stale or NO_TARGET values show as --.
-  lines = hud.ch_debug_lines(gate)
-  assert len(lines) == 4 and lines[2] == '0x5D9 L=-- R=-- m0=-- 0x24A plan=-- off=-- 0x247 alc=-- rep=-- 0x389 off=--', lines
-  gate.carLogMux4Fresh = gate.carLogMux0Fresh = gate.visualDebugFresh = gate.status2Fresh = gate.laneStatusFresh = True
+  gate.chEnabled = gate.turnIntentFresh = True
+  gate.turnIntent = 1
+  gate.laneStatusSeen = gate.laneStatusFresh = gate.autoLaneStatusFresh = True
+  gate.laneStatus, gate.autoLaneStatus = 8, 14
+  from pathlib import Path
+  from openpilot.system.ui.lib.multilang import load_translations
+  translations, _ = load_translations(Path('openpilot/selfdrive/ui/translations/app_zh-CHS.po'))
+  with patch.object(hud, 'tr', side_effect=lambda key: translations.get(key, key)):
+    lines = hud.ch_debug_lines(gate)
+    assert lines[0] == '0x24A: 请求向左变道'
+    assert lines[1] == '0x247: ' + translations['Only left lane change available']
+    assert lines[2] == '0x399: ' + translations['Waiting for right-front obstacle to clear']
+    assert lines[3] == '0x5D9: 等待报文'
+    assert lines[4] == 'CH GPS: 等待报文'
+  gate.turnIntent = 2
+  gate.requestStatus = 20
+  gate.disabledChecksMask = 2 | 32
+  gate.carLogMux4Fresh = gate.nearSideTargetLeft = True
   gate.leftLaneTargetDx, gate.rightLaneTargetDx = 1.25, 0.0
-  gate.carLogAlcState, gate.carLogAlcAbortReason = 6, 0
-  gate.plannerState, gate.offsetSide, gate.alcInternalState, gate.behaviorReport = 5, 2, 6, 8
-  gate.ppOffsetDesiredM = -0.28
-  assert hud.ch_debug_lines(gate)[2] == \
-    '0x5D9 L=1.2m R=-- m0=6/0 0x24A plan=5 off=2 0x247 alc=6 rep=8 0x389 off=-0.28m', hud.ch_debug_lines(gate)
-  gate.ppOffsetDesiredM, gate.rightLaneTargetDx, gate.carLogMux4Fresh = 0.0, 3.0, False
-  assert hud.ch_debug_lines(gate)[2].startswith('0x5D9 L=-- R=-- m0=6/0'), hud.ch_debug_lines(gate)
-  assert hud.ch_debug_lines(gate)[2].endswith('0x389 off=+0.00m'), hud.ch_debug_lines(gate)
+  lines = hud.ch_debug_lines(gate)
+  assert lines[1].endswith('Left target vehicle too slow · Skipped')
+  assert lines[3] == '0x5D9: Left 1.2 m · Skipped'
+  gate.disabledChecksMask = 2
+  assert hud.ch_debug_lines(gate)[3] == '0x5D9: Left 1.2 m · Blocked'
+  gate.carLogMux4Fresh = gate.nearSideTargetLeft = False
+  assert hud.ch_debug_lines(gate)[3] == '0x5D9: No data'
 
   class SM(dict):
     recv_frame = {'carStateSP': 1}
@@ -251,7 +249,9 @@ def test_ch_debug_lines_and_overlay():
     hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 1080))
     assert box.called
     drawn = [call.args[1] for call in draw.call_args_list]
-    assert drawn[0].startswith('CH CAN 0x24A=right'), drawn
+    assert drawn[0] == '0x24A: Right lane change requested', drawn
+    panel, color = box.call_args.args
+    assert panel.width < 2160 / 2 and color.a < 150
     gate.chEnabled = False
     box.reset_mock()
     hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 1080))

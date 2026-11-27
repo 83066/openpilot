@@ -2,7 +2,8 @@
 import pyray as rl
 
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CHECK_BITS, LANE_STATE_REASONS, OBSTACLE_CHECKS, OBSTACLE_REASONS,
+                                                                 REQUEST_CHECKS, REQUEST_REASONS, describe_lane_gate, disabled_check_keys)
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.wrap_text import wrap_text
@@ -33,41 +34,57 @@ def _lane_gate(state):
   return gate if active else None
 
 
-DIRECTIONS = ("none", "left", "right")
+TURN_INTENTS = {0: "No lane change requested", 1: "Left lane change requested", 2: "Right lane change requested"}
+AUTO_LANE_REASONS = {
+  **OBSTACLE_REASONS,
+  0: LANE_STATE_REASONS[0], 1: LANE_STATE_REASONS[3], 2: LANE_STATE_REASONS[6],
+  5: LANE_STATE_REASONS[2], 6: LANE_STATE_REASONS[8], 7: LANE_STATE_REASONS[9], 8: LANE_STATE_REASONS[10],
+  9: LANE_STATE_REASONS[27], 10: LANE_STATE_REASONS[28], 19: LANE_STATE_REASONS[12],
+  20: "Canceled: other reason", 29: LANE_STATE_REASONS[13], 31: "No data",
+}
 
 
 def ch_debug_lines(gate):
-  """Raw bus 1 CH CAN state while TeslaChCan is on."""
   if not gate.chEnabled:
     return []
 
-  def age(fresh, seen=True):
-    return tr("fresh") if fresh else tr("stale") if seen else tr("missing")
+  def status(fresh, raw, labels, checks):
+    if not fresh:
+      return tr("No data")
+    description = tr(labels.get(raw, "Unknown state"))
+    if raw in checks and gate.disabledChecksMask & CHECK_BITS[checks[raw]]:
+      return f"{description} · {tr('Skipped')}"
+    return description
 
-  def direction(code):
-    return DIRECTIONS[code] if code < len(DIRECTIONS) else str(code)
+  direction = status(gate.turnIntentFresh, gate.turnIntent, TURN_INTENTS, {})
+  if gate.laneStatusFresh and gate.requestStatus in REQUEST_REASONS:
+    lane = status(True, gate.requestStatus, REQUEST_REASONS, REQUEST_CHECKS)
+  else:
+    lane = status(gate.laneStatusFresh, gate.laneStatus, LANE_STATE_REASONS, {})
+  obstacle = status(gate.autoLaneStatusFresh, gate.autoLaneStatus, AUTO_LANE_REASONS, OBSTACLE_CHECKS)
 
-  def dx(value):
-    return f"{value:.1f}m" if gate.carLogMux4Fresh and value > 0 else "--"
+  targets = []
+  if gate.carLogMux4Fresh:
+    for side, dx, confirmed in (("Left", gate.leftLaneTargetDx, gate.nearSideTargetLeft),
+                                ("Right", gate.rightLaneTargetDx, gate.nearSideTargetRight)):
+      if dx > 0 or confirmed:
+        detail = tr(side) if not dx else f"{tr(side)} {dx:.1f} m"
+        if confirmed:
+          action = "Skipped" if gate.disabledChecksMask & CHECK_BITS["TeslaLaneNearSideCheck"] else "Blocked"
+          detail += f" · {tr(action)}"
+        targets.append(detail)
 
-  def shown(fresh, text):
-    return text if fresh else "--"
-
-  gps_position = shown(gate.gpsPositionValid, f"{gate.gpsLatitude:.6f},{gate.gpsLongitude:.6f} ±{gate.gpsAccuracyM:.1f} m")
-  gps_motion = shown(gate.gpsMotionValid, f"{gate.gpsSpeedKph:.1f} km/h {gate.gpsHeadingDeg:.0f}° HDOP {gate.gpsHdop:.1f}")
-  return [
-    f"CH CAN 0x24A={direction(gate.turnIntent)} ({age(gate.turnIntentFresh)}) armed={'yes' if gate.turnArmed else 'no'} " +
-    f"pending={direction(gate.turnPending)} TX={'on' if gate.turnSignalEnabled else 'off'}",
-    f"0x247 lane={gate.laneStatus} req={gate.requestStatus} ({age(gate.laneStatusFresh, gate.laneStatusSeen)}) " +
-    f"0x399 auto={gate.autoLaneStatus} ({age(gate.autoLaneStatusFresh)}) bad DLC={gate.rejectedFrames}",
-    # -- is stale/missing (or NO_TARGET for Dx). alc/rep share laneStatusFresh, so logs without @18/@19 show 0.
-    f"0x5D9 L={dx(gate.leftLaneTargetDx)} R={dx(gate.rightLaneTargetDx)} " +
-    f"m0={shown(gate.carLogMux0Fresh, f'{gate.carLogAlcState}/{gate.carLogAlcAbortReason}')} " +
-    f"0x24A plan={shown(gate.visualDebugFresh, gate.plannerState)} off={shown(gate.visualDebugFresh, gate.offsetSide)} " +
-    f"0x247 alc={shown(gate.laneStatusFresh, gate.alcInternalState)} rep={shown(gate.laneStatusFresh, gate.behaviorReport)} " +
-    f"0x389 off={shown(gate.status2Fresh, f'{gate.ppOffsetDesiredM:+.2f}m')}",
-    f"CH GPS 0x309={gps_position} 0x2F8={gps_motion}",
-  ]
+  lines = [f"0x24A: {direction}", f"0x247: {lane}", f"0x399: {obstacle}",
+           f"0x5D9: {' / '.join(targets) or tr('No target reported' if gate.carLogMux4Fresh else 'No data')}"]
+  if gate.status2Fresh and abs(gate.ppOffsetDesiredM) >= 0.01:
+    lines.append(f"0x389: {tr('Path offset')} {gate.ppOffsetDesiredM:+.2f} m")
+  gps = []
+  if gate.gpsPositionValid:
+    gps.append(f"{gate.gpsLatitude:.6f},{gate.gpsLongitude:.6f} ±{gate.gpsAccuracyM:.1f} m")
+  if gate.gpsMotionValid:
+    gps.append(f"{gate.gpsSpeedKph:.1f} km/h {gate.gpsHeadingDeg:.0f}° HDOP {gate.gpsHdop:.1f}")
+  lines.append(f"CH GPS: {' / '.join(gps) or tr('No data')}")
+  return lines
 
 
 def disabled_checks(state):
@@ -100,34 +117,32 @@ def lane_change_lines(car_state, state, fresh):
 
 
 def draw_lane_change_status(rect):
-  # Raw CAN debug overlay: with Developer UI on (ui_state.developer_ui is cached from DevUIInfo on param updates)
-  # or while card reports CH CAN on (TeslaChCan).
   if ui_state.CP is None or ui_state.CP.brand != 'tesla':
     return
   sm = ui_state.sm
   fresh = sm.all_checks(['carStateSP']) and sm.recv_frame['carStateSP'] >= ui_state.started_frame
-  ch_lines = ch_debug_lines(sm['carStateSP'].teslaLaneGate) if fresh else []
-  if not ui_state.developer_ui and not ch_lines:
+  lines = ch_debug_lines(sm['carStateSP'].teslaLaneGate) if fresh else []
+  compact = bool(lines)
+  if compact:
+    car_state = sm['carState']
+    blind_sides = [tr(side) for side, on in (("Left", car_state.leftBlindspot), ("Right", car_state.rightBlindspot)) if on]
+    if blind_sides:
+      lines.append(f"0x39B: {' / '.join(blind_sides)} {tr('Blind spot occupied')}")
+  elif ui_state.developer_ui:
+    lines = lane_change_lines(sm['carState'], sm['carStateSP'], fresh)
+    disabled = disabled_checks(sm['carStateSP']) if fresh else []
+    if disabled:
+      lines.append(f"{tr('Disabled')}: {' / '.join(disabled)}")
+  else:
     return
+
   font = gui_app.font(FontWeight.MEDIUM)
-  size, margin, step = 48, 20, 58
+  size, margin = (36, 12) if compact else (44, 12)
+  step = size + 6
   x, y = rect.x + margin, rect.y + rect.height * 0.30
-  width = rect.width - margin * 2
-  column_width = (width - margin * 3) / 2
-  lines = lane_change_lines(sm['carState'], sm['carStateSP'], fresh)
-  columns = [[line for line in lines if line.startswith(side + ': ') or not fresh] for side in (tr("Left"), tr("Right"))]
-  columns = [[part for line in column for part in wrap_text(font, line, size, int(column_width))] for column in columns]
-  disabled = disabled_checks(sm['carStateSP']) if fresh else []
-  header = tr("CAN checks (other lane change conditions also apply)")
-  if disabled:
-    header += f" - {tr('Disabled')}: " + '/'.join(disabled)
-  headers = [part for line in (*ch_lines, header) for part in wrap_text(font, line, size, int(width - margin * 2))]
-  height = (len(headers) + max(map(len, columns))) * step + margin * 2
-  rl.draw_rectangle_rec(rl.Rectangle(x, y, width, height), rl.Color(0, 0, 0, 210))
-  for index, line in enumerate(headers):
+  width = int(rect.width * 0.40)
+  lines = [part for line in lines for part in wrap_text(font, line, size, width - margin * 2)]
+  height = len(lines) * step + margin * 2
+  rl.draw_rectangle_rec(rl.Rectangle(x, y, width, height), rl.Color(0, 0, 0, 108))
+  for index, line in enumerate(lines):
     rl.draw_text_ex(font, line, rl.Vector2(x + margin, y + margin + index * step), size, 0, rl.WHITE)
-  for column, lines in enumerate(columns):
-    for index, line in enumerate(lines):
-      rl.draw_text_ex(font, line, rl.Vector2(x + margin + column * (column_width + margin),
-                                           y + margin + (len(headers) + index) * step),
-                      size, 0, rl.Color(255, 210, 100, 255))

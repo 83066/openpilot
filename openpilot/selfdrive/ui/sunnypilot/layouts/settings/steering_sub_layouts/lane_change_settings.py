@@ -15,6 +15,7 @@ from openpilot.system.ui.widgets.network import NavButton
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 from openpilot.system.ui.widgets import Widget
 
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import NEAR_SIDE_MIN_M, NEAR_SIDE_MAX_M
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 
 CAN_CHECK_KEYS = ("TeslaLanePermissionCheck", "TeslaLaneRequestCheck", "TeslaLaneSideCheck", "TeslaLaneFrontCheck",
@@ -93,7 +94,7 @@ class LaneChangeSettingsLayout(Widget):
        tr_noop("Left 22/23 / right 24/25. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
                "is shown as skipped. Takes about one second. Change while parked.")),
       ("TeslaLaneNearSideCheck", tr_noop("0x5D9 Front-Side Target Check (Trial)"),
-       tr_noop("When CH CAN is on, two recent same-side targets within 3 m longitudinally can delay the start of a lane change. " +
+       tr_noop("With CH CAN on, two recent same-side readings within the selected distance can delay a lane change. " +
                "Off by default. Change while parked.")),
       ("LaneChangeRecheck", tr_noop("Recheck Obstacles During Lane Change"),
        tr_noop("When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, "
@@ -101,9 +102,17 @@ class LaneChangeSettingsLayout(Widget):
     ):
       self._feature_toggles[key] = toggle_item_sp(param=key, title=lambda t=title: tr(t), description=lambda d=description: tr(d))
 
+    self._near_side_distance = option_item_sp(
+      title=lambda: tr("0x5D9 Front-Side Distance"),
+      param="TeslaLaneNearSideDistance",
+      min_value=NEAR_SIDE_MIN_M,
+      max_value=NEAR_SIDE_MAX_M,
+      label_callback=lambda meters: f"{meters} m",
+    )
+
     items = [self._lane_change_timer]
     self._separators = {}
-    for item in (*self._feature_toggles.values(), self._bsm_delay, self._road_edge_block):
+    for item in (*self._feature_toggles.values(), self._near_side_distance, self._bsm_delay, self._road_edge_block):
       self._separators[item] = LineSeparatorSP(40)
       items.extend((self._separators[item], item))
 
@@ -140,3 +149,6 @@ class LaneChangeSettingsLayout(Widget):
     ch_enabled = ui_state.params.get_bool("TeslaChCan")
     self._feature_toggles["TeslaChTurnSignal"].action_item.set_enabled(ch_enabled)
     self._feature_toggles["TeslaLaneNearSideCheck"].action_item.set_enabled(ch_enabled)
+    self._near_side_distance.set_visible(show_can_checks)
+    self._separators[self._near_side_distance].set_visible(show_can_checks)
+    self._near_side_distance.action_item.set_enabled(ch_enabled)

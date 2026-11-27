@@ -18,7 +18,7 @@ VISUAL_DEBUG_ADDRESS, CAR_LOG_ADDRESS, STATUS2_ADDRESS = 0x24A, 0x5D9, 0x389
 DIAGNOSTIC_KEYS = (LANE_ADDRESS, VISUAL_DEBUG_ADDRESS, STATUS2_ADDRESS, (CAR_LOG_ADDRESS, 0), (CAR_LOG_ADDRESS, 4))
 NAV_STATE_FRESH_NS = 500_000_000
 NEAR_SIDE_TARGET_NS = 1_500_000_000
-NEAR_SIDE_DX_RAW = 48  # 3 m from the front fascia, in 1/16 m units
+NEAR_SIDE_MIN_M, NEAR_SIDE_MAX_M = 1, 8
 
 CHECK_BITS = {"TeslaLanePermissionCheck": 1, "TeslaLaneRequestCheck": 2, "TeslaLaneSideCheck": 4,
               "TeslaLaneFrontCheck": 8, "TeslaLaneTtcCheck": 16, "TeslaLaneNearSideCheck": 32}
@@ -132,12 +132,18 @@ class TeslaChLaneGate:
     self.auto_lane_status_ns = 0
     self.diagnostics = {}  # address or (0x5D9, mux) -> (value, logMonoTime)
     self.near_side_target_ns = {}
+    self.near_side_distance_raw = 3 * 16
     self.enabled = False  # TeslaChCan: consume bus 1 CH frames
     self.rejected_frames = 0  # bus 1 CH IDs with a length other than 8
 
   def service_params(self, params) -> None:
     for key in CHECK_KEYS:
       self.checks[key] = params.get(key, return_default=True)
+    distance = params.get("TeslaLaneNearSideDistance", return_default=True)
+    raw = min(max(distance, NEAR_SIDE_MIN_M), NEAR_SIDE_MAX_M) * 16
+    if raw != self.near_side_distance_raw:
+      self.near_side_target_ns.clear()
+      self.near_side_distance_raw = raw
 
   def reset(self) -> None:
     self.lane_status_ns = self.auto_lane_status_ns = 0
@@ -158,7 +164,8 @@ class TeslaChLaneGate:
     previous, previous_ns = self.diagnostics.get(key, (0, 0))
     if key == (CAR_LOG_ADDRESS, 4) and previous_ns < now_ns and _fresh(previous_ns, now_ns, NEAR_SIDE_TARGET_NS):
       for side, shift in (("Left", 28), ("Right", 40)):
-        if 0 < ((previous >> shift) & 0xFFF) <= NEAR_SIDE_DX_RAW and 0 < ((value >> shift) & 0xFFF) <= NEAR_SIDE_DX_RAW:
+        old_dx, new_dx = (previous >> shift) & 0xFFF, (value >> shift) & 0xFFF
+        if 0 < old_dx <= self.near_side_distance_raw and 0 < new_dx <= self.near_side_distance_raw:
           self.near_side_target_ns[side] = now_ns
     if key in DIAGNOSTIC_KEYS and now_ns >= previous_ns:
       self.diagnostics[key] = (value, now_ns)

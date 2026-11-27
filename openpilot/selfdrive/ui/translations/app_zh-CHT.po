@@ -1624,5 +1624,8 @@ msgstr "車頭側方有近距離目標"
 msgid "0x5D9 Front-Side Target Check (Trial)"
 msgstr "0x5D9 車頭側方目標檢查（試驗）"
 
-msgid "When CH CAN is on, two recent same-side targets within 3 m longitudinally can delay the start of a lane change. Off by default. Change while parked."
-msgstr "開啟 CH CAN 後，同側連續兩幀回報縱向距離在 3 公尺內的目標，會暫緩開始變換車道。預設關閉。請停車後變更。"
+msgid "With CH CAN on, two recent same-side readings within the selected distance can delay a lane change. Off by default. Change while parked."
+msgstr "開啟 CH CAN 後，同側連續兩幀回報選定距離內的目標，會暫緩開始變換車道。預設關閉。請停車後變更。"
+
+msgid "0x5D9 Front-Side Distance"
+msgstr "0x5D9 車頭側方距離閾值"

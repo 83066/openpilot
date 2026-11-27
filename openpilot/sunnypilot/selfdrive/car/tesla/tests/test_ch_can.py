@@ -69,6 +69,8 @@ class FakeParams:
     return bool(self.values.get(key, False))
 
   def get(self, key, return_default=False):
+    if key == "TeslaLaneNearSideDistance":
+      return self.values.get(key, 3)
     return self.values.get(key, True if key.startswith("TeslaLane") else None)
 
 

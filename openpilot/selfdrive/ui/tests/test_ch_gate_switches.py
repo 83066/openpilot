@@ -61,7 +61,7 @@ def test_mux4_near_side_blocks_only_lane_change_start_and_shows_reason():
   update(BASE + 700 * MS, close_left)
   assert state.laneChangeLeftAllowed
   assert any('Left: Skipped' in line and '0x5D9' in line for line in hud.lane_change_lines(cs, state, True))
-  adapter.lane_gate.service_params(SimpleNamespace(get=lambda key, return_default: True))
+  adapter.lane_gate.service_params(SimpleNamespace(get=lambda key, return_default: 3 if key == "TeslaLaneNearSideDistance" else True))
   adapter.publish_state(state, BASE + 700 * MS)
   assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
   assert not state.laneTurnLeftBlocked and not state.laneChangeLeftObstacle
@@ -159,6 +159,31 @@ def test_settings_switches_reach_adapter():
     a.service_params(params)
     assert a.lane_gate.enabled
     assert not a.turn_signals.ch.enabled  # 0x249 also needs CarParamsSP CH_TURN_SIGNAL from the next drive
+
+
+    distance = page._near_side_distance.action_item
+    assert distance.get_displayed_value() == '3 m'
+    address, payload, _ = car_log_frame(4, left_raw=56)
+    state = messaging.new_message('carStateSP').carStateSP
+    for t in (BASE, BASE + 500 * MS):
+      a.lane_gate.observe_status(address, payload, t)
+    a.publish_state(state, BASE + 500 * MS)
+    assert state.laneChangeLeftAllowed
+
+    for meters, blocked in ((4, True), (3, False)):
+      distance.set_value(meters)
+      deadline = time.monotonic() + 1
+      while params.get("TeslaLaneNearSideDistance") != meters and time.monotonic() < deadline:
+        time.sleep(.01)
+      assert params.get("TeslaLaneNearSideDistance") == meters
+      a.nav_param_ns = 0
+      a.service_params(params)
+      a.publish_state(state, BASE + 600 * MS)
+      assert state.laneChangeLeftAllowed
+      if blocked:
+        a.lane_gate.observe_status(address, payload, BASE + 600 * MS)
+        a.publish_state(state, BASE + 600 * MS)
+        assert not state.laneChangeLeftAllowed
 
 
 def test_ch_debug_lines_and_overlay():

@@ -2,43 +2,29 @@ import ctypes
 import json
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.hardware import HARDWARE
+from openpilot.common.params import Params
 from openpilot.common.version import get_version
+from openpilot.sunnypilot.system.ch_gps_xlink import (ChGpsBridge, XlinkCompanionGpsPusher, companion_peer,
+                                                      companion_token, find_bgm1_peers)
 
 HTTP_PORT = 8088
-BGM1_PORT = 7070      # bigmodeld's uplink to the phone (server port on the phone)
 WINDOW_S = 10         # adoption window
 FRESH_S = 1.5         # a sample older than this (at receive, or vs the newest sample) is stale
-TCP_ESTABLISHED = '01'
+SSE_KEEPALIVE_S = 10.0
 
 
 def is_bgm1_peer(ip: str, proc_tcp_path: str = '/proc/net/tcp') -> bool:
   """True when this device has an ESTABLISHED IPv4 connection to ip:BGM1_PORT (bigmodeld -> phone)."""
-  try:
-    lines = Path(proc_tcp_path).read_text().splitlines()[1:]
-  except OSError:  # not Linux / no procfs
-    return False
-  for line in lines:
-    fields = line.split()
-    if len(fields) < 4 or fields[3] != TCP_ESTABLISHED:
-      continue
-    try:
-      addr, port = fields[2].split(':')  # rem_address: little-endian hex IPv4 ':' hex port
-      if int(port, 16) == BGM1_PORT and socket.inet_ntoa(struct.pack('<I', int(addr, 16))) == ip:
-        return True
-    except (ValueError, struct.error):
-      continue
-  return False
+  return ip in find_bgm1_peers(proc_tcp_path)
 
 
 class SampleBuffer:
@@ -81,6 +67,11 @@ class Handler(BaseHTTPRequestHandler):
     elif self.path == '/telemetry':
       now = time.monotonic()
       data = telemetry(self.server.samples.snapshot(now), now, is_bgm1_peer(self.client_address[0]), socket.gethostname())
+    elif self.path == '/gps':
+      data = self.server.ch_gps.http_payload(time.monotonic_ns(), is_bgm1_peer(self.client_address[0]), socket.gethostname())
+    elif self.path == '/gps/stream':
+      self.stream_gps()
+      return
     else:
       self.send_error(404)
       return
@@ -92,6 +83,32 @@ class Handler(BaseHTTPRequestHandler):
     self.end_headers()
     self.wfile.write(body)
 
+  def stream_gps(self):
+    """Server-Sent Events: one 'gps' event per new 0x309 fix (and the current one on connect), keepalive comments."""
+    bridge, stopping = self.server.ch_gps, self.server.stopping
+    self.send_response(200)
+    self.send_header('Content-Type', 'text/event-stream')
+    self.send_header('Cache-Control', 'no-cache')
+    self.end_headers()
+    peer, device = is_bgm1_peer(self.client_address[0]), socket.gethostname()
+    seq, keepalive_at = 0, time.monotonic() + SSE_KEEPALIVE_S
+    try:
+      while not stopping.is_set():
+        current = bridge.wait_for_update(seq, 1.0)  # wakes immediately on a new fix; 1 s bounds shutdown latency
+        if current != seq:
+          seq = current
+          event = json.dumps(bridge.http_payload(time.monotonic_ns(), peer, device))
+          self.wfile.write(f'event: gps\ndata: {event}\n\n'.encode())
+        elif time.monotonic() >= keepalive_at:
+          self.wfile.write(b': keepalive\n\n')
+        else:
+          continue
+        self.wfile.flush()
+        keepalive_at = time.monotonic() + SSE_KEEPALIVE_S
+    except OSError:  # client went away
+      pass
+    self.close_connection = True
+
   def log_message(self, fmt, *args):
     pass
 
@@ -100,33 +117,47 @@ class PhoneLinkServer(ThreadingHTTPServer):
   daemon_threads = True
   allow_reuse_address = True
 
+  def shutdown(self):
+    self.stopping.set()  # ends SSE streams and the companion pusher
+    super().shutdown()
 
-def make_server(samples: SampleBuffer, host: str = '0.0.0.0', port: int = HTTP_PORT) -> ThreadingHTTPServer:
+
+def make_server(samples: SampleBuffer, host: str = '0.0.0.0', port: int = HTTP_PORT,
+                ch_gps: ChGpsBridge | None = None) -> ThreadingHTTPServer:
   server = PhoneLinkServer((host, port), Handler)
   server.samples = samples
+  server.ch_gps = ch_gps if ch_gps is not None else ChGpsBridge()
+  server.stopping = threading.Event()
   return server
 
 
-def sample_loop(samples: SampleBuffer) -> None:
-  sm = messaging.SubMaster(['modelDataV2SP'], poll='modelDataV2SP')
+def sample_loop(samples: SampleBuffer, ch_gps: ChGpsBridge | None = None) -> None:
+  # carStateSP (100 Hz, onroad only) carries the CH GPS; it must not gate modelDataV2SP, so it is exempt from alive/freq.
+  sm = messaging.SubMaster(['modelDataV2SP', 'carStateSP'], ignore_alive=['carStateSP'], ignore_avg_freq=['carStateSP'])
   while True:
-    sm.update(1000)  # wakes on each modelDataV2SP (20 Hz) instead of spinning
+    sm.update(100)  # wakes on either service instead of spinning
     if sm.updated['modelDataV2SP'] and sm.valid['modelDataV2SP']:
       samples.add(sm.logMonoTime['modelDataV2SP'] / 1e9, str(sm['modelDataV2SP'].bigSource), time.monotonic())
+    if ch_gps is not None and sm.updated['carStateSP']:
+      ch_gps.ingest(sm['carStateSP'].teslaLaneGate, time.monotonic_ns())
 
 
 def main():
   samples = SampleBuffer()
-  with make_server(samples) as server:
+  ch_gps = ChGpsBridge()
+  params = Params()
+  with make_server(samples, ch_gps=ch_gps) as server:
     # HTTP in its own thread; sampling stays in the main thread so a crash exits the process (restart_if_crash)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    pusher = XlinkCompanionGpsPusher(ch_gps, lambda: companion_peer(params), lambda: companion_token(params), socket.gethostname())
+    threading.Thread(target=pusher.run, args=(server.stopping,), daemon=True).start()
     publisher = subprocess.Popen(['avahi-publish-service', f'LanLink-{socket.gethostname()}', '_lanlink._tcp', str(HTTP_PORT),
                                   f'version={get_version()}', f'device={HARDWARE.get_device_type()}'],
                                  preexec_fn=lambda: ctypes.CDLL(None).prctl(1, signal.SIGTERM))
     for sig in (signal.SIGINT, signal.SIGTERM):
       signal.signal(sig, lambda *_: sys.exit(0))
     try:
-      sample_loop(samples)
+      sample_loop(samples, ch_gps)
     finally:
       publisher.terminate()
       try:

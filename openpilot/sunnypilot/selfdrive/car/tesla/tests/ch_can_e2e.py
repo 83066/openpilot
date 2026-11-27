@@ -151,7 +151,8 @@ def run(suspend_ns: int):
     assert not state.laneChangeLeftAllowed and state.laneChangeLeftObstacle and state.laneTurnLeftBlocked, "0x247 7 must block"
     assert state.laneChangeRightAllowed and not adapter.lane_gate.ch_available(-1, card_adapter.can_now_ns())
     can(lane_frame(10, 9, alc=6, report=8), visual_frame("none", planner=5, offset=2), car_log_frame(4, 20, 0),
-        (0x5D9, bytes.fromhex("1003030000000000"), 1), car_log_frame(2), status2_frame(128 + 25))
+        (0x5D9, bytes.fromhex("1003030000000000"), 1), car_log_frame(2), status2_frame(128 + 25),
+        (0x239, bytes.fromhex("52225b7e7b7dfab0"), 1), (0x239, bytes(8), 0))  # real HW4 0x239; bus 0 copy ignored
     gate_state = gate()
     lg = gate_state.teslaLaneGate
     assert gate_state.laneChangeLeftAllowed and gate_state.laneChangeRightAllowed and not gate_state.laneTurnLeftBlocked
@@ -159,6 +160,7 @@ def run(suspend_ns: int):
     assert (lg.leftLaneTargetDx, lg.rightLaneTargetDx, lg.carLogAlcState, lg.carLogAlcAbortReason) == (1.25, 0.0, 6, 0), lg
     assert abs(lg.ppOffsetDesiredM - 0.25) < 1e-5 and lg.visualDebugFresh and lg.carLogMux4Fresh and lg.carLogMux0Fresh
     assert lg.status2Fresh and lg.rejectedFrames == 5, lg
+    assert lg.lanesFresh and (lg.rightLaneExists, lg.virtualLaneViewRange, lg.leftLineUsage) == (True, 34, 2), lg
     # A corrupt or replayed 0x399 neither clears nor renews a fresh 0x399 left obstacle.
     can(auto_frame(11, counter=3))
     can(auto_frame(0, counter=4, checksum_delta=1), auto_frame(0, counter=3))

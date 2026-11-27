@@ -521,3 +521,57 @@ class TestChCan(TestCase):
         self.assertEqual(gate.rejectedFrames, 1 if frame[2] == 1 else 0)
         # Neither renewed: the 750 ms window still runs from BASE.
         self.assertFalse(self.published(adapter, BASE + 751 * MS).teslaLaneGate.visualDebugFresh)
+
+  def test_0x239_lanes_real_hw4_captures(self):
+    adapter = make_adapter()
+    gate = self.published(adapter, BASE).teslaLaneGate
+    self.assertEqual((gate.lanesFresh, gate.virtualLaneWidth, gate.virtualLaneC0), (False, 0.0, 0.0))  # never seen: zero
+    for k, (payload, expected) in enumerate((
+      ("0000647d7d7df080", (False, False, 2.0, 0, 0.0, 0, 0, 3, 3)),
+      ("52225b7e7b7dfab0", (False, True, 3.5625, 34, -0.315, 2, 2, 3, 3)),
+      ("0127898b5c7df0d0", (True, False, 2.0, 39, 1.295, 0, 0, 3, 3)),
+    )):
+      with self.subTest(payload=payload):
+        now = BASE + k * 100 * MS
+        adapter.observe_can([(now, [(0x239, bytes.fromhex(payload), 1)])])
+        gate = self.published(adapter, now + 750 * MS).teslaLaneGate
+        decoded = (gate.leftLaneExists, gate.rightLaneExists, gate.virtualLaneWidth, gate.virtualLaneViewRange,
+                   gate.virtualLaneC0, gate.leftLineUsage, gate.rightLineUsage, gate.leftFork, gate.rightFork)
+        self.assertTrue(gate.lanesFresh)
+        self.assertEqual(decoded[:2] + decoded[3:4] + decoded[5:], expected[:2] + expected[3:4] + expected[5:])
+        self.assertAlmostEqual(decoded[2], expected[2], places=5)
+        self.assertAlmostEqual(decoded[4], expected[4], places=5)
+    gate = self.published(adapter, BASE + 951 * MS).teslaLaneGate
+    self.assertFalse(gate.lanesFresh)
+    self.assertEqual(gate.virtualLaneViewRange, 39)  # stale values stay readable
+    adapter.observe_can([(BASE + 1_000 * MS, [(0x239, bytes(7), 1), (0x239, bytes(8), 0)])])  # short / foreign: never parsed
+    gate = self.published(adapter, BASE + 1_000 * MS).teslaLaneGate
+    self.assertEqual((gate.lanesFresh, gate.virtualLaneViewRange, gate.rejectedFrames), (False, 39, 1))
+
+  def test_0x5d9_mux4_in_lane_targets_real_hw4_captures(self):
+    for payload, lead, second, left, right, vx in (("84101c2126006021", 16.5, 17.75, 38.125, 0.0, 2.3),
+                                                   ("842843832e00201f", 40.5, 52.1875, 46.5, 0.0, -1.3)):
+      with self.subTest(payload=payload):
+        adapter = make_adapter()
+        adapter.observe_can([(BASE, [(0x5D9, bytes.fromhex(payload), 1)])])
+        gate = self.published(adapter, BASE).teslaLaneGate
+        self.assertEqual((gate.carLogMux4Fresh, gate.leadTargetDx, gate.secondLeadTargetDx, gate.leftLaneTargetDx,
+                          gate.rightLaneTargetDx, gate.leadTargetVxRelValid), (True, lead, second, left, right, True))
+        self.assertAlmostEqual(gate.leadTargetVxRel, vx, places=4)
+    for value, valid in ((4 | (0x3FF << 52), False), (4 | (16 << 4), False)):  # no lead or vx raw 0: invalid, 0 m/s
+      adapter = make_adapter()
+      adapter.observe_can([(BASE, [(0x5D9, value.to_bytes(8, "little"), 1)])])
+      gate = self.published(adapter, BASE).teslaLaneGate
+      self.assertEqual((gate.leadTargetVxRelValid, gate.leadTargetVxRel), (valid, 0.0))
+
+  def test_gps_sample_ages(self):
+    adapter = make_adapter()
+    gate = self.published(adapter, BASE).teslaLaneGate
+    self.assertEqual((gate.gpsPositionAgeMs, gate.gpsMotionAgeMs), (0, 0))  # never seen
+    adapter.observe_can([(BASE, [(0x309, bytes(8), 1)]), (BASE + 300 * MS, [(0x2F8, bytes(8), 1)])])
+    gate = self.published(adapter, BASE + 1_234 * MS + 999).teslaLaneGate
+    self.assertEqual((gate.gpsPositionAgeMs, gate.gpsMotionAgeMs), (1_234, 934))
+    gate = self.published(adapter, BASE - 1).teslaLaneGate  # publish clock behind the frame: clamped to 0
+    self.assertEqual(gate.gpsPositionAgeMs, 0)
+    gate = self.published(adapter, BASE + 10_000_000 * 1_000 * MS).teslaLaneGate
+    self.assertEqual(gate.gpsPositionAgeMs, 0xFFFFFFFF)  # saturates instead of wrapping

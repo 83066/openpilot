@@ -1,6 +1,8 @@
+import http.client
 import json
 import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
@@ -9,7 +11,12 @@ from unittest.mock import Mock
 import pytest
 
 from openpilot.system import phonelinkd
+from openpilot.sunnypilot.system.ch_gps_xlink import ChGpsBridge
+from openpilot.sunnypilot.system.tests.test_ch_gps_xlink import LAT, LON, Car, motion_frame, position_frame
 from openpilot.system.phonelinkd import FRESH_S, WINDOW_S, SampleBuffer, is_bgm1_peer, telemetry
+
+MS = 1_000_000
+GPS_NOW_NS = 100_200 * MS
 
 PROC_TCP_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
 
@@ -90,12 +97,14 @@ def test_http_server_settings():
 @pytest.fixture
 def server(monkeypatch):
   buf = SampleBuffer()
-  monkeypatch.setattr(phonelinkd, "time", SimpleNamespace(monotonic=lambda: 100.2, clock_gettime=lambda _: 110.2, CLOCK_BOOTTIME=7))
+  monkeypatch.setattr(phonelinkd, "time", SimpleNamespace(monotonic=lambda: 100.2, monotonic_ns=lambda: GPS_NOW_NS,
+                                                          clock_gettime=lambda _: 110.2, CLOCK_BOOTTIME=7))
   monkeypatch.setattr(phonelinkd, "is_bgm1_peer", lambda ip: ip == "127.0.0.1")
   srv = phonelinkd.make_server(buf, "127.0.0.1", 0)
+  srv.test_car = Car()
   thread = threading.Thread(target=srv.serve_forever, daemon=True)
   thread.start()
-  yield buf, f"http://127.0.0.1:{srv.server_address[1]}"
+  yield buf, f"http://127.0.0.1:{srv.server_address[1]}", srv
   srv.shutdown()
   srv.server_close()
 
@@ -107,7 +116,7 @@ def get(url):
 
 
 def test_http_endpoints(server):
-  buf, base = server
+  buf, base, _ = server
   assert get(base + "/") == {"service": "phone-inference-link", "device": socket.gethostname()}
   assert get(base + "/telemetry")["sample_count"] == 0
   buf.add(100.1, "big", 100.1)
@@ -117,3 +126,102 @@ def test_http_endpoints(server):
   with pytest.raises(urllib.error.HTTPError) as e:
     get(base + "/nope")
   assert e.value.code == 404
+
+
+def test_http_gps(server):
+  _, base, srv = server
+  data = get(base + "/gps")
+  assert data["schema"] == "ch-gps-v1" and data["seq"] == 0 and not data["valid"] and data["fix_age_ms"] is None
+  car = srv.test_car
+  car.can(GPS_NOW_NS - 30 * MS, position_frame(), motion_frame())
+  srv.ch_gps.ingest(car.gate(GPS_NOW_NS - 20 * MS), GPS_NOW_NS - 20 * MS)
+  data = get(base + "/gps")
+  assert (data["seq"], data["valid"], data["peer_match"], data["device"], data["fix_age_ms"], data["lat"], data["lon"]) == \
+         (1, True, True, socket.gethostname(), 30, LAT, LON)
+  assert get(base + "/telemetry")["schema"] == "phone-adoption-v1"  # unchanged
+
+
+@pytest.fixture
+def live_server(monkeypatch):
+  monkeypatch.setattr(phonelinkd, "is_bgm1_peer", lambda ip: False)
+  monkeypatch.setattr(phonelinkd, "SSE_KEEPALIVE_S", 0.3)
+  srv = phonelinkd.make_server(SampleBuffer(), "127.0.0.1", 0)
+  thread = threading.Thread(target=srv.serve_forever, daemon=True)
+  thread.start()
+  yield srv
+  srv.shutdown()
+  srv.server_close()
+
+
+def read_event(response):
+  lines = []
+  while True:
+    line = response.fp.readline().decode()
+    if not line:
+      return None
+    if line == "\n" and lines:
+      return lines
+    if line != "\n":
+      lines.append(line.rstrip("\n"))
+
+
+def test_gps_stream_pushes_each_fix_immediately_and_ends_on_shutdown(live_server):
+  srv, car = live_server, Car()
+  conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+  conn.request("GET", "/gps/stream")
+  response = conn.getresponse()
+  assert response.status == 200
+  assert response.headers["Content-Type"] == "text/event-stream" and response.headers["Cache-Control"] == "no-cache"
+  assert read_event(response) == [": keepalive"]  # no fix yet: only keepalive comments
+  for k in range(2):
+    now = time.monotonic_ns()
+    car.can(now, position_frame(lat=LAT + k * 1e-5), motion_frame())
+    start = time.monotonic()
+    srv.ch_gps.ingest(car.gate(now + 2 * MS), now + 2 * MS)
+    event = read_event(response)
+    latency = time.monotonic() - start
+    assert event[0] == "event: gps" and event[1].startswith("data: "), event
+    data = json.loads(event[1][6:])
+    assert data["schema"] == "ch-gps-v1" and data["seq"] == k + 1 and data["valid"] and data["fix_age_ms"] < 100
+    assert latency < 0.1, latency
+  threading.Thread(target=srv.shutdown, daemon=True).start()
+  start = time.monotonic()
+  while read_event(response) is not None:  # keepalives may still arrive before the stream closes
+    pass
+  assert time.monotonic() - start < 2.5
+  conn.close()
+
+
+def test_gps_stream_sends_current_fix_on_connect_and_survives_client_disconnect(live_server):
+  srv, car = live_server, Car()
+  now = time.monotonic_ns()
+  car.can(now, position_frame())
+  srv.ch_gps.ingest(car.gate(now), now)
+  for _ in range(2):  # the first client disconnects; the server keeps serving
+    conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+    conn.request("GET", "/gps/stream")
+    event = read_event(conn.getresponse())
+    assert event[0] == "event: gps" and json.loads(event[1][6:])["seq"] == 1
+    conn.close()
+  assert json.loads(urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/gps", timeout=5).read())["seq"] == 1
+
+
+def test_sample_loop_ingests_car_state_gps(monkeypatch):
+  car, bridge = Car(), ChGpsBridge()
+  car.can(GPS_NOW_NS - 40 * MS, position_frame())
+  gate = car.gate(GPS_NOW_NS - 10 * MS)
+  sm = Mock()
+  sm.update.side_effect = [None, StopIteration]
+  sm.updated = {"modelDataV2SP": False, "carStateSP": True}
+  sm.valid = {"modelDataV2SP": False, "carStateSP": False}  # offroad / invalid carStateSP still carries the GPS
+  sm.__getitem__ = Mock(return_value=SimpleNamespace(teslaLaneGate=gate))
+  created = {}
+  monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: created.update(args=args, kwargs=kwargs) or sm)
+  monkeypatch.setattr(phonelinkd, "time", SimpleNamespace(monotonic=lambda: 100.2, monotonic_ns=lambda: GPS_NOW_NS))
+  with pytest.raises(StopIteration):
+    phonelinkd.sample_loop(SampleBuffer(), bridge)
+  assert created["args"] == (["modelDataV2SP", "carStateSP"],)
+  assert created["kwargs"] == {"ignore_alive": ["carStateSP"], "ignore_avg_freq": ["carStateSP"]}
+  assert sm.update.call_args.args == (100,)
+  # 30 ms old when card published; anchored at the receive time (IPC latency is not counted).
+  assert (bridge.snapshot().seq, bridge.snapshot().fix_received_ns) == (1, GPS_NOW_NS - 30 * MS)

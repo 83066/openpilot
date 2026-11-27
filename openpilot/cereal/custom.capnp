@@ -544,6 +544,29 @@ struct TeslaLaneGate {
   gpsHeadingDeg @35 :Float32;
   gpsSpeedKph @36 :Float32;
   gpsHdop @37 :Float32;
+  # 0x239 DAS_lanes (bus 1, 8 B, 10 Hz); zero until first seen, stale values stay readable next to lanesFresh.
+  lanesFresh @38 :Bool;  # within 750 ms
+  leftLaneExists @39 :Bool;
+  rightLaneExists @40 :Bool;
+  virtualLaneWidth @41 :Float32;  # m: 2.0 + 0.3125 * raw (check virtualLaneViewRange > 0)
+  virtualLaneViewRange @42 :UInt8;  # m
+  virtualLaneC0 @43 :Float32;  # m: 0.035 * raw - 3.5
+  leftLineUsage @44 :UInt8;
+  rightLineUsage @45 :UInt8;
+  leftFork @46 :UInt8;
+  rightFork @47 :UInt8;
+  # 0x5D9 mux 4 in-lane targets (carLogMux4Fresh)
+  leadTargetDx @48 :Float32;  # closestInLaneTargetDx in m (0 = NO_TARGET)
+  secondLeadTargetDx @49 :Float32;  # secondInLaneTargetDx in m (0 = NO_TARGET)
+  leadTargetVxRel @50 :Float32;  # closestInLaneTargetVxRel in m/s
+  leadTargetVxRelValid @51 :Bool;
+  # 0x309 / 0x2F8 true sample ages at publish time (ms); 0 when never seen
+  gpsPositionAgeMs @52 :UInt32;
+  gpsMotionAgeMs @53 :UInt32;
+  # Auto-overtake status (populated by Part 2)
+  autoOvertakeState @54 :UInt8;
+  autoOvertakeDirection @55 :UInt8;
+  autoOvertakeReason @56 :UInt8;
 }
 
 struct TeslaRoadContext {

@@ -15,10 +15,10 @@ CH_FRESH_NS = 750_000_000
 CAR_LOG_FRESH_NS = 2_500_000_000  # 0x5D9 cycles 5 muxes at ~5 Hz, so each mux repeats at only ~1 Hz
 LANE_ADDRESS, AUTO_LANE_ADDRESS = 0x247, 0x399
 VISUAL_DEBUG_ADDRESS, CAR_LOG_ADDRESS, STATUS2_ADDRESS = 0x24A, 0x5D9, 0x389
-GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS = 0x309, 0x2F8
+GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS = 0x309, 0x2F8, 0x239
 # Other 0x5D9 muxes are valid frames that are not decoded.
 DIAGNOSTIC_KEYS = (LANE_ADDRESS, VISUAL_DEBUG_ADDRESS, STATUS2_ADDRESS, (CAR_LOG_ADDRESS, 0), (CAR_LOG_ADDRESS, 4),
-                   GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS)
+                   GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS)
 NAV_STATE_FRESH_NS = 500_000_000
 GPS_FRESH_NS = 1_500_000_000
 NEAR_SIDE_TARGET_NS = 1_500_000_000
@@ -208,6 +208,11 @@ class TeslaChLaneGate:
     value, stamp = self.diagnostics.get(key, (None, 0))
     return value, _fresh(stamp, now_ns, window)
 
+  def _age_ms(self, key, now_ns: int) -> int:
+    """Age of the last accepted frame in ms (UInt32); 0 when never seen since reset."""
+    stamp = self.diagnostics.get(key, (None, 0))[1]
+    return min(0xFFFFFFFF, max(0, (now_ns - stamp) // 1_000_000)) if stamp > 0 else 0
+
   def _lane_fresh(self, now_ns: int) -> bool:
     return _fresh(self.lane_status_ns, now_ns)
 
@@ -285,14 +290,31 @@ class TeslaChLaneGate:
     gate.alcInternalState = ((lane or 0) >> 12) & 0xF
     gate.behaviorReport = ((lane or 0) >> 16) & 0x7F
     targets, gate.carLogMux4Fresh = self._diagnostic((CAR_LOG_ADDRESS, 4), now_ns, CAR_LOG_FRESH_NS)
-    gate.leftLaneTargetDx = (((targets or 0) >> 28) & 0xFFF) * 0.0625  # 0 = NO_TARGET
-    gate.rightLaneTargetDx = (((targets or 0) >> 40) & 0xFFF) * 0.0625
+    targets = targets or 0
+    gate.leftLaneTargetDx = ((targets >> 28) & 0xFFF) * 0.0625  # 0 = NO_TARGET
+    gate.rightLaneTargetDx = ((targets >> 40) & 0xFFF) * 0.0625
+    lead_dx_raw, vx_raw = (targets >> 4) & 0xFFF, (targets >> 52) & 0x3FF
+    gate.leadTargetDx = lead_dx_raw * 0.0625
+    gate.secondLeadTargetDx = ((targets >> 16) & 0xFFF) * 0.0625
+    gate.leadTargetVxRelValid = lead_dx_raw > 0 and vx_raw > 0
+    gate.leadTargetVxRel = vx_raw * 0.1 - 51.1 if gate.leadTargetVxRelValid else 0.0
     alc, gate.carLogMux0Fresh = self._diagnostic((CAR_LOG_ADDRESS, 0), now_ns, CAR_LOG_FRESH_NS)
     gate.carLogAlcAbortReason = ((alc or 0) >> 11) & 0xF
     gate.carLogAlcState = ((alc or 0) >> 15) & 0x7
     status2, gate.status2Fresh = self._diagnostic(STATUS2_ADDRESS, now_ns)
     gate.ppOffsetDesiredM = (((status2 >> 40) & 0xFF) - 128) * 0.01 if status2 is not None else 0.0  # raw 128 = no offset
 
+    lanes, gate.lanesFresh = self._diagnostic(LANES_ADDRESS, now_ns)
+    if lanes is not None:
+      gate.leftLaneExists, gate.rightLaneExists = bool(lanes & 1), bool((lanes >> 1) & 1)
+      gate.virtualLaneWidth = 2.0 + 0.3125 * ((lanes >> 4) & 0xF)
+      gate.virtualLaneViewRange = (lanes >> 8) & 0xFF
+      gate.virtualLaneC0 = 0.035 * ((lanes >> 16) & 0xFF) - 3.5
+      gate.leftLineUsage, gate.rightLineUsage = (lanes >> 48) & 0x3, (lanes >> 50) & 0x3
+      gate.leftFork, gate.rightFork = (lanes >> 52) & 0x3, (lanes >> 54) & 0x3
+
+    gate.gpsPositionAgeMs = self._age_ms(GPS_POSITION_ADDRESS, now_ns)
+    gate.gpsMotionAgeMs = self._age_ms(GPS_MOTION_ADDRESS, now_ns)
     position, position_fresh = self._diagnostic(GPS_POSITION_ADDRESS, now_ns, GPS_FRESH_NS)
     position = position or 0
     lat_raw, lon_raw, accuracy_raw = position & 0xFFFFFFF, (position >> 28) & 0x1FFFFFFF, position >> 57

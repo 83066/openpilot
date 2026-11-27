@@ -13,6 +13,7 @@ from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (TeslaChLaneGa
                                                                    LANES_ADDRESS)
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import TurnSignalArbiter
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, decode_intent
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import DIRECTION_CODES as OVERTAKE_DIRECTION_CODES
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ambient_lighting import AmbientLightingController
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import snapshot_as_dict
@@ -168,13 +169,15 @@ class TeslaCardAdapter:
       self.turn_signals.ch.observe_intent(decode_intent(data), mono_time)
     self.lane_gate.observe_status(address, data, mono_time)  # 0x24A also carries read-only planner diagnostics
 
-  def configure_ch(self, enabled: bool, turn_signal: bool) -> None:
-    """TeslaChCan selects bus 1 CH frames; 0x24A may also pulse 0x249 when the CH_TURN_SIGNAL CarParamsSP flag is set."""
+  def configure_ch(self, enabled: bool, turn_signal: bool, auto_overtake: bool = False) -> None:
+    """TeslaChCan selects bus 1 CH frames; 0x24A may also pulse 0x249 when the CH_TURN_SIGNAL CarParamsSP flag is set.
+    TeslaAutoOvertake needs both."""
     if not enabled and self.lane_gate.enabled:
       self.lane_gate.reset()
       self.turn_signals.ch.reset()
     self.lane_gate.enabled = enabled
     self.turn_signals.ch.enabled = enabled and turn_signal
+    self.turn_signals.auto_overtake.set_enabled(enabled and turn_signal and auto_overtake)
 
   def control_sends(self, car_state, car_control, now_nanos: int | None = None, sm_now_ns: int | None = None) -> list:
     """now_nanos: can clock (default can_now_ns()); sm_now_ns: SubMaster clock (default now_nanos if given, else monotonic)."""
@@ -189,18 +192,19 @@ class TeslaCardAdapter:
     right_level = int(getattr(state, "tesla_blindspot_right_level", 2 if getattr(car_state, "rightBlindspot", False) else 0))
     self.ambient.update_blindspot(left_level, right_level, self._night_mode(now_nanos), now_nanos)
     sends = self.ambient.take_can_sends(now_nanos)
-    return sends + self.turn_signals.update(car_state, car_control, now_nanos, self.lane_gate.ch_available, sm_now_ns)
+    gate = self.lane_gate.snapshot(now_nanos) if self.turn_signals.auto_overtake.enabled else None
+    return sends + self.turn_signals.update(car_state, car_control, now_nanos, self.lane_gate.ch_available, sm_now_ns, gate)
 
   def _apply_pending_config(self) -> None:
     """Card thread only: apply the newest params snapshot once."""
     config = self._pending_ch_config  # one atomic read; a newer snapshot is applied on the next call
     if config is None or config is self._applied_ch_config:
       return
-    nav_enabled, checks, near_side_raw, ch_enabled, turn_signal = config
+    nav_enabled, checks, near_side_raw, ch_enabled, turn_signal, auto_overtake = config
     self.turn_signals.nav_enabled = nav_enabled
     self.lane_gate.apply_config(checks, near_side_raw)
     if self.enabled:
-      self.configure_ch(ch_enabled, turn_signal)
+      self.configure_ch(ch_enabled, turn_signal, auto_overtake)
     self._applied_ch_config = config
 
   def service_params(self, params) -> None:
@@ -210,7 +214,7 @@ class TeslaCardAdapter:
       turn_signal = cp_sp is not None and bool(cp_sp.flags & TeslaFlagsSP.CH_TURN_SIGNAL)
       checks, near_side_raw = self.lane_gate.read_params(params)
       self._pending_ch_config = (params.get_bool("NavLaneChange"), checks, near_side_raw,
-                                 params.get_bool("TeslaChCan"), turn_signal)
+                                 params.get_bool("TeslaChCan"), turn_signal, params.get_bool("TeslaAutoOvertake"))
       self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
       update_config = getattr(getattr(self.car_interface, "CS", None), "update_config", None)
@@ -236,6 +240,9 @@ class TeslaCardAdapter:
     gate.turnIntentFresh = 0 < ch.received_ns <= now and now - ch.received_ns <= INTENT_FRESH_NS
     gate.turnArmed = ch.armed
     gate.turnPending = DIRECTION_CODES[ch.pulse if ch.pulse != "none" else ch.pending]
+    overtake = self.turn_signals.auto_overtake
+    gate.autoOvertakeState, gate.autoOvertakeReason = int(overtake.state), int(overtake.reason)
+    gate.autoOvertakeDirection = OVERTAKE_DIRECTION_CODES[overtake.direction]
     publish_tesla_traffic_control(
       state_sp,
       self.traffic_control_observer.snapshot(now),

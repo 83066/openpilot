@@ -144,6 +144,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       curvature = sm['modelV2'].action.desiredCurvature
     self.a_turn_max = get_turn_accel_limit(v_ego, curvature, self.a_turn_max, self.dt)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, min(ACCEL_MAX, self.a_turn_max))
+    self.output_a_target = self.ch_long_assist.limit_accel(sm, v_ego, self.output_a_target, reset=reset_state)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 

@@ -1704,3 +1704,15 @@ msgstr "超車：受阻"
 
 msgid "Overtake: Cooldown"
 msgstr "超車：冷卻中"
+
+msgid "CH CAN Smooth Following (0x5D9)"
+msgstr "CH CAN 平順跟車（0x5D9）"
+
+msgid "Uses the stock 0x5D9 lead distance and closing speed to ease off earlier and more gently when closing on a slower car, when traffic bunches ahead, or near a close side target. It only lowers acceleration and never weakens braking. Requires CH CAN Frames."
+msgstr "使用原廠 0x5D9 前車距離和接近速度，在接近慢車、前方車流壓縮或側方近距離有目標時更早、更柔和地減少加速。只會降低加速度，絕不減弱制動。需要開啟 CH CAN 報文。"
+
+msgid "CH CAN Auto Overtake (Trial)"
+msgstr "CH CAN 自動超車（試用）"
+
+msgid "Above 60 km/h, when a slower lead stays ahead for 3 seconds and 0x239 reports a clear passing lane, send one turn-stalk pulse to change lanes, left first. Blind spots, CH blocks, solid lines, close targets, curves, navigation and driver input stop it; 15 s cooldown. Requires CH CAN Frames and CH CAN Turn Signals. Off by default."
+msgstr "車速高於 60 km/h 時，若較慢前車持續 3 秒且 0x239 報告有暢通的超車車道，則發送一次撥桿脈衝變道，優先向左。盲區、CH 阻擋、實線、近距離目標、彎道、導航和駕駛員操作都會阻止超車；冷卻 15 秒。需要開啟 CH CAN 報文和 CH CAN 方向燈。預設關閉。"

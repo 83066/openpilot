@@ -1,7 +1,8 @@
 """Offline Params -> CarParamsSP -> bus 1 CH CAN over IPC -> card adapter -> Panda safety. No vehicle or radio I/O.
 
 Also covers the 0.6 s 0x24A confirmation, explicit-block-only 0x247 / 0x399 gating of the 0x249 pulse, 0x399 checksum and
-rolling-counter rejection, the 0x247 side-obstacle codes and the read-only 0x24A / 0x5D9 / 0x389 diagnostics. Runs twice: once with
+rolling-counter rejection, the 0x247 side-obstacle codes, the read-only 0x24A / 0x5D9 / 0x389 diagnostics and auto-overtake (0x239 lanes +
+a slow 0x5D9 lead held 3 s -> one left 0x249 pulse that Panda accepts). Runs twice: once with
 CLOCK_BOOTTIME == CLOCK_MONOTONIC and once with the can clock 10 s ahead, as pandad's CLOCK_BOOTTIME is after a suspend.
 
 python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ch_can_e2e
@@ -24,7 +25,9 @@ from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CONTEXT_SERVIC
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import initialization_snapshot
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import (auto_frame, car_log_frame, intent_frame, lane_frame,
                                                                        status2_frame, visual_frame)
-from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS, create_stalk_frame, stalk_checksum
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_tesla_ch_overtake import lanes_frame, mux4_frame
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS, PULSE_NS, create_stalk_frame, stalk_checksum
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import OVERTAKE_CONFIRM_NS, OvertakeState
 
 
 def car_params(params):
@@ -43,6 +46,9 @@ def run(suspend_ns: int):
     assert not params.get_bool("TeslaChCan") and not params.get_bool("TeslaChTurnSignal"), "both switches default off"
     params.put_bool("TeslaChCan", True, block=True)
     params.put_bool("TeslaChTurnSignal", True, block=True)
+    assert params.get("TeslaAutoOvertake", return_default=True) is False and params.get("TeslaChLongAssist", return_default=True), \
+      "defaults: overtake off, assist on"
+    params.put_bool("TeslaAutoOvertake", True, block=True)
     cp, cp_sp = car_params(params)
     assert cp_sp.flags == TeslaFlagsSP.CH_TURN_SIGNAL and cp_sp.safetyParam == TeslaSafetyFlagsSP.CH_TURN_SIGNAL
 
@@ -64,7 +70,7 @@ def run(suspend_ns: int):
     warning = (0x311, bytes(warning_packet[0].data[0:7]), 0)
     safety.safety_rx_hook(warning_packet)
 
-    cs = SimpleNamespace(steeringPressed=False, gasPressed=False, brakePressed=False, canValid=True,
+    cs = SimpleNamespace(steeringPressed=False, gasPressed=False, brakePressed=False, canValid=True, vEgo=25.0, vCruise=110.0,
                          leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False)
     cc = SimpleNamespace(enabled=True, latActive=True)
     stalk = bytearray((0, 0xA5, 0xB0, 0xC7))
@@ -171,12 +177,43 @@ def run(suspend_ns: int):
     lg = gate().teslaLaneGate
     assert not (lg.visualDebugFresh or lg.status2Fresh) and lg.carLogMux4Fresh and lg.carLogMux0Fresh, "0x5D9 uses 2.5 s"
 
+    # Auto-overtake: both 0x239 lanes and a 0x5D9 lead 40 m ahead closing at 5 m/s, held 3 s -> one left 0x249 pulse.
+    overtake = adapter.turn_signals.auto_overtake
+    assert overtake.enabled, "TeslaAutoOvertake needs TeslaChCan and CH_TURN_SIGNAL"
+    safety.set_timer(2_000_000)  # 1 s after the 0x24A clone, so Panda's 50 ms 0x249 TX rate limit allows the next one
+    start, evaluating_since, sends = time.monotonic(), None, []
+    while time.monotonic() - start < 8 and not sends:
+      sends = can(intent_frame("none"), lanes_frame(), lane_frame(10), mux4_frame(40.0, 52.0, vx=-5.0), stock(), warning)
+      if sends:
+        break
+      # The pulse may start one cycle after the trigger (the stock counter can repeat the last clone's), so keep the
+      # dwell start through OVERTAKING_LEFT.
+      if overtake.state not in (OvertakeState.EVALUATING, OvertakeState.OVERTAKING_LEFT):
+        evaluating_since = None
+      elif evaluating_since is None:
+        evaluating_since = time.monotonic()
+      time.sleep(.05)
+    assert sends and evaluating_since is not None, f"no overtake pulse ({overtake.state!r}, {overtake.reason!r})"
+    held = time.monotonic() - evaluating_since
+    assert held >= OVERTAKE_CONFIRM_NS / 1e9 - 0.06, f"overtake fired after only {held:.2f} s"
+    assert len(sends) == 1 and sends[0].address == 0x249 and sends[0].src == 1 and sends[0].dat[2] & 15 == 6, sends
+    assert safety.safety_tx_hook(libsafety_py.make_CANPacket(sends[0].address, sends[0].src, sends[0].dat)), \
+      "Panda must accept the auto-overtake 0x249 like a 0x24A pulse"
+    lg = gate().teslaLaneGate
+    assert (lg.autoOvertakeState, lg.autoOvertakeDirection, lg.autoOvertakeReason) == (2, 1, 10), lg
+    first, later = time.monotonic(), []
+    while time.monotonic() - first < 1.0:
+      later += [(time.monotonic() - first, send) for send in can(intent_frame("none"), lanes_frame(), lane_frame(10),
+                                                                 mux4_frame(40.0, vx=-5.0), stock(), warning)]
+      time.sleep(.05)
+    assert all(t < PULSE_NS / 1e9 + 0.06 and send.dat[2] & 15 == 6 for t, send in later), later  # bounded pulse, then cooldown
+
     params.put_bool("TeslaChCan", False, block=True)
     adapter.nav_param_ns = 0
     adapter.service_params(params)
     assert adapter.lane_gate.enabled, "the params thread only snapshots; the card thread applies it"
     can(lane_frame(1))
-    assert not adapter.lane_gate.enabled and not adapter.turn_signals.ch.enabled
+    assert not adapter.lane_gate.enabled and not adapter.turn_signals.ch.enabled and not adapter.turn_signals.auto_overtake.enabled
     state = gate()
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed and not state.teslaLaneGate.laneStatusSeen
     assert not (state.teslaLaneGate.carLogMux4Fresh or state.teslaLaneGate.carLogMux0Fresh), "TeslaChCan off clears 0x5D9"
@@ -195,7 +232,7 @@ def run(suspend_ns: int):
     params.put_bool("TeslaChTurnSignal", False, block=True)
     _, cp_sp_off = car_params(params)
     assert cp_sp_off.flags == 0 and cp_sp_off.safetyParam == 0
-    print("CH_CAN_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_DIAG_OK", f"suspend={suspend_ns // 1_000_000_000}s", sends[0].dat.hex())
+    print("CH_CAN_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_DIAG_OVERTAKE_OK", f"suspend={suspend_ns // 1_000_000_000}s", sends[0].dat.hex())
 
 
 def main():

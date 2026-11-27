@@ -148,6 +148,7 @@ class LegacyLongitudinalPlanner(LongitudinalPlannerSP):
         accel_clip[index], self.prev_accel_clip[index] - 0.05, self.prev_accel_clip[index] + 0.05,
       )
     self.output_a_target = float(np.clip(output_a_target, accel_clip[0], accel_clip[1]))
+    self.output_a_target = self.ch_long_assist.limit_accel(sm, v_ego, self.output_a_target, reset=reset_state)
     self.prev_accel_clip = accel_clip
 
   def publish(self, sm, pm):

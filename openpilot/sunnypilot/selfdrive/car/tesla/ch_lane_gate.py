@@ -281,6 +281,15 @@ class TeslaChLaneGate:
     state_sp.laneTurnLeftBlocked = self._turn_blocked("Left", gate, sm_now_ns, nav_turn_signal)
     state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, sm_now_ns, nav_turn_signal)
 
+  def snapshot(self, now_ns: int) -> SimpleNamespace:
+    """The decoded teslaLaneGate fields auto-overtake reads, built on the card thread without a carStateSP message."""
+    gate = SimpleNamespace(chEnabled=self.enabled, laneStatusFresh=self._lane_fresh(now_ns), laneStatus=self.lane_status,
+                           requestStatus=self.request_status, autoLaneStatusFresh=_fresh(self.auto_lane_status_ns, now_ns),
+                           autoLaneStatus=self.auto_lane_status, leftLaneExists=False, rightLaneExists=False, virtualLaneWidth=0.0,
+                           virtualLaneViewRange=0, virtualLaneC0=0.0, leftLineUsage=0, rightLineUsage=0, leftFork=0, rightFork=0)
+    self._publish_diagnostics(gate, now_ns)
+    return gate
+
   def _publish_diagnostics(self, gate, now_ns: int) -> None:
     """Stale values stay readable next to their fresh flags. 0x247 extras share laneStatusFresh."""
     visual, gate.visualDebugFresh = self._diagnostic(VISUAL_DEBUG_ADDRESS, now_ns)

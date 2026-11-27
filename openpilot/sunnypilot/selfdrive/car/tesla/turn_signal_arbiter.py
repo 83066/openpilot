@@ -1,6 +1,7 @@
-"""Single owner of the C3 VEHICLE-bus 0x249 stalk: bus 1 CH 0x24A intent wins over navigation taps."""
+"""Single owner of the C3 VEHICLE-bus 0x249 stalk: bus 1 CH 0x24A intent wins over navigation taps, which win over auto-overtake."""
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import nav_state_fresh, sm_fresh
-from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, PULSE_NS, StalkFrames, TeslaChTurnSignals
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, MIN_GAP_NS, PULSE_NS, StalkFrames, TeslaChTurnSignals
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import TeslaAutoOvertake
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT, SPACING_NS, TurnSignal
 
 NAV_OWN_HOLD_NS = 1_000_000_000  # a navigation tap owns the blinker until it has been off this long
@@ -22,6 +23,9 @@ class TurnSignalArbiter:
     self.nav_own_until = 0
     self.nav_owned = False
     self.nav_owned_dir = 0  # side the navigation tap owns; the other blinker is the driver's
+    self.auto_overtake = TeslaAutoOvertake()
+    self.overtake_turn = 0  # direction of the active auto-overtake pulse
+    self.overtake_pulse_ns = 0
 
   def observe_frame(self, now_ns: int, address: int, data: bytes, source: int) -> None:
     self.ch.observe_frame(now_ns, address, data, source)
@@ -42,9 +46,36 @@ class TurnSignalArbiter:
       return {'left': RIGHT, 'right': LEFT}.get(self.ch.direction, 0)
     return 0
 
-  def update(self, cs, car_control, now_ns: int, ch_available, sm_now_ns: int | None = None) -> list:
+  def _stalk_ready(self, now_ns: int) -> bool:
+    """A new auto-overtake pulse needs the same fresh 0x249 / 0x311, start gap and idle blinkers as a 0x24A pulse."""
+    return (self.stalk.template_fresh(now_ns) and self.stalk.warning_fresh(now_ns) and
+            now_ns - self.stalk.last_started_ns >= MIN_GAP_NS and self.stalk.blinkers & 15 == 0)
+
+  def _update_overtake(self, cs, car_control, now_ns: int, ch_available, gate, ch_conflict: int, nav_active: bool) -> list:
+    if not self.overtake_turn:
+      ready = self._stalk_ready(now_ns)
+      direction = self.auto_overtake.update(cs, car_control, gate, self.sm, now_ns,
+                                            lambda side, t: ready and ch_available(side, t), ch_conflict, nav_active)
+      if not direction:
+        return []
+      self.overtake_turn, self.overtake_pulse_ns = direction, now_ns
+      self.stalk.last_started_ns = self.nav_last_tap = now_ns  # shares the stalk start gap and the navigation tap spacing
+    name = DIRECTION_NAMES[self.overtake_turn]
+    left = name == "left"
+    own_status, opposite_status = self.stalk.blinker_status(name)
+    allowed = (car_control.enabled and car_control.latActive and cs.canValid and
+               not (cs.steeringPressed or cs.gasPressed or cs.brakePressed))
+    # Driver input, the opposite blinker, 0x311 hazards / opposite side, a stale 0x311, navigation or 0x24A abort the pulse.
+    if (not allowed or now_ns - self.overtake_pulse_ns >= PULSE_NS or (cs.rightBlinker if left else cs.leftBlinker) or
+        not self.stalk.warning_fresh(now_ns) or opposite_status != 0 or own_status == 3 or nav_active or ch_conflict):
+      self.overtake_turn = 0
+      return []
+    return self.stalk.send(name, now_ns)
+
+  def update(self, cs, car_control, now_ns: int, ch_available, sm_now_ns: int | None = None, gate=None) -> list:
     """ch_available(direction, now_ns): permissive CH gate (blocks only on fresh explicit CH block).
-    now_ns is the can clock (CH and stalk frames); sm_now_ns the SubMaster clock for model/nav freshness (defaults to now_ns)."""
+    now_ns is the can clock (CH and stalk frames); sm_now_ns the SubMaster clock for model/nav freshness (defaults to now_ns).
+    gate: TeslaChLaneGate.snapshot() for auto-overtake, None while it is off."""
     sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
     allowed = (car_control.enabled and car_control.latActive and
                not (cs.steeringPressed or cs.gasPressed or cs.brakePressed))
@@ -54,6 +85,8 @@ class TurnSignalArbiter:
     # CH wins while it signals. A fresh but blocked CH request only blocks navigation in the opposite direction.
     if ch_sends or self.ch.pulse != "none":
       self._release_nav()
+      self.overtake_turn = 0
+      self.auto_overtake.preempt()
       if ch_sends:
         self.nav_last_tap = now_ns
       return ch_sends
@@ -92,8 +125,11 @@ class TurnSignalArbiter:
       stop = not safe or not fresh or not model.navigationActive or not model.navigationModel or pulse_over
     if stop or self.nav_turn == ch_conflict:
       self.nav_turn = 0
+    # Auto-overtake only while 0x24A has nothing pending and navigation neither requests, signals nor owns the blinker.
+    nav_active = bool(self.nav_turn or self.nav_owned or direction in (LEFT, RIGHT) or self.ch.pending != "none")
+    overtake_sends = self._update_overtake(cs, car_control, now_ns, ch_available, gate, ch_conflict, nav_active)
     if not self.nav_turn:
-      return []
+      return overtake_sends
     name = DIRECTION_NAMES[self.nav_turn]
     # 0x311 is optional for navigation, but a fresh status showing the other side or hazards aborts the pulse.
     if self.stalk.warning_fresh(now_ns):

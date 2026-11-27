@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pyray as rl
+from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.cereal import messaging
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
@@ -182,6 +183,24 @@ def test_settings_switches_reach_adapter():
     serve()
     assert a.lane_gate.enabled
     assert not a.turn_signals.ch.enabled  # 0x249 also needs CarParamsSP CH_TURN_SIGNAL from the next drive
+    from openpilot.selfdrive.ui.ui_state import ui_state
+    with patch.object(ui_state, 'params', params):  # ui_state.params was created before this prefix
+      page._update_toggles()
+      long_assist, overtake = page._feature_toggles['TeslaChLongAssist'], page._feature_toggles['TeslaAutoOvertake']
+      assert params.get_bool('TeslaChLongAssist') and not params.get_bool('TeslaAutoOvertake')  # defaults: on / off
+      assert long_assist.action_item.enabled and not overtake.action_item.enabled  # overtake also needs CH CAN Turn Signals
+      params.put_bool('TeslaChTurnSignal', True, block=True)
+      page._update_toggles()
+      assert overtake.action_item.enabled
+      overtake.action_item.toggle._handle_mouse_release(MousePos(0, 0))
+      deadline = time.monotonic() + 1
+      while not params.get_bool('TeslaAutoOvertake') and time.monotonic() < deadline:
+        time.sleep(.01)
+      serve()
+      assert a._applied_ch_config[-1] and not a.turn_signals.auto_overtake.enabled  # no CH_TURN_SIGNAL flag on this drive
+      a.car_interface.CP_SP = SimpleNamespace(flags=TeslaFlagsSP.CH_TURN_SIGNAL)
+      serve()
+      assert a.turn_signals.ch.enabled and a.turn_signals.auto_overtake.enabled
 
 
     distance = page._near_side_distance.action_item

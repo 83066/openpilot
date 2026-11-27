@@ -137,12 +137,16 @@ def draw_lane_change_status(rect):
     return
 
   font = gui_app.font(FontWeight.MEDIUM)
-  size, margin = (36, 12) if compact else (44, 12)
+  size, margin = (72 if compact else 88), 12
   step = size + 6
-  x, y = rect.x + margin, rect.y + rect.height * 0.30
   width = int(rect.width * 0.40)
-  lines = [part for line in lines for part in wrap_text(font, line, size, width - margin * 2)]
+  max_lines = max(0, int((rect.height - margin * 4) // step))
+  lines = [part for line in lines for part in wrap_text(font, line, size, width - margin * 2)][:max_lines]
+  if not lines:
+    return
   height = len(lines) * step + margin * 2
+  x = rect.x + margin
+  y = min(rect.y + rect.height * 0.30, rect.y + rect.height - height - margin)
   rl.draw_rectangle_rec(rl.Rectangle(x, y, width, height), rl.Color(0, 0, 0, 108))
   for index, line in enumerate(lines):
     rl.draw_text_ex(font, line, rl.Vector2(x + margin, y + margin + index * step), size, 0, rl.WHITE)

@@ -116,7 +116,7 @@ def test_ignored_reason_is_visible_and_font_does_not_shrink():
        patch.object(hud.rl, 'draw_rectangle_rec'), patch.object(hud.rl, 'draw_text_ex') as draw:
     hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 1080))
     assert draw.call_args_list
-    assert all(call.args[3] >= 44 for call in draw.call_args_list)
+    assert all(call.args[3] >= 88 for call in draw.call_args_list)
 
 
 def test_can_overlay_hidden_unless_developer_ui():
@@ -244,7 +244,7 @@ def test_ch_debug_lines_and_overlay():
   # CH CAN on shows the overlay without Developer UI, with the CH lines on top.
   ui = SimpleNamespace(CP=SimpleNamespace(brand='tesla'), sm=sm, started_frame=0, developer_ui=0)
   with patch.object(hud, 'ui_state', ui), patch.object(hud.gui_app, 'font', return_value=rl.Font()), \
-       patch.object(hud, 'wrap_text', side_effect=lambda font, line, size, width: [line]), \
+       patch.object(hud, 'wrap_text', side_effect=lambda font, line, size, width: [line] * 3), \
        patch.object(hud.rl, 'draw_rectangle_rec') as box, patch.object(hud.rl, 'draw_text_ex') as draw:
     hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 1080))
     assert box.called
@@ -252,6 +252,8 @@ def test_ch_debug_lines_and_overlay():
     assert drawn[0] == '0x24A: Right lane change requested', drawn
     panel, color = box.call_args.args
     assert panel.width < 2160 / 2 and color.a < 150
+    assert panel.y >= 0 and panel.y + panel.height <= 1080
+    assert all(call.args[3] >= 72 for call in draw.call_args_list)
     gate.chEnabled = False
     box.reset_mock()
     hud.draw_lane_change_status(rl.Rectangle(0, 0, 2160, 1080))

@@ -5,7 +5,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import MODEL_
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT, SPACING_NS, TurnSignal
 
 NAV_OWN_HOLD_NS = 1_000_000_000  # a navigation tap owns the blinker until it has been off this long
+CANCEL_PULSE_NS = 250_000_000  # short same-side 1st-detent tap to cancel a latched blinker after lane change completes
+LANE_CHANGE_MIN_COMPLETE_NS = 1_000_000_000  # matches DesireHelper LANE_CHANGE_START_TIME (1.0 s)
+POST_START_CANCEL_GUARD_NS = 1_000_000_000  # never cancel a blinker within 1 s of a 0x249 start pulse
 DIRECTION_NAMES = {LEFT: "left", RIGHT: "right"}
+DESIRE_LC_LEFT_IDX = 3
+DESIRE_LC_RIGHT_IDX = 4
 
 
 def driver_input(cs) -> bool:
@@ -36,18 +41,31 @@ class TurnSignalArbiter:
     self.auto_overtake = TeslaAutoOvertake()
     self.overtake_turn = 0  # direction of the active auto-overtake pulse
     self.overtake_pulse_ns = 0
+    # Post-lane-change blinker cancel state (same-side 1st-detent 0x249 tap once laneChangeStarting finishes)
+    self.lc_prev_state = "off"
+    self.lc_active_dir = 0
+    self.lc_started_ns = 0
+    self.lc_prob_seen = False
+    self.lc_has_desire_state = False
+    self.cancel_turn = 0
+    self.cancel_pulse_ns = 0
 
   def observe_frame(self, now_ns: int, address: int, data: bytes, source: int) -> None:
     # An invalid 0x249 (the driver moved the stalk) or 0x311, or a 0x311 showing the other side or hazards, ends any
-    # navigation or auto-overtake pulse at once instead of at the next update.
+    # navigation, auto-overtake, or cancel pulse at once instead of at the next update.
     if not self.ch.observe_frame(now_ns, address, data, source):
       self._cancel_overtake()
       self._release_nav()
+      self.cancel_turn = 0
     elif (address, source) == (0x311, 0):
       if self.overtake_turn and self._status_conflict(self.overtake_turn):
         self._cancel_overtake()
       if self.nav_turn and self._status_conflict(self.nav_turn):
         self._release_nav()
+      if self.cancel_turn:
+        own_status, opposite_status = self.stalk.blinker_status(DIRECTION_NAMES[self.cancel_turn])
+        if own_status == 0 or opposite_status != 0 or own_status == 3:
+          self.cancel_turn = 0
 
   def _status_conflict(self, direction: int) -> bool:
     own_status, opposite_status = self.stalk.blinker_status(DIRECTION_NAMES[direction])
@@ -66,6 +84,82 @@ class TurnSignalArbiter:
   def _release_nav(self) -> None:
     self.nav_turn = self.nav_own_until = self.nav_owned_dir = 0
     self.nav_owned = self.nav_turn_signal_pulse = False
+
+  def _track_lane_change_completion(self, cs, car_control, now_ns: int, sm_now_ns: int, gate) -> None:
+    """Arm one bounded same-side 0x249 cancel tap when a completed lane change leaves the blinker latched on."""
+    try:
+      model_v2 = self.sm['modelV2']
+    except KeyError:
+      return
+    meta = getattr(model_v2, 'meta', None)
+    if meta is None:
+      return
+    # Accept modelV2 when fresh, or when tests supply a minimal stub without modelV2 in sm.valid.
+    valid_map = getattr(self.sm, 'valid', None)
+    if isinstance(valid_map, dict) and 'modelV2' in valid_map and not sm_fresh(self.sm, 'modelV2', sm_now_ns, MODEL_FRESH_NS, self.prefer_log_time):
+      return
+    lc_state = str(getattr(meta, 'laneChangeState', 'off'))
+    lc_dir_raw = str(getattr(meta, 'laneChangeDirection', 'none'))
+    desire_state = getattr(meta, 'desireState', None)
+
+    if lc_state == 'laneChangeStarting':
+      if self.lc_prev_state != 'laneChangeStarting':
+        self.lc_started_ns = now_ns
+        self.lc_prob_seen = False
+        self.lc_has_desire_state = False
+      if lc_dir_raw == 'left':
+        self.lc_active_dir = LEFT
+      elif lc_dir_raw == 'right':
+        self.lc_active_dir = RIGHT
+      elif cs.leftBlinker != cs.rightBlinker:
+        self.lc_active_dir = LEFT if cs.leftBlinker else RIGHT
+      if desire_state is not None and len(desire_state) > DESIRE_LC_RIGHT_IDX:
+        self.lc_has_desire_state = True
+        idx = DESIRE_LC_LEFT_IDX if self.lc_active_dir == LEFT else DESIRE_LC_RIGHT_IDX
+        if float(desire_state[idx]) >= 0.05:
+          self.lc_prob_seen = True
+    elif self.lc_prev_state == 'laneChangeStarting' and self.lc_active_dir in (LEFT, RIGHT):
+      completed_dir = self.lc_active_dir
+      left = completed_dir == LEFT
+      duration_ok = self.lc_started_ns > 0 and now_ns - self.lc_started_ns >= LANE_CHANGE_MIN_COMPLETE_NS
+      prob_ok = (not self.lc_has_desire_state) or self.lc_prob_seen
+      aborted_by_obstacle = bool((cs.leftBlindspot if left else cs.rightBlindspot) or raw_blindspot_warn(gate, completed_dir))
+      own_blinker = cs.leftBlinker if left else cs.rightBlinker
+      opposite_blinker = cs.rightBlinker if left else cs.leftBlinker
+      stalk_capable = self.ch.enabled or self.nav_enabled or self.auto_overtake.enabled
+      if (stalk_capable and duration_ok and prob_ok and not aborted_by_obstacle and
+          car_control.enabled and car_control.latActive and cs.canValid and not driver_input(cs) and
+          own_blinker and not opposite_blinker and
+          now_ns - self.stalk.last_started_ns >= POST_START_CANCEL_GUARD_NS):
+        self.cancel_turn = completed_dir
+        self.cancel_pulse_ns = now_ns
+      self.lc_active_dir = 0
+      self.lc_started_ns = 0
+      self.lc_prob_seen = False
+      self.lc_has_desire_state = False
+
+    self.lc_prev_state = lc_state
+
+  def _update_cancel_blinker(self, cs, car_control, now_ns: int) -> list:
+    if not self.cancel_turn:
+      return []
+    if now_ns - self.cancel_pulse_ns >= CANCEL_PULSE_NS:
+      self.cancel_turn = 0
+      return []
+    name = DIRECTION_NAMES[self.cancel_turn]
+    left = name == "left"
+    own_blinker = cs.leftBlinker if left else cs.rightBlinker
+    opposite_blinker = cs.rightBlinker if left else cs.leftBlinker
+    if (not (car_control.enabled and car_control.latActive and cs.canValid) or driver_input(cs) or
+        not own_blinker or opposite_blinker or
+        not self.stalk.template_fresh(now_ns) or not self.stalk.warning_fresh(now_ns)):
+      self.cancel_turn = 0
+      return []
+    own_status, opposite_status = self.stalk.blinker_status(name)
+    if own_status not in (1, 2) or opposite_status != 0:
+      self.cancel_turn = 0
+      return []
+    return self.stalk.send(name, now_ns)
 
   def _ch_conflict(self, now_ns: int) -> int:
     """Navigation direction a fresh CH request for the other side forbids (0: none)."""
@@ -112,6 +206,7 @@ class TurnSignalArbiter:
     now_ns is the can clock (CH and stalk frames); sm_now_ns the SubMaster clock for model/nav freshness (defaults to now_ns).
     gate: TeslaChLaneGate.snapshot() for auto-overtake, None while it is off."""
     sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
+    self._track_lane_change_completion(cs, car_control, now_ns, sm_now_ns, gate)
     allowed = car_control.enabled and car_control.latActive and not driver_input(cs)
     # Suppress stock 0x24A only on confirmed ordinary roads while auto-overtake is active; keep 0x24A on highways or when 0x238 is absent/unmatched.
     stock_signal = not (self.auto_overtake.enabled and gate is not None and gate.ordinaryRoad is True)
@@ -121,6 +216,7 @@ class TurnSignalArbiter:
     if ch_sends or self.ch.pulse != "none":
       self._release_nav()
       self.overtake_turn = 0
+      self.cancel_turn = 0
       self.auto_overtake.preempt()
       if ch_sends:
         self.nav_last_tap = now_ns
@@ -171,8 +267,13 @@ class TurnSignalArbiter:
     # Auto-overtake only while 0x24A has nothing pending and navigation neither requests, signals nor owns the blinker.
     nav_active = bool(self.nav_turn or self.nav_owned or direction in (LEFT, RIGHT) or self.ch.pending != "none")
     overtake_sends = self._update_overtake(cs, car_control, now_ns, ch_available, gate, ch_conflict, nav_active, sm_now_ns)
+    if self.overtake_turn:
+      self.cancel_turn = 0
     if not self.nav_turn:
-      return overtake_sends
+      if overtake_sends or self.overtake_turn:
+        return overtake_sends
+      return self._update_cancel_blinker(cs, car_control, now_ns)
+    self.cancel_turn = 0
     name = DIRECTION_NAMES[self.nav_turn]
     # 0x311 is optional for navigation, but a fresh status showing the other side or hazards aborts the pulse.
     if self.stalk.warning_fresh(now_ns):

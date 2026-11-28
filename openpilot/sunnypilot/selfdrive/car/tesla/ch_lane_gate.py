@@ -43,10 +43,11 @@ LANE_STATE_REASONS = {
   38: "No rear target", 39: "Source and target lanes merge", 40: "Canceled: deferred", 41: "Turn signal latch restriction",
   42: "Autopilot is canceling", 43: "Target lane is unstable", 63: "Unknown state",
 }
-AUTO_LANE_PERMISSION_REASONS = {6: LANE_STATE_REASONS[8], 7: LANE_STATE_REASONS[9],
+AUTO_LANE_PERMISSION_REASONS = {1: LANE_STATE_REASONS[3],
+                                6: LANE_STATE_REASONS[8], 7: LANE_STATE_REASONS[9],
                                 21: "Solid lane line restricts lane change",
                                 26: "Left lane marking type blocks lane change", 27: "Right lane marking type blocks lane change"}
-AUTO_LANE_PERMISSION_BLOCKS = {"Left": (7, 21, 26), "Right": (6, 21, 27)}
+AUTO_LANE_PERMISSION_BLOCKS = {"Left": (1, 7, 21, 26), "Right": (1, 6, 21, 27)}
 OBSTACLE_REASONS = {11: "Waiting for left-side obstacle to clear", 12: "Waiting for right-side obstacle to clear",
                     13: "Waiting for left-front obstacle to clear", 14: "Waiting for right-front obstacle to clear",
                     15: "Aborted: left-side obstacle present", 16: "Aborted: right-side obstacle present",
@@ -55,19 +56,19 @@ OBSTACLE_REASONS = {11: "Waiting for left-side obstacle to clear", 12: "Waiting 
 OBSTACLE_CHECKS = {11: "TeslaLaneSideCheck", 12: "TeslaLaneSideCheck", 15: "TeslaLaneSideCheck", 16: "TeslaLaneSideCheck",
                    13: "TeslaLaneFrontCheck", 14: "TeslaLaneFrontCheck",
                    22: "TeslaLaneTtcCheck", 23: "TeslaLaneTtcCheck", 24: "TeslaLaneTtcCheck", 25: "TeslaLaneTtcCheck"}
-# 0x247 DAS_rqstedBehaviorStatus. 9/14 (blind-spot camera invalid) and 11/16 (lane type) are deliberately absent:
-# they say nothing about a vehicle beside ego.
+# 0x247 DAS_rqstedBehaviorStatus. 9/14 (blind-spot camera invalid) are absent; 11/16 (lane marking type) are gated under
+# TeslaLanePermissionCheck via REQUEST_LINE_TYPE_BLOCKS so solid lines block starts without triggering obstacle aborts.
 REQUEST_REASONS = {20: "Left target vehicle too slow", 21: "Right target vehicle too slow",
                    7: "Left ultrasound blocked", 8: "Left blind-spot camera blocked", 10: "Left ultrasound and camera blocked",
                    12: "Right ultrasound blocked", 13: "Right blind-spot camera blocked", 15: "Right ultrasound and camera blocked"}
 REQUEST_CHECKS = {code: "TeslaLaneRequestCheck" if code in (20, 21) else "TeslaLaneSideCheck" for code in REQUEST_REASONS}
 
 # side: (0x247 available/in-progress states, 0x247 request statuses, 0x399 obstacle states, 0x247 physical obstruction states).
-# Physical obstructions (14/29/30/36) also set laneChange*Obstacle and block junction turns. Directional availability (8/9)
-# and lane-marking type (16) block only lane-change permission for the disallowed side, matching 0x399 6/7/21/26/27.
+# Physical obstructions (14/29/30/36) also set laneChange*Obstacle and block junction turns. Directional availability (8/9),
+# NO_LANES (3, steady-state when both sides are solid) and lane-marking type (16) block lane-change permission only, matching 0x399 1/6/7/21/26/27.
 SIDES = {"Left": ((8, 10, 27), (20, 7, 8, 10), (11, 13, 15, 22, 23), (14, 29, 36)),
          "Right": ((9, 10, 28), (21, 12, 13, 15), (12, 14, 16, 24, 25), (14, 30, 36))}
-LANE_PERMISSION_BLOCKS = {"Left": (9, 14, 16, 29, 36), "Right": (8, 14, 16, 30, 36)}
+LANE_PERMISSION_BLOCKS = {"Left": (3, 9, 14, 16, 29, 36), "Right": (3, 8, 14, 16, 30, 36)}
 AUTO_LANE_ALLOWED = {"Left": (6, 8, 9), "Right": (7, 8, 10)}
 REQUEST_LINE_TYPE_BLOCKS = {"Left": 11, "Right": 16}
 FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data received",
@@ -107,6 +108,8 @@ def _side_codes(gate, side: str) -> tuple[list, list]:
   blocks, ignored = [], []
   if gate.laneStatusFresh and gate.requestStatus in requests:
     (ignored if mask & CHECK_BITS[REQUEST_CHECKS[gate.requestStatus]] else blocks).append(("request", gate.requestStatus))
+  if gate.laneStatusFresh and gate.requestStatus == REQUEST_LINE_TYPE_BLOCKS[side]:
+    (blocks if check_permission else ignored).append(("request_line_type", gate.requestStatus))
   if gate.autoLaneStatusFresh and gate.autoLaneStatus in obstacles:
     (ignored if mask & CHECK_BITS[OBSTACLE_CHECKS[gate.autoLaneStatus]] else blocks).append(("auto", gate.autoLaneStatus))
   if gate.autoLaneStatusFresh and gate.autoLaneStatus in AUTO_LANE_PERMISSION_BLOCKS[side]:
@@ -132,6 +135,9 @@ def _reason_text(code, side: str, tr) -> str:
   kind = code[0]
   if kind == "request":
     return f"{tr('0x247 request status')}={code[1]}: {tr(REQUEST_REASONS[code[1]])}"
+  if kind == "request_line_type":
+    label = AUTO_LANE_PERMISSION_REASONS[26 if code[1] == 11 else 27]
+    return f"{tr('0x247 request status')}={code[1]}: {tr(label)}"
   if kind == "auto":
     return f"{tr('0x399 lane change status')}={code[1]}: {tr(OBSTACLE_REASONS[code[1]])}"
   if kind == "auto_permission":
@@ -141,6 +147,41 @@ def _reason_text(code, side: str, tr) -> str:
   if kind == "near_side":
     return f"0x5D9 {tr('Front-side target nearby')}"
   return tr(FIXED_REASONS[kind])
+
+
+def lane_change_block_category(gate, side: str) -> str | None:
+  """Classify the highest-priority active CH blocker on 'Left'/'Right' for onroad alerts."""
+  if gate is None:
+    return None
+  blocks, _ = _side_codes(gate, side)
+  if not blocks:
+    return None
+  for code in blocks:
+    kind = code[0]
+    if kind in ("auto", "near_side"):
+      return "obstacle"
+    if kind == "request" and code[1] not in (20, 21):
+      return "obstacle"
+    if kind == "availability" and code[1] in SIDES[side][3]:
+      return "obstacle"
+  for code in blocks:
+    kind = code[0]
+    if kind == "request_line_type":
+      return "solid_line"
+    if kind == "availability" and code[1] == 16:
+      return "solid_line"
+    if kind == "auto_permission" and code[1] in (21, 26, 27):
+      return "solid_line"
+  for code in blocks:
+    kind = code[0]
+    if kind == "availability" and code[1] in (3, 8, 9):
+      return "no_lane"
+    if kind == "auto_permission" and code[1] in (1, 6, 7):
+      return "no_lane"
+  for code in blocks:
+    if code[0] == "request" and code[1] in (20, 21):
+      return "slow_target"
+  return "permission"
 
 
 def describe_lane_gate(gate, side: str, *, tr_fn=None) -> tuple[list[str], list[str]]:
@@ -340,10 +381,12 @@ class TeslaChLaneGate:
     road, fresh = self._diagnostic(0x238, now_ns, ROAD_CONTEXT_FRESH_NS)
     matched = fresh and bool(road & (1 << 28)) and 1 <= ((road >> 3) & 7) <= 6
     ordinary_road = not (road & (1 << 37)) if matched else None
+    car_log_mux4_ns = self.diagnostics.get((CAR_LOG_ADDRESS, 4), (None, 0))[1]
     gate = SimpleNamespace(ordinaryRoad=ordinary_road, chEnabled=self.enabled, laneStatusFresh=self._lane_fresh(now_ns), laneStatus=self.lane_status,
                            requestStatus=self.request_status, autoLaneStatusFresh=auto_fresh,
                            autoLaneStatus=self.auto_lane_status, leftLaneExists=False, rightLaneExists=False, virtualLaneWidth=0.0,
                            virtualLaneViewRange=0, virtualLaneC0=0.0, leftLineUsage=0, rightLineUsage=0, leftFork=0, rightFork=0,
+                           carLogMux4Ns=car_log_mux4_ns,
                            blindSpotClearLeft=blindspot_clear(raw_left, cs_blindspot_levels[0]),
                            blindSpotClearRight=blindspot_clear(raw_right, cs_blindspot_levels[1]),
                            blindSpotWarnLeft=(raw_left in (1, 2) or cs_blindspot_levels[0] in (1, 2)),

@@ -197,6 +197,22 @@ def personality_changed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging
   return NormalPermanentAlert(f"Following Distance: {personality}", duration=1.5)
 
 
+def lane_change_blocked_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  category = getattr(sm, '_tesla_lane_change_block_category', None)
+  text = {
+    "solid_line": "Lane Change Blocked: Solid Line",
+    "no_lane": "Lane Change Blocked: No Available Lane",
+    "obstacle": "Lane Change Blocked: Obstacle Detected",
+    "slow_target": "Lane Change Blocked: Target Vehicle Too Slow",
+    "permission": "Lane Change Blocked: CH Permission",
+  }.get(category, "Car Detected in Blindspot")
+  return Alert(
+    text,
+    "",
+    AlertStatus.userPrompt, AlertSize.small,
+    Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .1)
+
+
 def invalid_lkas_setting_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   text = "Toggle stock LKAS on or off to engage"
   if CP.brand == "tesla":
@@ -426,11 +442,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventName.laneChangeBlocked: {
-    ET.WARNING: Alert(
-      "Car Detected in Blindspot",
-      "",
-      AlertStatus.userPrompt, AlertSize.small,
-      Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .1),
+    ET.WARNING: lane_change_blocked_alert,
   },
 
   EventName.laneChange: {
@@ -878,11 +890,7 @@ if HARDWARE.get_device_type() == 'mici':
         Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
     },
     EventName.laneChangeBlocked: {
-      ET.WARNING: Alert(
-        "Car in Blindspot",
-        "",
-        AlertStatus.userPrompt, AlertSize.small,
-        Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .1),
+      ET.WARNING: lane_change_blocked_alert,
     },
     EventName.steerSaturated: {
       ET.WARNING: Alert(

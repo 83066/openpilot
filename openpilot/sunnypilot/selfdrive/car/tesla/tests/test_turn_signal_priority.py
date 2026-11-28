@@ -181,7 +181,7 @@ class TestTurnSignalPriority(TestCase):
   def test_ch_pulse_blocked_only_by_explicit_ch_block(self):
     for status in range(64):
       with self.subTest(lane_status=status):
-        blocked = status in (9, 14, 16, 29, 36)
+        blocked = status in (3, 9, 14, 16, 29, 36)
         self.assertEqual(self.ch_left_pulse(lane_status=status), [] if blocked else [6])
         ch = self.arbiter.ch
         if blocked:
@@ -189,11 +189,11 @@ class TestTurnSignalPriority(TestCase):
           self.assertEqual((ch.pending, ch.pulse, ch.armed, self.arbiter.nav_turn), ("none", "none", True, 0))
     for request in range(32):
       with self.subTest(request=request):
-        self.assertEqual(self.ch_left_pulse(request_status=request), [] if request in (7, 8, 10, 20) else [6])
+        self.assertEqual(self.ch_left_pulse(request_status=request), [] if request in (7, 8, 10, 11, 20) else [6])
     for auto in range(32):
       with self.subTest(auto=auto):
         self.assertEqual(self.ch_left_pulse(auto_lane_status=auto, auto_lane_status_ns=BASE),
-                         [] if auto in (7, 11, 13, 15, 21, 22, 23, 26) else [6])
+                         [] if auto in (1, 7, 11, 13, 15, 21, 22, 23, 26) else [6])
     # 0x5D9 mux 4 near-side target: blocks only when its opt-in switch is on.
     self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}), [6])
     self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}, TeslaLaneNearSideCheck=True), [])
@@ -216,17 +216,25 @@ class TestTurnSignalPriority(TestCase):
       self.assertEqual([send.dat[2] & 15 for send in sends], [6] if k == 7 else [], k)  # re-confirmed 0.6 s after the window reopened
     self.assertEqual(ch.pulse, "left")
 
-  def test_navigation_ignores_speed_and_lane_line_status(self):
-    for status in (2, 3):
-      for direction, turn in ((-1, 6), (1, 2)):
-        with self.subTest(status=status, direction=direction):
-          self.setUp()
-          self.adapter.lane_gate.lane_status = status
-          self.sm["modelDataV2SP"].navLaneChange = direction
-          self.assertEqual([send.dat[2] & 15 for send in self.send()], [turn])
-          state = messaging.new_message("carStateSP").carStateSP
-          self.adapter.publish_state(state, BASE)
-          self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
+  def test_navigation_ignores_speed_and_blocks_no_lanes_status(self):
+    # status=2 (speed out of range) is ignored; status=3 (NO_LANES, steady-state both solid) blocks under permission check.
+    for direction, turn in ((-1, 6), (1, 2)):
+      with self.subTest(status=2, direction=direction):
+        self.setUp()
+        self.adapter.lane_gate.lane_status = 2
+        self.sm["modelDataV2SP"].navLaneChange = direction
+        self.assertEqual([send.dat[2] & 15 for send in self.send()], [turn])
+        state = messaging.new_message("carStateSP").carStateSP
+        self.adapter.publish_state(state, BASE)
+        self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
+      with self.subTest(status=3, direction=direction):
+        self.setUp()
+        self.adapter.lane_gate.lane_status = 3
+        self.sm["modelDataV2SP"].navLaneChange = direction
+        self.assertEqual([send.dat[2] & 15 for send in self.send()], [])
+        state = messaging.new_message("carStateSP").carStateSP
+        self.adapter.publish_state(state, BASE)
+        self.assertFalse(state.laneChangeLeftAllowed or state.laneChangeRightAllowed)
 
   def test_navigation_signal_lane_change_fails_open_when_ch_lost(self):
     state = messaging.new_message("carStateSP").carStateSP

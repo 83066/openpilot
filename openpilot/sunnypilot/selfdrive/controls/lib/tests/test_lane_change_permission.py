@@ -21,10 +21,10 @@ class TestLanePermission(OpenpilotTestCase):
     for status in range(64):
       adapter.observe_can([(STAMP + status, [lane_frame(status)])])
       adapter.publish_state(state, STAMP + 100)
-      # Explicit blind-spot / side-blocked and directional availability states (8/9/16) restrict permission;
+      # Explicit blind-spot / side-blocked, NO_LANES (3), and directional/line availability states (8/9/16) restrict permission;
       # only obstacle/side-blocked states (14/29/30/36) raise obstacle or turn blocks.
-      assert state.laneChangeLeftAllowed == (status not in (9, 14, 16, 29, 36)), status
-      assert state.laneChangeRightAllowed == (status not in (8, 14, 16, 30, 36)), status
+      assert state.laneChangeLeftAllowed == (status not in (3, 9, 14, 16, 29, 36)), status
+      assert state.laneChangeRightAllowed == (status not in (3, 8, 14, 16, 30, 36)), status
       assert state.laneChangeLeftObstacle == (status in (14, 29, 36)), status
       assert state.laneChangeRightObstacle == (status in (14, 30, 36)), status
       assert state.laneTurnLeftBlocked == (status in (14, 29, 36)), status
@@ -153,3 +153,35 @@ class TestLanePermission(OpenpilotTestCase):
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     assert describe_lane_gate(state.teslaLaneGate, 'Left') == ([], ['0x247 no valid data received'])
     assert describe_lane_gate(state.teslaLaneGate, 'Right') == ([], ['0x247 no valid data received'])
+
+  def test_lane_change_block_categories_and_explicit_alerts(self):
+    from openpilot.selfdrive.selfdrived.events import lane_change_blocked_alert
+    from openpilot.selfdrive.ui.onroad.alert_localizer import localize_alert_text
+    from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import lane_change_block_category
+
+    adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+    adapter.ambient = Mock()
+    adapter.configure_ch(True, False)
+    state = messaging.new_message('carStateSP').carStateSP
+
+    cases = (
+      ([lane_frame(16)], 'Left', 'solid_line', '实线限制：无法变道'),
+      ([lane_frame(10, 11)], 'Left', 'solid_line', '实线限制：无法变道'),
+      ([lane_frame(3)], 'Left', 'no_lane', '无可变道车道：无法变道'),
+      ([lane_frame(10, 7)], 'Left', 'obstacle', '侧方/前方有障碍：无法变道'),
+      ([lane_frame(10, 20)], 'Left', 'slow_target', '目标车道车辆过慢：无法变道'),
+    )
+    for frames, side, expected_cat, expected_zh in cases:
+      adapter.lane_gate.reset()
+      adapter.observe_can([(STAMP, frames)])
+      adapter.publish_state(state, STAMP + 10)
+      cat = lane_change_block_category(state.teslaLaneGate, side)
+      assert cat == expected_cat, (frames, cat)
+      sm = SimpleNamespace(_tesla_lane_change_block_category=cat)
+      alert = lane_change_blocked_alert(None, None, sm, True, 0, None)
+      zh_text1, _ = localize_alert_text('laneChangeBlocked/warning', alert.alert_text_1, alert.alert_text_2, 'zh-CHS')
+      assert zh_text1 == expected_zh, (expected_cat, alert.alert_text_1, zh_text1)
+
+    # Default (no CH block category) stays blindspot alert.
+    alert = lane_change_blocked_alert(None, None, SimpleNamespace(_tesla_lane_change_block_category=None), True, 0, None)
+    assert localize_alert_text('laneChangeBlocked/warning', alert.alert_text_1, alert.alert_text_2, 'zh-CHS')[0] == '盲区检测到障碍'

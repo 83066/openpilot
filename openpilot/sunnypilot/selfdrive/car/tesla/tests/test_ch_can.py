@@ -214,7 +214,8 @@ class TestChCan(TestCase):
       (29, 8, (False, True)), (30, 8, (True, False)),
       (10, 6, (True, False)), (10, 7, (False, True)), (10, 8, (True, True)),
       (10, 21, (False, False)), (10, 26, (False, True)), (10, 27, (True, False)),
-      (10, 1, (True, True)), (10, 5, (True, True)), (10, 31, (True, True)),
+      (10, 1, (False, False)), (10, 5, (True, True)), (10, 31, (True, True)),
+      (3, 8, (False, False)),
       (29, 6, (False, False)),
     ):
       with self.subTest(lane=lane, auto=auto):
@@ -410,7 +411,7 @@ class TestChCan(TestCase):
         self.assertTrue(any(reason.startswith(f"0x247 request status={request}: ") for reason in ignored), ignored)
 
   def test_0x247_camera_invalid_and_lane_type_are_not_side_obstacles(self):
-    for request in (9, 14, 11, 16):
+    for request in (9, 14):
       with self.subTest(request=request):
         adapter = make_adapter()
         state = self.gate_state(adapter, [lane_frame(10, request), auto_frame(0)])
@@ -420,6 +421,19 @@ class TestChCan(TestCase):
         self.assertTrue(adapter.lane_gate.ch_available(-1, BASE + 1) and adapter.lane_gate.ch_available(1, BASE + 1))
         for side in ("Left", "Right"):
           self.assertEqual(describe_lane_gate(state.teslaLaneGate, side), ([], []))
+    # 11/16 (lane marking type) block that side's lane-change start under TeslaLanePermissionCheck without flagging side obstacle/turn block.
+    for request, blocked_side, expected in ((11, "Left", (False, True)), (16, "Right", (True, False))):
+      with self.subTest(request=request):
+        adapter = make_adapter()
+        state = self.gate_state(adapter, [lane_frame(10, request), auto_frame(0)])
+        self.assertEqual((state.laneChangeLeftAllowed, state.laneChangeRightAllowed), expected)
+        self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
+        self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+        blocks, _ = describe_lane_gate(state.teslaLaneGate, blocked_side)
+        self.assertTrue(blocks and blocks[0].startswith(f"0x247 request status={request}: "), blocks)
+        adapter.lane_gate.checks["TeslaLanePermissionCheck"] = False
+        skipped = self.published(adapter, BASE + 1)
+        self.assertTrue(skipped.laneChangeLeftAllowed and skipped.laneChangeRightAllowed)
 
   def test_0x247_slow_target_keeps_request_switch_and_does_not_block_turns(self):
     for request, side in ((20, "Left"), (21, "Right")):

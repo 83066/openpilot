@@ -41,20 +41,28 @@ class OvertakeReason(IntEnum):  # carStateSP.teslaLaneGate.autoOvertakeReason
   READY = 10
 
 
-OVERTAKE_CONFIRM_MIN_NS = 1_000_000_000  # 1.0 s when closing quickly or large speed gain
-OVERTAKE_CONFIRM_MAX_NS = 2_000_000_000  # 2.0 s when cruising steadily behind a moderately slow lead
+OVERTAKE_CONFIRM_MIN_NS = 600_000_000  # 0.6 s when closing quickly or large speed gain (proactive before braking)
+OVERTAKE_CONFIRM_MAX_NS = 1_500_000_000  # 1.5 s when cruising steadily behind a moderately slow lead
 OVERTAKE_CONFIRM_NS = OVERTAKE_CONFIRM_MIN_NS
 OVERTAKE_COOLDOWN_NS = 10_000_000_000
 OVERTAKE_SHOW_NS = 5_000_000_000  # the HUD keeps "Overtaking" this long, then shows the cooldown
 EVAL_GAP_NS = 250_000_000  # a longer gap between evaluations restarts the dwell
 INVALIDATE_GRACE_NS = 400_000_000  # soft view-range dropout tolerance; safety vetoes still abort immediately
 MIN_SPEED = 25.0 * CV.KPH_TO_MS  # avoid triggering overtakes in low-speed traffic crawls
-MAX_LEAD_DX, MAX_LEAD_VX_REL = 65.0, 1.5
+MAX_LEAD_DX_MIN, MAX_LEAD_DX_MAX = 65.0, 120.0  # proactive lookahead scales with speed & closing rate
+MAX_LEAD_DX, MAX_LEAD_VX_REL = MAX_LEAD_DX_MIN, 1.5
+EARLY_LEAD_TTC_MAX_S = 14.0  # beyond 65 m, require closing within 14 s TTC or within ~3.5 s headway
+EARLY_LEAD_HEADWAY_S = 3.5
 MIN_VIEW_ENTER_LO, MIN_VIEW_ENTER_HI = 15, 22  # m, speed-scaled 0x239 DAS_virtualLaneViewRange
 VIEW_HYSTERESIS_M = 4  # m lower hold floor once already evaluating
 MAX_CURVATURE = 0.0035  # 1/m (~285 m radius)
 OBJ_LENGTH_M, D_SAFETY_M = 5.0, 7.0  # d_lb_car = d_rel + obj_length + d_safety
 CLEAR_MARGIN_M, CLEAR_MIN_M = OBJ_LENGTH_M + D_SAFETY_M, 30.0
+OPEN_LANE_DX_M = 200.0  # effective free distance when NO_TARGET is reported in a clear side lane
+SLOW_SIDE_HORIZON_M = 120.0  # reject side lanes with targets slower than/similar to lead within this distance
+MIN_SIDE_SPEED_GAIN_MS = 1.0  # side target must beat ego-lane lead by >= 1.0 m/s to justify changing into it
+SIDE_TRACK_DT_MIN_S, SIDE_TRACK_DT_MAX_S = 0.25, 2.5
+SIDE_TRACK_JUMP_M, SIDE_TRACK_MAX_VREL = 25.0, 40.0
 FORK_SELECTED = 2
 LINE_USABLE = (1, 2)  # 0x239 DAS_{left,right}LineUsage AVAILABLE / FUSED; 0 REJECTED_UNAVAILABLE, 3 BLACKLISTED
 MODEL_FRESH_NS = 200_000_000
@@ -67,12 +75,18 @@ def lead_speed_margin(v_lead: float, active: bool = False) -> float:
   return max(0.7, activate - 0.4) if active else activate
 
 
+def max_lead_dx(v_ego: float, vx_rel: float) -> float:
+  """Proactive lookahead distance (m): starts planning before longitudinal braking at highway speeds."""
+  closing = max(0.0, -vx_rel)
+  return max(MAX_LEAD_DX_MIN, min(MAX_LEAD_DX_MAX, max(v_ego, 0.0) * 3.6 + closing * 3.5))
+
+
 def confirm_duration_ns(v_cruise: float, v_lead: float, vx_rel: float) -> int:
   """Dynamic confirmation dwell: faster when closing quickly or when passing yields a large speed gain."""
   closing = max(0.0, -vx_rel)
   gain = max(0.0, v_cruise - v_lead)
-  urgency = max(closing, 0.45 * gain)
-  seconds = max(OVERTAKE_CONFIRM_MIN_NS / 1e9, min(OVERTAKE_CONFIRM_MAX_NS / 1e9, 2.0 - 0.25 * urgency))
+  urgency = max(closing * 1.15, 0.45 * gain)
+  seconds = max(OVERTAKE_CONFIRM_MIN_NS / 1e9, min(OVERTAKE_CONFIRM_MAX_NS / 1e9, 1.5 - 0.22 * urgency))
   return int(round(seconds * 1e9))
 
 
@@ -89,6 +103,45 @@ def solid_line(gate, left: bool) -> bool:
           (gate.autoLaneStatusFresh and gate.autoLaneStatus in (1, 21, 26 if left else 27)))
 
 
+class _SideTargetTracker:
+  """Estimate relative velocity of an adjacent-lane target from consecutive fresh 0x5D9 mux 4 distance readings."""
+
+  def __init__(self):
+    self.last_dx = 0.0
+    self.last_ns = 0
+    self.v_rel = 0.0
+    self.valid = False
+
+  def reset(self) -> None:
+    self.last_dx = 0.0
+    self.last_ns = 0
+    self.v_rel = 0.0
+    self.valid = False
+
+  def update(self, dx: float, sample_ns: int, explicit_frame_ts: bool) -> float | None:
+    if not (math.isfinite(dx) and dx > 0.0):
+      self.reset()
+      return None
+    if self.last_ns <= 0 or sample_ns < self.last_ns:
+      self.last_dx, self.last_ns, self.valid = dx, sample_ns, False
+      return None
+    dt = (sample_ns - self.last_ns) / 1e9
+    if dt > SIDE_TRACK_DT_MAX_S:
+      self.last_dx, self.last_ns, self.valid = dx, sample_ns, False
+      return None
+    min_dt = SIDE_TRACK_DT_MIN_S if explicit_frame_ts else 0.8
+    if dt >= min_dt and (explicit_frame_ts or abs(dx - self.last_dx) >= 0.05 or dt >= 1.0):
+      delta = dx - self.last_dx
+      raw_v_rel = delta / dt
+      if abs(delta) > SIDE_TRACK_JUMP_M or abs(raw_v_rel) > SIDE_TRACK_MAX_VREL:
+        self.valid = False
+      else:
+        self.v_rel = raw_v_rel if not self.valid else (0.55 * raw_v_rel + 0.45 * self.v_rel)
+        self.valid = True
+      self.last_dx, self.last_ns = dx, sample_ns
+    return self.v_rel if self.valid else None
+
+
 class TeslaAutoOvertake:
   def __init__(self):
     self.enabled = False
@@ -99,6 +152,7 @@ class TeslaAutoOvertake:
     self.last_eval_ns = 0
     self.invalid_since_ns: int | None = None
     self.state, self.reason, self.direction = OvertakeState.OFF, OvertakeReason.DISABLED, 0
+    self._side_trackers = {LEFT: _SideTargetTracker(), RIGHT: _SideTargetTracker()}
 
   def _set(self, state: OvertakeState, reason: OvertakeReason, direction: int = 0) -> int:
     self.state, self.reason, self.direction = state, reason, direction
@@ -110,6 +164,8 @@ class TeslaAutoOvertake:
   def set_enabled(self, enabled: bool) -> None:
     if not enabled:
       self._set(OvertakeState.OFF, OvertakeReason.DISABLED)
+      for tracker in self._side_trackers.values():
+        tracker.reset()
     self.enabled = enabled
 
   def preempt(self) -> None:
@@ -123,8 +179,29 @@ class TeslaAutoOvertake:
     self._set(OvertakeState.BLOCKED if self.enabled else OvertakeState.OFF,
               OvertakeReason.LANE_BLOCKED if self.enabled else OvertakeReason.DISABLED)
 
-  def _pick_side(self, cs, gate, now_ns: int, ch_available, route_lane_allowed) -> tuple[int, OvertakeReason, bool]:
-    """Returns (direction, reason, soft_view_drop). soft_view_drop is True only when 0x239 view range briefly dips."""
+  def _update_side_speeds(self, gate, now_ns: int) -> dict[int, float | None]:
+    """Track adjacent-lane relative speeds from 0x5D9 mux 4 (or explicit gate velocity overrides if provided)."""
+    if not gate.carLogMux4Fresh:
+      for tracker in self._side_trackers.values():
+        tracker.reset()
+      return {LEFT: None, RIGHT: None}
+    frame_ns = int(getattr(gate, "carLogMux4Ns", 0) or 0)
+    explicit_ts = frame_ns > 0
+    sample_ns = frame_ns if explicit_ts else now_ns
+    out: dict[int, float | None] = {}
+    for direction, dx_attr, vrel_attr in (
+        (LEFT, "leftLaneTargetDx", "leftLaneTargetVxRel"),
+        (RIGHT, "rightLaneTargetDx", "rightLaneTargetVxRel")):
+      explicit_vrel = getattr(gate, vrel_attr, None)
+      if explicit_vrel is not None and math.isfinite(explicit_vrel):
+        out[direction] = float(explicit_vrel)
+      else:
+        out[direction] = self._side_trackers[direction].update(float(getattr(gate, dx_attr, 0.0)), sample_ns, explicit_ts)
+    return out
+
+  def _pick_side(self, cs, gate, now_ns: int, ch_available, route_lane_allowed,
+                 v_cruise: float, v_lead: float, side_vrels: dict[int, float | None]) -> tuple[int, OvertakeReason, bool]:
+    """Returns (direction, reason, soft_view_drop). Ranks eligible lanes by passable speed, catch horizon, and clearance."""
     if not gate.ordinaryRoad or not gate.lanesFresh:
       return 0, OvertakeReason.NO_PASSING_LANE, False
     if gate.virtualLaneViewRange < min_view_range(cs.vEgo, active=bool(self.candidate)):
@@ -132,6 +209,7 @@ class TeslaAutoOvertake:
     if not (gate.laneStatusFresh or gate.autoLaneStatusFresh):
       return 0, OvertakeReason.LANE_BLOCKED, False  # 0x247 and 0x399 both stale: solid lines and CH blocks are unknown
     clear_dx = max(gate.leadTargetDx + CLEAR_MARGIN_M, CLEAR_MIN_M)
+    t_surpass = max(2.5, min(8.0, (gate.leadTargetDx + CLEAR_MARGIN_M) / max(v_cruise - v_lead, 2.0)))
     reasons = []
     candidates = []
     for direction, exists, usage, fork, blindspot, clear, side_dx in (
@@ -145,15 +223,39 @@ class TeslaAutoOvertake:
         continue
       if blindspot or not clear or solid_line(gate, direction == LEFT) or not ch_available(direction, now_ns):
         reasons.append(OvertakeReason.LANE_BLOCKED)
-      elif 0.0 < side_dx < clear_dx:  # 0 = NO_TARGET
+        continue
+      if 0.0 < side_dx < clear_dx:  # 0 = NO_TARGET
         reasons.append(OvertakeReason.TARGET_LANE_OCCUPIED)
+        continue
+      side_vrel = side_vrels.get(direction)
+      if side_dx <= 0.0:
+        # Empty target lane: full cruise speed and open lookahead beat an occupied slower lane.
+        passable_speed = v_cruise
+        free_horizon_s = 25.0
+        effective_dx = OPEN_LANE_DX_M
+      elif side_vrel is not None:
+        v_side = max(0.0, cs.vEgo + side_vrel)
+        projected_dx = side_dx + side_vrel * t_surpass
+        if projected_dx < CLEAR_MIN_M or (side_dx < SLOW_SIDE_HORIZON_M and v_side <= v_lead + MIN_SIDE_SPEED_GAIN_MS):
+          reasons.append(OvertakeReason.TARGET_LANE_OCCUPIED)
+          continue
+        passable_speed = min(v_cruise, v_side)
+        if v_side >= v_cruise - 0.5:
+          free_horizon_s = min(20.0, side_dx / max(cs.vEgo, 5.0) + 12.0)
+        else:
+          free_horizon_s = min(20.0, side_dx / max(v_cruise - v_side, 0.5))
+        effective_dx = min(side_dx, 180.0)
       else:
-        candidates.append((direction, side_dx))
+        # Side target detected but velocity not yet converged: rank below an open lane and order by clearance.
+        passable_speed = min(v_cruise, max(v_lead, cs.vEgo))
+        free_horizon_s = min(15.0, side_dx / max(v_cruise - v_lead, 2.0))
+        effective_dx = min(side_dx, 180.0)
+      score = ((passable_speed - v_lead) * 4.0 + free_horizon_s * 1.5 + effective_dx * 0.08 +
+               (0.25 if direction == LEFT else 0.0))
+      candidates.append((score, direction))
     if candidates:
-      # Compare measured clearances only. NO_TARGET supplies no distance for ranking.
-      if all(dx > 0 for _, dx in candidates):
-        candidates.sort(key=lambda item: item[1], reverse=True)
-      return candidates[0][0], OvertakeReason.READY, False
+      candidates.sort(key=lambda item: item[0], reverse=True)
+      return candidates[0][1], OvertakeReason.READY, False
     return 0, reasons[0] if reasons else OvertakeReason.NO_PASSING_LANE, False
 
   def update(self, cs, car_control, gate, sm, now_ns: int, ch_available, ch_conflict: int, nav_active_request: bool,
@@ -163,6 +265,7 @@ class TeslaAutoOvertake:
     sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
     if not self.enabled or gate is None or not gate.chEnabled:
       return self._set(OvertakeState.OFF, OvertakeReason.DISABLED)
+    side_vrels = self._update_side_speeds(gate, now_ns)
     if self.last_overtake_ns is not None and 0 <= now_ns - self.last_overtake_ns < OVERTAKE_COOLDOWN_NS:
       if now_ns - self.last_overtake_ns < OVERTAKE_SHOW_NS and self.last_direction:
         state = OvertakeState.OVERTAKING_LEFT if self.last_direction == LEFT else OvertakeState.OVERTAKING_RIGHT
@@ -181,8 +284,14 @@ class TeslaAutoOvertake:
     # Only a valid closing-or-matching vxRel counts: never overtake a lead that is pulling away or of unknown speed.
     v_lead = cs.vEgo + gate.leadTargetVxRel
     margin = lead_speed_margin(v_lead, active=bool(self.candidate))
-    if not (gate.carLogMux4Fresh and 0.0 < gate.leadTargetDx <= MAX_LEAD_DX and gate.leadTargetVxRelValid and
-            gate.leadTargetVxRel <= MAX_LEAD_VX_REL and v_lead > 0 and v_cruise - v_lead >= margin):
+    lead_dx_limit = max_lead_dx(cs.vEgo, gate.leadTargetVxRel)
+    closing = max(0.0, -gate.leadTargetVxRel)
+    in_proactive_range = (gate.leadTargetDx <= MAX_LEAD_DX_MIN or
+                          gate.leadTargetDx <= cs.vEgo * EARLY_LEAD_HEADWAY_S or
+                          (closing >= 0.5 and gate.leadTargetDx / closing <= EARLY_LEAD_TTC_MAX_S))
+    if not (gate.carLogMux4Fresh and 0.0 < gate.leadTargetDx <= lead_dx_limit and in_proactive_range and
+            gate.leadTargetVxRelValid and gate.leadTargetVxRel <= MAX_LEAD_VX_REL and v_lead > 0 and
+            v_cruise - v_lead >= margin):
       return self._set(OvertakeState.OFF, OvertakeReason.NO_SLOW_LEAD)
 
     if sm.valid.get('radarState') and sm_fresh(sm, 'radarState', sm_now_ns, MODEL_FRESH_NS, prefer_log_time):
@@ -198,7 +307,8 @@ class TeslaAutoOvertake:
       return self._set(OvertakeState.BLOCKED, OvertakeReason.HIGH_CURVATURE)
     if nav_active_request or ch_conflict:
       return self._set(OvertakeState.BLOCKED, OvertakeReason.NAV_CONFLICT)
-    direction, reason, soft_view_drop = self._pick_side(cs, gate, now_ns, ch_available, route_lane_allowed)
+    direction, reason, soft_view_drop = self._pick_side(
+      cs, gate, now_ns, ch_available, route_lane_allowed, v_cruise, v_lead, side_vrels)
     if not direction:
       if soft_view_drop and self.candidate and 0 <= now_ns - self.last_eval_ns <= EVAL_GAP_NS:
         if self.invalid_since_ns is None:

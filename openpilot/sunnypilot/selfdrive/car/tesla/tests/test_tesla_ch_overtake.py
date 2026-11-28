@@ -89,10 +89,10 @@ class TestOvertakeStateMachine(TestCase):
     return fired
 
   def test_dynamic_dwell_left_first_then_cooldown(self):
-    # Closing at 5 m/s uses the fast 1.0 s dwell; steady behind a moderately slow lead uses a longer dwell (~1.8 s).
-    self.assertEqual(self.run_for(0.95), [])
+    # Closing at 5 m/s uses the fast 0.6 s dwell; steady behind a moderately slow lead uses a longer dwell (~1.3 s).
+    self.assertEqual(self.run_for(0.55), [])
     self.assertEqual((self.ot.state, self.ot.direction), (S.EVALUATING, LEFT))
-    fired = self.run_for(0.1, BASE + 1_000 * MS)
+    fired = self.run_for(0.1, BASE + 600 * MS)
     self.assertEqual(fired, [(BASE + OVERTAKE_CONFIRM_MIN_NS, LEFT)])
     self.assertEqual((self.ot.state, self.ot.reason), (S.OVERTAKING_LEFT, R.READY))
     t = BASE + OVERTAKE_CONFIRM_MIN_NS
@@ -101,10 +101,10 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual(self.run_for(4.9, t + 5_000 * MS), [])
     self.assertEqual((self.ot.state, self.ot.reason), (S.COOLDOWN, R.COOLDOWN))
     # After 10 s cooldown the dwell starts again from zero.
-    self.assertEqual(self.run_for(0.9, t + OVERTAKE_COOLDOWN_NS), [])
-    self.assertEqual(self.run_for(0.2, t + OVERTAKE_COOLDOWN_NS + 950 * MS)[0],
+    self.assertEqual(self.run_for(0.5, t + OVERTAKE_COOLDOWN_NS), [])
+    self.assertEqual(self.run_for(0.2, t + OVERTAKE_COOLDOWN_NS + 550 * MS)[0],
                      (t + OVERTAKE_COOLDOWN_NS + OVERTAKE_CONFIRM_MIN_NS, LEFT))
-    # Steady closing speed (vxRel=0) with moderate speed gain needs longer than 1.0 s, bounded by 2.0 s.
+    # Steady closing speed (vxRel=0) with moderate speed gain needs longer than 0.6 s, bounded by 1.5 s.
     self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     steady_cs = car_state(vEgo=18.0, vCruise=75.0)
@@ -118,14 +118,58 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual(self.run_for(1.2, gate=good_gate(leftLaneExists=False))[0][1], RIGHT)
     ot = self.ot = TeslaAutoOvertake()
     ot.set_enabled(True)
-    self.assertEqual(self.run_for(0.7), [])
-    # Left blind spot at 0.7 s: candidate flips to right and needs its own full dwell.
-    self.assertEqual(self.run_for(0.9, BASE + 750 * MS, cs=car_state(leftBlindspot=True)), [])
-    self.assertEqual(self.run_for(0.2, BASE + 1_700 * MS, cs=car_state(leftBlindspot=True))[0], (BASE + 1_750 * MS, RIGHT))
+    self.assertEqual(self.run_for(0.4), [])
+    # Left blind spot at 0.4 s: candidate flips to right and needs its own full dwell.
+    self.assertEqual(self.run_for(0.5, BASE + 450 * MS, cs=car_state(leftBlindspot=True)), [])
+    self.assertEqual(self.run_for(0.2, BASE + 1_000 * MS, cs=car_state(leftBlindspot=True))[0], (BASE + 1_050 * MS, RIGHT))
     ot = self.ot = TeslaAutoOvertake()
     ot.set_enabled(True)
-    self.assertEqual(self.run_for(0.7), [])
-    self.assertEqual(self.run_for(1.2, BASE + 1_100 * MS)[0][0], BASE + 2_100 * MS)  # a 400 ms gap restarts the dwell
+    self.assertEqual(self.run_for(0.4), [])
+    self.assertEqual(self.run_for(0.8, BASE + 800 * MS)[0][0], BASE + 1_400 * MS)  # a 400 ms gap restarts the dwell
+
+  def test_proactive_early_planning_and_side_speed_selection(self):
+    # Highway speed (100 km/h) closing on a slow lead at 95 m starts proactively BEFORE decelerating.
+    self.ot = TeslaAutoOvertake()
+    self.ot.set_enabled(True)
+    fired = self.run_for(0.8, cs=car_state(vEgo=100.0 / 3.6, vCruise=100.0),
+                         gate=good_gate(leadTargetDx=95.0, leadTargetVxRel=-6.0))
+    self.assertEqual(fired[0][1], LEFT)
+
+    # Empty right lane beats an occupied left lane (middle lane: car at 65 m on left, open road on right).
+    self.ot = TeslaAutoOvertake()
+    self.ot.set_enabled(True)
+    fired = self.run_for(1.0, gate=good_gate(leftLaneTargetDx=65.0, rightLaneTargetDx=0.0))
+    self.assertEqual(fired[0][1], RIGHT)
+
+    # Slow car on the left (tracked via 0x5D9 mux 4 timestamps) is avoided in favor of a faster car on the right.
+    self.ot = TeslaAutoOvertake()
+    self.ot.set_enabled(True)
+    sm = model_sm()
+    cs = car_state(vEgo=25.0, vCruise=105.0)
+    # Feed 3 seconds of 0x5D9 mux 4 updates: ego lead at 20 m/s (vxRel=-5), left car at 19.5 m/s (closing -5.5 m/s),
+    # right car at 28 m/s (pulling ahead +3.0 m/s).
+    picked = []
+    for step in range(40):
+      t = BASE + step * STEP
+      sm.logMonoTime['modelV2'] = t
+      mux_idx = step // 10  # 1 Hz mux4 updates (every 0.5 s)
+      mux_ts = BASE + mux_idx * 500 * MS
+      left_dx = 85.0 - 5.5 * (mux_idx * 0.5)
+      right_dx = 65.0 + 3.0 * (mux_idx * 0.5)
+      gate = good_gate(leadTargetDx=45.0, leadTargetVxRel=-5.0, leftLaneTargetDx=left_dx, rightLaneTargetDx=right_dx,
+                       carLogMux4Ns=mux_ts)
+      d = self.ot.update(cs, CC, gate, sm, t, lambda side, now: True, 0, False)
+      if d:
+        picked.append((t, d))
+    self.assertEqual(picked[0][1], RIGHT)
+
+    # Faster left lane beats a slower right lane even when the right target is slightly farther ahead.
+    self.ot = TeslaAutoOvertake()
+    self.ot.set_enabled(True)
+    gate = good_gate(leadTargetDx=45.0, leadTargetVxRel=-5.0,
+                     leftLaneTargetDx=62.0, leftLaneTargetVxRel=3.0,   # 28 m/s
+                     rightLaneTargetDx=90.0, rightLaneTargetVxRel=-3.5) # 21.5 m/s
+    self.assertEqual(self.run_for(1.0, cs=cs, gate=gate)[0][1], LEFT)
 
   def test_moving_below_60_and_approaching_at_cruise(self):
     self.assertEqual(self.run_for(1.5, cs=car_state(vEgo=10.0, vCruise=60.0))[0][1], LEFT)
@@ -143,17 +187,17 @@ class TestOvertakeStateMachine(TestCase):
     # Brief < 400 ms dip below hold floor pauses dwell without wiping it; sustained >= 400 ms dip resets.
     self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
-    self.assertEqual(self.run_for(0.6), [])
-    self.assertEqual(self.run_for(0.2, BASE + 650 * MS, gate=good_gate(virtualLaneViewRange=8)), [])
+    self.assertEqual(self.run_for(0.4), [])
+    self.assertEqual(self.run_for(0.2, BASE + 450 * MS, gate=good_gate(virtualLaneViewRange=8)), [])
     self.assertEqual(self.ot.state, S.EVALUATING)
-    fired = self.run_for(0.5, BASE + 900 * MS)
+    fired = self.run_for(0.4, BASE + 700 * MS)
     self.assertEqual(len(fired), 1)
     self.assertEqual(fired[0][1], LEFT)
     # Sustained dip >= 400 ms resets to BLOCKED / NO_PASSING_LANE.
     self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
-    self.assertEqual(self.run_for(0.6), [])
-    self.assertEqual(self.run_for(INVALIDATE_GRACE_NS / 1e9 + 0.1, BASE + 650 * MS, gate=good_gate(virtualLaneViewRange=8)), [])
+    self.assertEqual(self.run_for(0.4), [])
+    self.assertEqual(self.run_for(INVALIDATE_GRACE_NS / 1e9 + 0.1, BASE + 450 * MS, gate=good_gate(virtualLaneViewRange=8)), [])
     self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.NO_PASSING_LANE))
 
   def test_accelerating_matched_lead(self):
@@ -170,7 +214,7 @@ class TestOvertakeStateMachine(TestCase):
     cases = {
       "pulling away": ({"gate": good_gate(leadTargetVxRel=2.0)}, S.OFF, R.NO_SLOW_LEAD),
       "vxRel invalid": ({"gate": good_gate(leadTargetVxRelValid=False)}, S.OFF, R.NO_SLOW_LEAD),
-      "lead far": ({"gate": good_gate(leadTargetDx=70.0)}, S.OFF, R.NO_SLOW_LEAD),
+      "lead far": ({"gate": good_gate(leadTargetDx=130.0)}, S.OFF, R.NO_SLOW_LEAD),
       "no lead": ({"gate": good_gate(leadTargetDx=0.0)}, S.OFF, R.NO_SLOW_LEAD),
       "lead near cruise": ({"cs": car_state(vCruise=92.0), "gate": good_gate(leadTargetVxRel=0.0)}, S.OFF, R.NO_SLOW_LEAD),
       "0x5D9 stale": ({"gate": good_gate(carLogMux4Fresh=False)}, S.OFF, R.NO_SLOW_LEAD),
@@ -230,7 +274,7 @@ class TestOvertakeStateMachine(TestCase):
         self.assertEqual(self.run_for(3.1, **kwargs)[0][1], RIGHT)
     self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
-    self.assertEqual(self.run_for(3.1, gate=good_gate(leftLaneTargetDx=55.0))[0][1], LEFT)  # far enough ahead
+    self.assertEqual(self.run_for(3.1, gate=good_gate(leftLaneTargetDx=55.0, rightLaneExists=False))[0][1], LEFT)  # far enough ahead
     for usage in (1, 2):  # AVAILABLE and FUSED both count as an actively used line
       self.ot = TeslaAutoOvertake()
       self.ot.set_enabled(True)
@@ -320,14 +364,14 @@ class TestOvertakePulse(TestCase):
                          ("opposite blinker", lambda: setattr(self.cs, 'rightBlinker', True))):
       with self.subTest(name=name):
         self.setUp()
-        self.assertEqual(self.drive(1.0)[0][1], [6])
+        self.assertEqual(self.drive(0.6)[0][1], [6])
         change()
-        self.assertEqual(self.drive(0.3, BASE + 1_050 * MS), [])
+        self.assertEqual(self.drive(0.3, BASE + 650 * MS), [])
     self.setUp()
-    self.assertEqual(self.drive(1.0)[0][1], [6])
+    self.assertEqual(self.drive(0.6)[0][1], [6])
     hazard = warning(bits=0b0101)
-    self.adapter.observe_can([(BASE + 1_050 * MS, [(0x311, hazard, 0), (0x249, stock(14), 1)])])
-    self.assertEqual(self.adapter.control_sends(self.cs, CC, BASE + 1_050 * MS), [])
+    self.adapter.observe_can([(BASE + 650 * MS, [(0x311, hazard, 0), (0x249, stock(14), 1)])])
+    self.assertEqual(self.adapter.control_sends(self.cs, CC, BASE + 650 * MS), [])
 
   def test_stalk_gap_and_turn_signal_requirement(self):
     self.adapter.turn_signals.stalk.last_started_ns = BASE + 1_000 * MS  # e.g. a 0x24A pulse 1 s in
@@ -359,7 +403,7 @@ class TestOvertakePulse(TestCase):
     self.assertNotIn(state.teslaLaneGate.autoOvertakeState, (2, 3))
 
   def start_pulse(self):
-    sends = self.drive(1.0)
+    sends = self.drive(0.6)
     self.assertEqual(sends, [(BASE + OVERTAKE_CONFIRM_NS, [6])])
     return sends[0][0]
 
@@ -406,3 +450,58 @@ class TestOvertakePulse(TestCase):
     t0 = self.start_pulse()
     self.cs.rightBlindspot = True  # the other side does not matter
     self.assertEqual(self.tick(t0 + STEP), [6])
+
+  def test_cancel_blinker_after_lane_change_completes(self):
+    # Start a left lane change, hold laneChangeStarting for 1.2 s with desire prob >= 0.05, then finish while blinker stays ON.
+    t = BASE
+    meta = self.adapter.turn_signals.sm['modelV2'].meta
+    meta.laneChangeState = "laneChangeStarting"
+    meta.laneChangeDirection = "left"
+    meta.desireState = [0.0, 0.0, 0.0, 0.8, 0.0]
+    self.cs.leftBlinker = True
+    for i in range(25):  # 1.25 s
+      t = BASE + i * STEP
+      self.counter += 1
+      self.adapter.turn_signals.sm.logMonoTime['modelV2'] = t
+      self.adapter.turn_signals.sm.logMonoTime['modelDataV2SP'] = t
+      self.adapter.observe_can([(t, [(0x249, stock(self.counter & 15), 1), (0x311, warning(bits=0b0001), 0)])])
+      self.assertEqual(self.adapter.control_sends(self.cs, CC, t), [])
+
+    # Lane change finishes -> transitions to preLaneChange while left blinker is still latched ON -> sends same-side cancel (6).
+    meta.laneChangeState = "preLaneChange"
+    meta.desireState = [0.0, 0.0, 0.0, 0.0, 0.0]
+    t += STEP
+    self.counter += 1
+    self.adapter.turn_signals.sm.logMonoTime['modelV2'] = t
+    self.adapter.observe_can([(t, [(0x249, stock(self.counter & 15), 1), (0x311, warning(bits=0b0001), 0)])])
+    sends = [s.dat[2] & 15 for s in self.adapter.control_sends(self.cs, CC, t) if s.address == 0x249]
+    self.assertEqual(sends, [6])
+
+    # As soon as 0x311 reports blinker OFF, cancel stops immediately (never re-enables the blinker).
+    t += STEP
+    self.counter += 1
+    self.cs.leftBlinker = False
+    self.adapter.turn_signals.sm.logMonoTime['modelV2'] = t
+    self.adapter.observe_can([(t, [(0x249, stock(self.counter & 15), 1), (0x311, warning(bits=0), 0)])])
+    self.assertEqual(self.adapter.control_sends(self.cs, CC, t), [])
+
+    # Aborted by blind spot: must NOT cancel the blinker.
+    self.setUp()
+    meta = self.adapter.turn_signals.sm['modelV2'].meta
+    meta.laneChangeState = "laneChangeStarting"
+    meta.laneChangeDirection = "right"
+    meta.desireState = [0.0, 0.0, 0.0, 0.0, 0.7]
+    self.cs.rightBlinker = True
+    for i in range(25):
+      t = BASE + i * STEP
+      self.counter += 1
+      self.adapter.turn_signals.sm.logMonoTime['modelV2'] = t
+      self.adapter.observe_can([(t, [(0x249, stock(self.counter & 15), 1), (0x311, warning(bits=0b0100), 0)])])
+      self.adapter.control_sends(self.cs, CC, t)
+    self.cs.rightBlindspot = True
+    meta.laneChangeState = "preLaneChange"
+    t += STEP
+    self.counter += 1
+    self.adapter.turn_signals.sm.logMonoTime['modelV2'] = t
+    self.adapter.observe_can([(t, [(0x249, stock(self.counter & 15), 1), (0x311, warning(bits=0b0100), 0)])])
+    self.assertEqual(self.adapter.control_sends(self.cs, CC, t), [])

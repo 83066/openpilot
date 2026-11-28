@@ -32,6 +32,7 @@ from openpilot.sunnypilot import get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.cruise_helpers import CruiseHelper
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_confirmed, lane_change_block_category
 from openpilot.sunnypilot.selfdrive.car.tesla.control_runtime import TeslaControlRuntime
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
@@ -101,8 +102,10 @@ class SelfdriveD(CruiseHelper):
     self.car_state_sock = messaging.sub_sock('carState', timeout=20)
     self.tesla_control = TeslaControlRuntime(self.CP.brand == 'tesla')
     self.car_state_sp_sock = messaging.sub_sock('carStateSP', conflate=True) if self.tesla_control.enabled else None
+    self.car_state_sp = None
     self.car_state_sp_flags = 0
     self.car_state_sp_mono_time = 0
+    self.car_state_mono_time = 0
 
     ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'lateralManeuverPlan'] + ['modelDataV2SP', 'longitudinalPlanSP']
     self.dm_enabled = driver_monitoring_enabled(self.params)
@@ -363,20 +366,36 @@ class SelfdriveD(CruiseHelper):
     # ******************************************************************************************
 
     # Handle lane change
+    self.sm._tesla_lane_change_block_category = None
     if self.sm['modelV2'].meta.laneChangeState == LaneChangeState.preLaneChange:
       direction = self.sm['modelV2'].meta.laneChangeDirection
       mdv2sp = self.sm['modelDataV2SP']
+      is_left = direction == LaneChangeDirection.left
+      is_right = direction == LaneChangeDirection.right
+      side_name = 'Left' if is_left else 'Right' if is_right else None
+      cs_sp = self.car_state_sp
+      cs_sp_fresh = (self.CP.brand == 'tesla' and cs_sp is not None and
+                     0 <= self.car_state_mono_time - self.car_state_sp_mono_time <= 500_000_000)
+      ch_gate = getattr(cs_sp, 'teslaLaneGate', None) if cs_sp_fresh else None
+      ch_blocked = cs_sp_fresh and ((is_left and not cs_sp.laneChangeLeftAllowed) or
+                                    (is_right and not cs_sp.laneChangeRightAllowed))
+      edge_blocked = ((mdv2sp.leftLaneChangeEdgeBlock and is_left and
+                       not (cs_sp_fresh and ch_side_confirmed(ch_gate, 'Left') and cs_sp.laneChangeLeftAllowed)) or
+                      (mdv2sp.rightLaneChangeEdgeBlock and is_right and
+                       not (cs_sp_fresh and ch_side_confirmed(ch_gate, 'Right') and cs_sp.laneChangeRightAllowed)))
 
-      if (CS.leftBlindspot and direction == LaneChangeDirection.left) or \
-         (CS.rightBlindspot and direction == LaneChangeDirection.right):
+      if (CS.leftBlindspot and is_left) or (CS.rightBlindspot and is_right):
         self.events.add(EventName.laneChangeBlocked)
 
-      elif (mdv2sp.leftLaneChangeEdgeBlock and direction == LaneChangeDirection.left) or \
-           (mdv2sp.rightLaneChangeEdgeBlock and direction == LaneChangeDirection.right):
+      elif ch_blocked and side_name is not None:
+        self.sm._tesla_lane_change_block_category = lane_change_block_category(ch_gate, side_name) or "permission"
+        self.events.add(EventName.laneChangeBlocked)
+
+      elif edge_blocked:
         self.events_sp.add(custom.OnroadEventSP.EventName.laneChangeRoadEdge)
 
       else:
-        if direction == LaneChangeDirection.left:
+        if is_left:
           self.events.add(EventName.preLaneChangeLeft)
         else:
           self.events.add(EventName.preLaneChangeRight)
@@ -545,10 +564,12 @@ class SelfdriveD(CruiseHelper):
     if self.car_state_sp_sock is not None:
       car_state_sp = messaging.recv_one_or_none(self.car_state_sp_sock)
       if car_state_sp is not None and car_state_sp.valid:
+        self.car_state_sp = car_state_sp.carStateSP
         self.car_state_sp_flags = int(car_state_sp.carStateSP.flags)
         self.car_state_sp_mono_time = int(car_state_sp.logMonoTime)
 
     car_state_mono_time = int(_car_state.logMonoTime) if _car_state is not None else 0
+    self.car_state_mono_time = car_state_mono_time
     self.tesla_control.update(self.car_state_sp_flags, car_state_mono_time, self.car_state_sp_mono_time)
 
     self.sm.update(0)

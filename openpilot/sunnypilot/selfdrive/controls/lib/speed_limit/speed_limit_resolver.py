@@ -33,7 +33,8 @@ class SpeedLimitResolver:
   source: custom.LongitudinalPlanSP.SpeedLimit.Source
   speed_limit_offset: float
 
-  def __init__(self):
+  def __init__(self, param_prefix: str = ""):
+    self.param_prefix = param_prefix
     self.params = Params()
     self.frame = -1
 
@@ -41,13 +42,6 @@ class SpeedLimitResolver:
     self.limit_solutions = {}  # Store for speed limit solutions from different sources
     self.distance_solutions = {}  # Store for distance to current speed limit start for different sources
 
-    self.policy = self.params.get("SpeedLimitPolicy", return_default=True)
-    self.policy = get_sanitize_int_param(
-      "SpeedLimitPolicy",
-      Policy.min().value,
-      Policy.max().value,
-      self.params
-    )
     self._policy_to_sources_map = {
       Policy.car_state_only: [SpeedLimitSource.car],
       Policy.map_data_only: [SpeedLimitSource.map],
@@ -59,15 +53,7 @@ class SpeedLimitResolver:
     for source in ALL_SOURCES:
       self._reset_limit_sources(source)
 
-    self.is_metric = self.params.get_bool("IsMetric")
-    self.offset_type = get_sanitize_int_param(
-      "SpeedLimitOffsetType",
-      OffsetType.min().value,
-      OffsetType.max().value,
-      self.params
-    )
-    self.offset_value = self.params.get("SpeedLimitValueOffset", return_default=True)
-    self.offset_max_speed = self.params.get("SpeedLimitOffsetMaxSpeed", return_default=True)
+    self.policy, self.is_metric, self.offset_type, self.offset_value, self.offset_max_speed = self._read_settings()
 
     self.speed_limit = 0.
     self.speed_limit_last = 0.
@@ -90,13 +76,22 @@ class SpeedLimitResolver:
   def speed_limit_last_valid(self) -> bool:
     return self.speed_limit_last > 0.
 
+  def _read_settings(self):
+    return (
+      get_sanitize_int_param(self.param_prefix + "SpeedLimitPolicy", Policy.min().value, Policy.max().value, self.params),
+      self.params.get_bool("IsMetric"),
+      get_sanitize_int_param(self.param_prefix + "SpeedLimitOffsetType", OffsetType.min().value, OffsetType.max().value, self.params),
+      self.params.get(self.param_prefix + "SpeedLimitValueOffset", return_default=True),
+      self.params.get(self.param_prefix + "SpeedLimitOffsetMaxSpeed", return_default=True),
+    )
+
   def update_params(self):
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
-      self.policy = self.params.get("SpeedLimitPolicy", return_default=True)
-      self.is_metric = self.params.get_bool("IsMetric")
-      self.offset_type = self.params.get("SpeedLimitOffsetType", return_default=True)
-      self.offset_value = self.params.get("SpeedLimitValueOffset", return_default=True)
-      self.offset_max_speed = self.params.get("SpeedLimitOffsetMaxSpeed", return_default=True)
+      settings = self._read_settings()
+      if self.param_prefix and settings != (self.policy, self.is_metric, self.offset_type, self.offset_value, self.offset_max_speed):
+        # A cached wheel target belongs to the source policy and offsets that produced it.
+        self.speed_limit_last = self.speed_limit_final_last = 0.
+      self.policy, self.is_metric, self.offset_type, self.offset_value, self.offset_max_speed = settings
 
   def _get_speed_limit_offset(self) -> float:
     if self.offset_type == OffsetType.off:

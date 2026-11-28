@@ -149,7 +149,7 @@ def test_settings_switches_reach_adapter():
   from openpilot.common.params import Params
   from openpilot.common.prefix import OpenpilotPrefix
   from openpilot.system.ui.lib.application import MousePos, gui_app
-  from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering_sub_layouts.lane_change_settings import LaneChangeSettingsLayout
+  from openpilot.selfdrive.ui.sunnypilot.layouts.settings.vehicle.brands.tesla import TeslaSettings
   import time
   with OpenpilotPrefix(), patch.object(gui_app, 'font', return_value=rl.Font()):
     params = Params()
@@ -158,7 +158,7 @@ def test_settings_switches_reach_adapter():
       default = params.get_default_value(key)
       if default is not None and params.get(key) is None:
         params.put(key, default, block=True)
-    page = LaneChangeSettingsLayout(lambda: None)
+    page = TeslaSettings()
     a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
     a._startup_configured = True
     a.ambient = None
@@ -170,7 +170,7 @@ def test_settings_switches_reach_adapter():
     for key in tuple(a.lane_gate.checks):
       enabled = key != "TeslaLaneNearSideCheck"
       assert params.get(key, return_default=True) == enabled
-      page._feature_toggles[key].action_item.toggle._handle_mouse_release(MousePos(0, 0))
+      page.can_toggles[key].action_item.toggle._handle_mouse_release(MousePos(0, 0))
       deadline = time.monotonic() + 1
       while params.get(key, return_default=True) == enabled and time.monotonic() < deadline:
         time.sleep(.01)
@@ -178,7 +178,7 @@ def test_settings_switches_reach_adapter():
       assert a.lane_gate.checks[key] != enabled
     for key in ('TeslaChCan', 'TeslaChTurnSignal'):
       assert not params.get_bool(key)  # both default off
-    page._feature_toggles['TeslaChCan'].action_item.toggle._handle_mouse_release(MousePos(0, 0))
+    page.can_toggles['TeslaChCan'].action_item.toggle._handle_mouse_release(MousePos(0, 0))
     deadline = time.monotonic() + 1
     while not params.get_bool('TeslaChCan') and time.monotonic() < deadline:
       time.sleep(.01)
@@ -187,13 +187,13 @@ def test_settings_switches_reach_adapter():
     assert not a.turn_signals.ch.enabled  # 0x249 also needs CarParamsSP CH_TURN_SIGNAL from the next drive
     from openpilot.selfdrive.ui.ui_state import ui_state
     with patch.object(ui_state, 'params', params):  # ui_state.params was created before this prefix
-      page._update_toggles()
-      overtake = page._feature_toggles['TeslaAutoOvertake']
-      assert 'TeslaChLongAssist' not in page._feature_toggles
+      page.update_can()
+      overtake = page.can_toggles['TeslaAutoOvertake']
+      assert 'TeslaChLongAssist' not in page.can_toggles
       assert not params.get_bool('TeslaAutoOvertake')  # opt-in
       assert not overtake.action_item.enabled  # overtake also needs CH CAN Turn Signals
       params.put_bool('TeslaChTurnSignal', True, block=True)
-      page._update_toggles()
+      page.update_can()
       assert overtake.action_item.enabled
       overtake.action_item.toggle._handle_mouse_release(MousePos(0, 0))
       deadline = time.monotonic() + 1
@@ -206,7 +206,7 @@ def test_settings_switches_reach_adapter():
       assert a.turn_signals.ch.enabled and a.turn_signals.auto_overtake.enabled
 
 
-    distance = page._near_side_distance.action_item
+    distance = page.near_side_distance.action_item
     assert distance.get_displayed_value() == '3 m'
     address, payload, _ = car_log_frame(4, left_raw=56)
     state = messaging.new_message('carStateSP').carStateSP

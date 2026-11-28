@@ -190,7 +190,12 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"SpeedLimitOffsetMaxSpeed", {PERSISTENT | BACKUP, INT, "0"}},
 
     // Retained Tesla and longitudinal extensions.
-    {"TeslaARS408Radar", {PERSISTENT | BACKUP, INT, "0"}},
+    {"TeslaSpeedLimitEnabled", {PERSISTENT | BACKUP, BOOL, "1"}},
+    {"TeslaSpeedLimitStep", {PERSISTENT | BACKUP, INT, "1"}},
+    {"TeslaSpeedLimitPolicy", {PERSISTENT | BACKUP, INT, "3"}},
+    {"TeslaSpeedLimitOffsetType", {PERSISTENT | BACKUP, INT, "0"}},
+    {"TeslaSpeedLimitValueOffset", {PERSISTENT | BACKUP, INT, "0"}},
+    {"TeslaSpeedLimitOffsetMaxSpeed", {PERSISTENT | BACKUP, INT, "0"}},
     {"TeslaTouchLongitudinalSwitch", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TeslaApHybrid", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TeslaDynamicApLongitudinal", {PERSISTENT | BACKUP, BOOL, "0"}},

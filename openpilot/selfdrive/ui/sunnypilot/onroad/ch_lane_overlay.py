@@ -8,6 +8,7 @@ import numpy as np
 import pyray as rl
 
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import car_state_sp_fresh
+from openpilot.selfdrive.ui.sunnypilot.onroad.traffic_control import traffic_card_rect
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_confirmed
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -112,7 +113,7 @@ def _color(rgb, alpha: int = 255) -> rl.Color:
 
 
 class ChLaneOverlayRenderer:
-  """Upper-right card: three lanes, 0x239 changeability dividers, 0x5D9 lead / side targets and the auto-overtake state."""
+  """Upper-left card: three lanes, 0x239 changeability dividers, 0x5D9 lead / side targets and the auto-overtake state."""
   PAD, PILL_H = 16, 52
 
   def render(self, rect: rl.Rectangle) -> None:
@@ -124,7 +125,8 @@ class ChLaneOverlayRenderer:
   def card_rect(self, rect: rl.Rectangle) -> rl.Rectangle:
     width = min(380, int(rect.width * 0.19))
     height = min(330, int(rect.height * 0.40))
-    x = rect.x + rect.width - width - 30
+    light = traffic_card_rect(rect)
+    x = light.x + light.width + self.PAD
     y = min(rect.y + rect.height * 0.28, rect.y + rect.height - height - 30)
     return rl.Rectangle(x, max(rect.y, y), width, height)
 

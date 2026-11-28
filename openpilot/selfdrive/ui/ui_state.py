@@ -5,6 +5,7 @@ from collections.abc import Callable
 from enum import Enum
 from openpilot.cereal import messaging, log
 from opendbc.car.structs import car
+from opendbc.sunnypilot.car.interfaces import has_longitudinal_control
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
@@ -255,13 +256,10 @@ class UIState(UIStateSP):
   def update_params(self) -> None:
     # For slower operations
     # Update longitudinal control state
-    CP_bytes = self.params.get("CarParamsPersistent")
+    CP_bytes = self.params.get("CarParams") or self.params.get("CarParamsPersistent")
     if CP_bytes is not None:
       self.CP = messaging.log_from_bytes(CP_bytes, car.CarParams)
-      if self.CP.alphaLongitudinalAvailable:
-        self.has_longitudinal_control = self.params.get_bool("AlphaLongitudinalEnabled")
-      else:
-        self.has_longitudinal_control = self.CP.openpilotLongitudinalControl
+      self.has_longitudinal_control = has_longitudinal_control(self.CP, self.params.get("AlphaLongitudinalEnabled"), self.is_release)
 
     self.recording_audio = self.params.get_bool("RecordAudio") and self.started
     self.is_metric = self.params.get_bool("IsMetric")

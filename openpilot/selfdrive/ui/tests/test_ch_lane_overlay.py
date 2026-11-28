@@ -18,6 +18,7 @@ from openpilot.cereal import messaging
 from openpilot.selfdrive.ui.sunnypilot.onroad import ch_lane_overlay as overlay
 from openpilot.selfdrive.ui.sunnypilot.onroad import lane_change_status as hud
 from openpilot.selfdrive.ui.sunnypilot.onroad import model_renderer as sp_model
+from openpilot.selfdrive.ui.sunnypilot.onroad.traffic_control import traffic_card_rect
 from openpilot.system.ui.lib.multilang import load_translations
 
 RECT = rl.Rectangle(0, 0, 2160, 1080)
@@ -68,7 +69,8 @@ def test_renders_at_20_fps_and_hides_stale_or_invalid():
        patch.object(hud, 'wrap_text', side_effect=lambda font, line, size, width: [line]), \
        patch.object(hud.rl, 'draw_rectangle_rec') as box, patch.object(hud.rl, 'draw_text_ex') as draw:
     hud.draw_lane_change_status(RECT)
-  assert box.called and draw.call_args_list[0].args[1].startswith('0x24A')
+  assert box.call_args.args[0].x >= RECT.width / 2
+  assert draw.call_args_list[0].args[1].startswith('0x24A')
 
   now = time.monotonic()
   sm.recv_time = {'carStateSP': now - 0.1}
@@ -217,13 +219,23 @@ def _render(sm, rect=RECT):
   return mocks
 
 
+def test_overtake_card_clears_the_traffic_light_with_or_without_sidebar():
+  from openpilot.selfdrive.ui.layouts.sidebar import SIDEBAR_WIDTH
+  for inset in (0, SIDEBAR_WIDTH):
+    view = rl.Rectangle(inset, RECT.y, RECT.width - inset, RECT.height)
+    light = traffic_card_rect(view)
+    card = overlay.ChLaneOverlayRenderer().card_rect(view)
+    assert light.x + light.width < card.x
+    assert card.x + card.width < view.x + view.width / 2
+
+
 def test_renderer_bounds_and_labels():
   sm = make_sm(left=True, right=True, left_blind=True, carLogMux4Fresh=True, leadTargetDx=60.0, leadTargetVxRel=-8.0,
                leadTargetVxRelValid=True, secondLeadTargetDx=62.0, leftLaneTargetDx=0.5, rightLaneTargetDx=30.0,
                autoOvertakeState=4, autoOvertakeReason=6)
   mocks = _render(sm)
   card = overlay.ChLaneOverlayRenderer().card_rect(RECT)
-  assert card.x >= RECT.width * 0.42  # right of the CH debug box (left 40 %)
+  assert RECT.x <= card.x and card.x + card.width <= RECT.x + RECT.width / 2
   assert card.y >= 45 + 230  # below the set-speed box
   assert card.x + card.width <= RECT.width and card.y + card.height <= RECT.height
 

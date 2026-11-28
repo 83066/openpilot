@@ -1409,8 +1409,8 @@ msgid "Side obstacle"
 msgstr "侧方障碍"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
-msgid "Signal automatically based on the navigation model, with no minimum speed. The checks below and the lane-change delay determine whether to proceed."
-msgstr "按导航大模型输出自动打灯，无最低车速要求。变道是否执行由下方各检查项和自动变道延时决定。"
+msgid "Signal automatically based on the navigation model, with no minimum speed. CH CAN checks and the lane-change delay determine whether to proceed."
+msgstr "按导航大模型输出自动打灯，无最低车速要求。变道是否执行由CH CAN 检查项和自动变道延时决定。"
 
 #: openpilot/selfdrive/ui/sunnypilot/onroad/lane_change_status.py
 msgid "Skipped"
@@ -1719,3 +1719,108 @@ msgstr "CH CAN 自动超车（试用）"
 
 msgid "On a confirmed non-controlled-access road, when a slower lead stays ahead for 3 seconds and 0x239 reports a clear passing lane, send one turn-stalk pulse to change lanes. Blind spots, CH blocks, solid lines, close targets, curves, navigation and driver input stop it; 15 s cooldown. Requires CH CAN Frames and CH CAN Turn Signals. Off by default."
 msgstr "在已确认的非封闭道路上，若较慢前车持续 3 秒且 0x239 报告有畅通的超车车道，则发送一次拨杆脉冲变道。盲区、CH 阻挡、实线、近距离目标、弯道、导航和驾驶员操作都会阻止超车；冷却 15 秒。需要开启 CH CAN 报文和 CH CAN 转向灯。默认关闭。"
+
+msgid "Longitudinal"
+msgstr "纵向"
+
+msgid "CAN"
+msgstr "CAN"
+
+msgid "Navigation"
+msgstr "导航"
+
+msgid "Other"
+msgstr "其它"
+
+msgid "Automatic Set Speed"
+msgstr "自动调节巡航设定速度"
+
+msgid "Set Speed Step (Cluster Units)"
+msgstr "速度步进（车显单位）"
+
+msgid "Offset Value"
+msgstr "限速偏移值"
+
+msgid "No Tesla-specific navigation settings"
+msgstr "暂无 Tesla 专用导航设置"
+
+msgid "Speed Limit Source"
+msgstr "限速来源"
+
+msgid "Speed Limit Offset"
+msgstr "限速偏移"
+
+msgid "Disable Offset At or Above"
+msgstr "达到此速度时停用偏移"
+
+msgid "Car Only"
+msgstr "仅车辆"
+
+msgid "Map Only"
+msgstr "仅地图"
+
+msgid "Car First"
+msgstr "车辆优先"
+
+msgid "Map First"
+msgstr "地图优先"
+
+msgid "Combined"
+msgstr "综合"
+
+msgid "Fixed"
+msgstr "固定值"
+
+msgid "None"
+msgstr "无"
+
+msgid "Customize"
+msgstr "设置"
+
+msgid "Cooperative Steering (Beta)"
+msgstr "协同转向（测试）"
+
+msgid "MADS Screen Activation"
+msgstr "MADS 屏幕手势"
+
+msgid "4-Finger Longitudinal Switch"
+msgstr "四指切换纵向控制"
+
+msgid "AP Hybrid Control (Experimental)"
+msgstr "AP 混合控制（实验）"
+
+msgid "Dynamic AP Control (Experimental)"
+msgstr "动态 AP 控制（实验）"
+
+msgid "Dynamic Auto Stock ACC"
+msgstr "动态切换原厂 ACC"
+
+msgid "Turn Signal → SP Longitudinal"
+msgstr "打灯时切回 SP 纵向"
+
+msgid "Curve → SP Longitudinal"
+msgstr "弯道切回 SP 纵向"
+
+msgid "Speed Threshold High"
+msgstr "切入原厂控制的速度"
+
+msgid "Speed Threshold Low"
+msgstr "切回 SP 控制的速度"
+
+msgid "Traffic Light Control (Experimental)"
+msgstr "红绿灯控制（实验）"
+
+msgid "Traffic Light Stop Reference"
+msgstr "红绿灯停车距离"
+
+msgid "Traffic Light Control Maximum Speed"
+msgstr "红绿灯控制最高生效速度"
+
+msgid "TN Accel Profile"
+msgstr "TN 加速风格"
+
+msgid "TN Accel Personality"
+msgstr "TN 加速风格开关"
+
+msgid "Longitudinal Planner"
+msgstr "纵向规划器"

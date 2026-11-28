@@ -11,7 +11,7 @@ LABELS = {
  'DynamicAutoStockCurveToSP': 'Curve to SP Longitudinal',
  'TeslaTrafficSignalControlEnabled': 'Traffic Light Control',
  'TeslaBlindspotAmbientEnabled': 'Blindspot Ambient Lights', 'AccelPersonalityEnabled': 'TN Accel Personality',
- 'TeslaARS408Radar': 'Radar Source', 'TeslaMadsScreenButton': 'MADS Touch Gesture',
+ 'TeslaMadsScreenButton': 'MADS Touch Gesture',
  'AccelPersonality': 'TN Accel Profile', 'DynamicAutoStockSpeedKph': 'Stock ACC Entry Speed',
  'DynamicAutoStockSpeedLowKph': 'Stock ACC Exit Speed', 'TeslaTrafficStopReference': 'Traffic Light Stop Distance',
  'TeslaTrafficControlMaxSpeed': 'Traffic Control Max Speed',
@@ -29,12 +29,47 @@ TITLES = {
   'TeslaDynamicApLongitudinal': tr_noop('Dynamic AP Control (Experimental)'), 'DynamicAutoStock': tr_noop('Dynamic Auto Stock ACC'),
   'DynamicAutoStockBlinkerToSP': tr_noop('Turn Signal → SP Longitudinal'), 'DynamicAutoStockCurveToSP': tr_noop('Curve → SP Longitudinal'),
   'DynamicAutoStockSpeedKph': tr_noop('Speed Threshold High'), 'DynamicAutoStockSpeedLowKph': tr_noop('Speed Threshold Low'),
-  'TeslaARS408Radar': tr_noop('Tesla Radar Backend'), 'TeslaTrafficSignalControlEnabled': tr_noop('Traffic Light Control (Experimental)'),
+  'TeslaTrafficSignalControlEnabled': tr_noop('Traffic Light Control (Experimental)'),
   'TeslaTrafficStopReference': tr_noop('Traffic Light Stop Reference'), 'TeslaTrafficControlMaxSpeed': tr_noop('Traffic Light Control Maximum Speed'),
   'TeslaBlindspotAmbientEnabled': tr_noop('Blind Spot Ambient Lights'), 'TeslaBlindspotAmbientDayBrightness': tr_noop('Blind Spot Light: Day Brightness'),
   'TeslaBlindspotAmbientBrightness': tr_noop('Blind Spot Light: Night Brightness'), 'AccelPersonality': tr_noop('TN Accel Profile'),
   'AccelPersonalityEnabled': tr_noop('TN Accel Personality'),
 }
+
+CAN_CHECK_KEYS = ("TeslaLanePermissionCheck", "TeslaLaneRequestCheck", "TeslaLaneSideCheck", "TeslaLaneFrontCheck",
+                  "TeslaLaneTtcCheck", "TeslaLaneNearSideCheck")
+
+CAN_ROWS = (
+  ("TeslaChCan", tr_noop("CH CAN Frames (Bus 1)"),
+   tr_noop("Use stock Chassis CAN frames that a CAN gateway forwards to Panda bus 1: 0x24A turn intent, 0x247 lane " +
+           "change availability and 0x399 lane change status. Only 8-byte frames on bus 1 are used; other lengths and buses are " +
+           "ignored. Shows CH CAN debug info on the driving screen.")),
+  ("TeslaChTurnSignal", tr_noop("CH CAN Turn Signals"),
+   tr_noop("When 0x24A requests a lane change, send one turn-stalk pulse (0x249) while sunnypilot is engaged. " +
+           "Requires CH CAN Frames. Takes effect on the next drive.")),
+  ("TeslaAutoOvertake", tr_noop("CH CAN Auto Overtake (Trial)"),
+   tr_noop("On a confirmed non-controlled-access road, when a slower lead stays ahead for 3 seconds and 0x239 reports a clear passing lane, send one " +
+           "turn-stalk pulse to change lanes. Blind spots, CH blocks, solid lines, close targets, curves, " +
+           "navigation and driver input stop it; 15 s cooldown. Requires CH CAN Frames and CH CAN Turn Signals. Off by default.")),
+  ("TeslaLanePermissionCheck", tr_noop("Stock Lane Change Availability"),
+   tr_noop("Check fresh CH 0x247 and 0x399 before starting a lane change. 0x399 reports left/right availability and lane marking restrictions. " +
+           "0x247 states 29 and 30 block only the reported side.")),
+  ("TeslaLaneRequestCheck", tr_noop("0x247 Slow Vehicle Check"),
+   tr_noop("Left 20 / right 21. On by default. When off, this check does not block the start or trigger a recheck, but the reason " +
+           "is shown as skipped. Takes about one second. Change while parked.")),
+  ("TeslaLaneSideCheck", tr_noop("0x399 Side Obstacle Check"),
+   tr_noop("0x399 left 11/15, right 12/16; 0x247 left 7/8/10, right 12/13/15. On by default. When off, this check does not " +
+           "block the start or trigger a recheck, but the reason is shown as skipped. Takes about one second. Change while parked.")),
+  ("TeslaLaneFrontCheck", tr_noop("0x399 Front Obstacle Check"),
+   tr_noop("Left 13 / right 14. On by default. When off, this check does not block the start or trigger a recheck, but the reason " +
+           "is shown as skipped. Takes about one second. Change while parked.")),
+  ("TeslaLaneTtcCheck", tr_noop("0x399 Time-to-Collision Check"),
+   tr_noop("Left 22/23 / right 24/25. On by default. When off, this check does not block the start or trigger a recheck, but the reason " +
+           "is shown as skipped. Takes about one second. Change while parked.")),
+  ("TeslaLaneNearSideCheck", tr_noop("0x5D9 Front-Side Target Check (Trial)"),
+   tr_noop("With CH CAN on, two recent same-side readings within the selected distance can delay a lane change. " +
+           "Off by default. Change while parked.")),
+)
 
 BOOL_KEYS = (
   'TeslaCoopSteering', 'TeslaTouchLongitudinalSwitch', 'TeslaApHybrid',
@@ -51,7 +86,6 @@ RANGES = {
   'TeslaBlindspotAmbientBrightness': (0, 100, 1, '%', 1),
 }
 CHOICES = {
-  'TeslaARS408Radar': [('OEM', 0), ('ARS408', 1), ('Off', 2)],
   'TeslaMadsScreenButton': [('Off', 0), ('3-Finger', 1), ('5-Finger', 2)],
   'AccelPersonality': [('Eco', 0), ('Normal', 1), ('Sport', 2)],
 }

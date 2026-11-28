@@ -1098,3 +1098,108 @@ msgstr ""
 #: selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
 msgid "Tesla only. When the phone navigation model predicts a lane change, activate the vehicle's turn signal and use lane change assistance. Select Nudgeless above to complete lane changes without steering input."
 msgstr ""
+
+msgid "Longitudinal"
+msgstr ""
+
+msgid "CAN"
+msgstr ""
+
+msgid "Navigation"
+msgstr ""
+
+msgid "Other"
+msgstr ""
+
+msgid "Automatic Set Speed"
+msgstr ""
+
+msgid "Set Speed Step (Cluster Units)"
+msgstr ""
+
+msgid "Offset Value"
+msgstr ""
+
+msgid "No Tesla-specific navigation settings"
+msgstr ""
+
+msgid "Speed Limit Source"
+msgstr ""
+
+msgid "Speed Limit Offset"
+msgstr ""
+
+msgid "Disable Offset At or Above"
+msgstr ""
+
+msgid "Car Only"
+msgstr ""
+
+msgid "Map Only"
+msgstr ""
+
+msgid "Car First"
+msgstr ""
+
+msgid "Map First"
+msgstr ""
+
+msgid "Combined"
+msgstr ""
+
+msgid "Fixed"
+msgstr ""
+
+msgid "None"
+msgstr ""
+
+msgid "Customize"
+msgstr ""
+
+msgid "Cooperative Steering (Beta)"
+msgstr ""
+
+msgid "MADS Screen Activation"
+msgstr ""
+
+msgid "4-Finger Longitudinal Switch"
+msgstr ""
+
+msgid "AP Hybrid Control (Experimental)"
+msgstr ""
+
+msgid "Dynamic AP Control (Experimental)"
+msgstr ""
+
+msgid "Dynamic Auto Stock ACC"
+msgstr ""
+
+msgid "Turn Signal → SP Longitudinal"
+msgstr ""
+
+msgid "Curve → SP Longitudinal"
+msgstr ""
+
+msgid "Speed Threshold High"
+msgstr ""
+
+msgid "Speed Threshold Low"
+msgstr ""
+
+msgid "Traffic Light Control (Experimental)"
+msgstr ""
+
+msgid "Traffic Light Stop Reference"
+msgstr ""
+
+msgid "Traffic Light Control Maximum Speed"
+msgstr ""
+
+msgid "TN Accel Profile"
+msgstr ""
+
+msgid "TN Accel Personality"
+msgstr ""
+
+msgid "Longitudinal Planner"
+msgstr ""

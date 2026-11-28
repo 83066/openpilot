@@ -4,23 +4,51 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import pyray as rl
+
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.vehicle.brands.base import BrandSettings
-from openpilot.selfdrive.ui.sunnypilot.layouts.settings.vehicle.brands.tesla_control import TeslaControlSettingsAdapter
+from openpilot.selfdrive.ui.sunnypilot.layouts.settings.vehicle.brands.tesla_control import TeslaControlSettings
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.selfdrive.ui.sunnypilot.tesla_settings import CHOICES, TITLES, option_kwargs
-from openpilot.system.ui.lib.multilang import tr, trf
-from openpilot.system.ui.sunnypilot.widgets.list_view import multiple_button_item_sp, toggle_item_sp, option_item_sp
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import NEAR_SIDE_MIN_M, NEAR_SIDE_MAX_M
+from openpilot.selfdrive.ui.sunnypilot.tesla_settings import CAN_CHECK_KEYS, CAN_ROWS, CHOICES, TITLES, option_kwargs
+from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.multilang import tr, trf, tr_noop
+from openpilot.system.ui.widgets import Widget
+from openpilot.system.ui.widgets.network import NavButton
+from openpilot.system.ui.widgets.scroller_tici import Scroller
+from openpilot.system.ui.sunnypilot.widgets.list_view import ListItemSP, button_item_sp, multiple_button_item_sp, toggle_item_sp, option_item_sp
 
 COOP_STEERING_MIN_KMH = 23
 OEM_STEERING_MIN_KMH = 48
 KM_TO_MILE = 0.621371
 
 
+class TeslaSection(Widget):
+  def __init__(self, items, refresh):
+    super().__init__()
+    self.refresh = refresh
+    self.back = NavButton(tr("Back"))
+    self.back.set_click_callback(gui_app.pop_widget)
+    self.scroller = Scroller(items, line_separator=True, spacing=0)
+
+  def _update_state(self):
+    self.refresh()
+
+  def _render(self, rect):
+    self.back.set_position(rect.x, rect.y + 20)
+    self.back.render()
+    top = self.back.rect.height + 40
+    self.scroller.render(rl.Rectangle(rect.x, rect.y + top, rect.width, rect.height - top))
+
+  def show_event(self):
+    self.scroller.show_event()
+
+
 class TeslaSettings(BrandSettings):
   def __init__(self):
     super().__init__()
-    self.control_profile = TeslaControlSettingsAdapter()
+    self.control_profile = TeslaControlSettings()
     self.coop_steering_toggle = toggle_item_sp(tr(TITLES["TeslaCoopSteering"]), "", param="TeslaCoopSteering")
     self.mads_screen_button = multiple_button_item_sp(
       title=lambda: tr(TITLES["TeslaMadsScreenButton"]),
@@ -41,14 +69,81 @@ class TeslaSettings(BrandSettings):
     self.blindspot_ambient_brightness = option_item_sp(
       param="TeslaBlindspotAmbientBrightness", title=lambda: tr(TITLES["TeslaBlindspotAmbientBrightness"]),
       description=tr("Brightness at night, 0–100%."), **option_kwargs("TeslaBlindspotAmbientBrightness"), inline=True)
-    self.items = [self.control_profile.radar_backend, self.coop_steering_toggle,
-                  self.mads_screen_button, self.control_profile.traffic_control_mode,
-                  self.control_profile.traffic_stop_reference,
-                  self.control_profile.traffic_control_max_speed,
-                  self.control_profile.settings_button, self.blindspot_ambient_toggle,
-                  self.blindspot_ambient_day_brightness, self.blindspot_ambient_brightness]
+    self.nav_lane_change = toggle_item_sp(
+      param="NavLaneChange",
+      title=lambda: tr("Nav Model Turn Signals"),
+      description=lambda: tr("Signal automatically based on the navigation model, with no minimum speed. " +
+                             "CH CAN checks and the lane-change delay determine whether to proceed."),
+    )
+    self.can_toggles = {
+      key: toggle_item_sp(title=lambda t=title: tr(t), description=lambda d=description: tr(d), param=key)
+      for key, title, description in CAN_ROWS
+    }
+    self.near_side_distance = option_item_sp(
+      title=lambda: tr("0x5D9 Front-Side Distance"), param="TeslaLaneNearSideDistance", min_value=NEAR_SIDE_MIN_M, max_value=NEAR_SIDE_MAX_M,
+      label_callback=lambda value: f"{value} m")
+    self.speed_enabled = toggle_item_sp(tr("Automatic Set Speed"), param="TeslaSpeedLimitEnabled")
+    self.speed_enabled.action_item.set_state(ui_state.params.get("TeslaSpeedLimitEnabled", return_default=True))
+    self.step = option_item_sp(title=lambda: tr("Set Speed Step (Cluster Units)"), param="TeslaSpeedLimitStep", min_value=1, max_value=5,
+                               value_change_step=4)
+    self.policy = multiple_button_item_sp(
+      title=lambda: tr("Speed Limit Source"), description="", param="TeslaSpeedLimitPolicy", inline=False, button_width=250,
+      buttons=[lambda t=t: tr(t) for t in ("Car Only", "Map Only", "Car First", "Map First", "Combined")])
+    self.offset_type = multiple_button_item_sp(
+      title=lambda: tr("Speed Limit Offset"), description="", param="TeslaSpeedLimitOffsetType",
+      buttons=[lambda t=t: tr(t) for t in ("None", "Fixed", "%")])
+    self.offset_value = option_item_sp(
+      title=lambda: tr("Offset Value"), param="TeslaSpeedLimitValueOffset", min_value=-30, max_value=30,
+      label_callback=lambda value: f"{value}%" if ui_state.params.get("TeslaSpeedLimitOffsetType", return_default=True) == 2
+      else f"{value} {self.speed_unit()}")
+    self.offset_max = option_item_sp(
+      title=lambda: tr("Disable Offset At or Above"), param="TeslaSpeedLimitOffsetMaxSpeed", min_value=0, max_value=150,
+      value_change_step=5, label_callback=lambda value: f"{value} {self.speed_unit()}" if value else tr("Off"))
+    c = self.control_profile
+    self.sections = {
+      tr_noop("Longitudinal"): [c.traffic_control_mode, c.traffic_stop_reference, c.traffic_control_max_speed, c.planner_settings,
+                       self.speed_enabled, self.step, self.policy, self.offset_type, self.offset_value, self.offset_max],
+      tr_noop("CAN"): [*self.can_toggles.values(), self.near_side_distance],
+      tr_noop("Navigation"): [ListItemSP(title=lambda: tr("No Tesla-specific navigation settings"))],
+      tr_noop("Other"): [self.nav_lane_change, self.coop_steering_toggle, self.mads_screen_button, self.blindspot_ambient_toggle,
+                self.blindspot_ambient_day_brightness, self.blindspot_ambient_brightness, c.touch_longitudinal_switch, c.ap_hybrid,
+                c.dynamic_ap_longitudinal, c.dynamic_auto_stock, c.blinker_to_sp, c.curve_to_sp, c.speed_high, c.speed_low],
+    }
+    refresh = {"Longitudinal": self.update_longitudinal, "CAN": self.update_can, "Navigation": self.update_settings, "Other": self.update_other}
+    self.items = [
+      button_item_sp(title=lambda n=name: tr(n), button_text=lambda: tr("Customize"),
+                     callback=lambda n=name: gui_app.push_widget(TeslaSection(self.sections[n], refresh[n])))
+      for name in self.sections
+    ]
+
+  @staticmethod
+  def speed_unit():
+    return tr("km/h") if ui_state.is_metric else tr("mph")
+
+  def update_can(self):
+    advanced = ui_state.params.get_bool("ShowAdvancedControls")
+    for key in CAN_CHECK_KEYS:
+      self.can_toggles[key].set_visible(advanced)
+    self.near_side_distance.set_visible(advanced)
+    ch_enabled = ui_state.params.get_bool("TeslaChCan")
+    for item in (self.can_toggles["TeslaChTurnSignal"], self.can_toggles["TeslaLaneNearSideCheck"], self.near_side_distance):
+      item.action_item.set_enabled(ch_enabled)
+    self.can_toggles["TeslaAutoOvertake"].action_item.set_enabled(ch_enabled and ui_state.params.get_bool("TeslaChTurnSignal"))
 
   def update_settings(self):
+    # The brand landing page contains only links; each open section refreshes its own controls.
+    pass
+
+  def update_longitudinal(self):
+    self.control_profile.update_longitudinal()
+    speed_enabled = ui_state.params.get("TeslaSpeedLimitEnabled", return_default=True)
+    for item in (self.step, self.policy, self.offset_type):
+      item.set_visible(speed_enabled)
+    offset = ui_state.params.get("TeslaSpeedLimitOffsetType", return_default=True)
+    for item in (self.offset_value, self.offset_max):
+      item.set_visible(bool(speed_enabled and offset))
+
+  def update_other(self):
     is_metric = ui_state.is_metric
     unit = "km/h" if is_metric else "mph"
 
@@ -72,7 +167,7 @@ class TeslaSettings(BrandSettings):
     self.coop_steering_toggle.set_description(coop_steering_desc)
     self.coop_steering_toggle.action_item.set_enabled(ui_state.is_offroad())
 
-    self.control_profile.update_settings()
+    self.control_profile.update_other()
     self.blindspot_ambient_brightness.action_item.set_enabled(ui_state.params.get_bool("TeslaBlindspotAmbientEnabled"))
     self.blindspot_ambient_day_brightness.action_item.set_enabled(ui_state.params.get_bool("TeslaBlindspotAmbientEnabled"))
 

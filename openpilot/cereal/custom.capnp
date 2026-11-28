@@ -263,6 +263,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
   struct SpeedLimit {
     resolver @0 :Resolver;
     assist @1 :Assist;
+    teslaTarget @2 :Float32; # Independent Tesla cruise set speed in m/s; zero when unavailable.
 
     struct Resolver {
       speedLimit @0 :Float32;

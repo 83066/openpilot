@@ -19,6 +19,7 @@ import pyray as rl
 from openpilot.cereal import messaging
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.ui.sunnypilot.onroad import ch_lane_overlay as overlay
+from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import draw_lane_change_status
 from openpilot.selfdrive.ui.sunnypilot.onroad.model_renderer import ModelRendererSP
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import lane_frame, make_adapter
@@ -74,8 +75,11 @@ def main(out_path: str) -> None:
       rl.begin_drawing()
       rl.clear_background(rl.BLACK)
       renderer.render(rect)
-      rl.end_drawing()
+      draw_lane_change_status(rect)
+      # Read the current frame before the window swaps its back buffer.
+      rl.rl_draw_render_batch_active()
       image = rl.load_image_from_screen()
+      rl.end_drawing()
       if path:
         rl.export_image(image, path)
       return image

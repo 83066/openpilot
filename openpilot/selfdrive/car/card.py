@@ -106,7 +106,7 @@ class Car:
         if len(can.can) > 0:
           break
 
-      alpha_long_allowed = self.params.get_bool("AlphaLongitudinalEnabled")
+      alpha_long_allowed = self.params.get("AlphaLongitudinalEnabled")
 
       cached_params = None
       cached_params_raw = self.params.get("CarParamsCache")

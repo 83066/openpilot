@@ -16,4 +16,4 @@ openpilot/selfdrive/car/tests/test_models_segs.txt filter=lfs diff=lfs merge=lfs
 openpilot/common/hardware/comma/updater filter=lfs diff=lfs merge=lfs -text
 
 # Keep the fork-only Chinese glyph subset available without a second LFS store.
-openpilot/selfdrive/assets/fonts/NotoSansCJKsc-Regular.otf -filter -diff -merge -text
+openpilot/selfdrive/assets/fonts/NotoSansCJK[st]c-Regular.otf -filter -diff -merge -text

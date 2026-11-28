@@ -26,7 +26,7 @@ class LongitudinalPlannerSP:
     self.events_sp = EventsSP()
     self.resolver = SpeedLimitResolver()
     self.scc = SmartCruiseControl()
-    self.resolver = SpeedLimitResolver()
+    self.tesla_resolver = SpeedLimitResolver("Tesla") if CP.brand == "tesla" else None
     self.sla = SpeedLimitAssist(CP, CP_SP)
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
     self.source = LongitudinalPlanSource.cruise
@@ -50,6 +50,8 @@ class LongitudinalPlannerSP:
 
     # Speed Limit Resolver
     self.resolver.update(v_ego, sm)
+    if self.tesla_resolver is not None:
+      self.tesla_resolver.update(v_ego, sm)
 
     # Speed Limit Assist
     has_speed_limit = self.resolver.speed_limit_valid or self.resolver.speed_limit_last_valid
@@ -115,6 +117,8 @@ class LongitudinalPlannerSP:
 
     # Speed Limit
     speedLimit = longitudinalPlanSP.speedLimit
+    if self.tesla_resolver is not None:
+      speedLimit.teslaTarget = float(self.tesla_resolver.speed_limit_final_last)
     resolver = speedLimit.resolver
     resolver.speedLimit = float(self.resolver.speed_limit)
     resolver.speedLimitLast = float(self.resolver.speed_limit_last)

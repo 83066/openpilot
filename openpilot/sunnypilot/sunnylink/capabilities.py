@@ -11,7 +11,7 @@ from opendbc.car.structs import car
 from opendbc.car.hyundai.values import CAR as HYUNDAI_CAR, UNSUPPORTED_LONGITUDINAL_CAR
 from opendbc.car.subaru.values import CAR as SUBARU_CAR, SubaruFlags
 from opendbc.car.toyota.values import CAR as TOYOTA_CAR, ToyotaFlags
-from opendbc.sunnypilot.car.interfaces import has_bsm
+from opendbc.sunnypilot.car.interfaces import has_bsm, has_longitudinal_control
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
@@ -179,15 +179,12 @@ def generate_capabilities(params: Params | None = None) -> dict:
 
   # CarParams-derived capabilities
   CP = None
-  CP_bytes = params.get("CarParamsPersistent")
+  CP_bytes = params.get("CarParams") or params.get("CarParamsPersistent")
   if CP_bytes is not None:
     try:
       CP = messaging.log_from_bytes(CP_bytes, car.CarParams)
       caps["alpha_long_available"] = bool(CP.alphaLongitudinalAvailable)
-      if CP.alphaLongitudinalAvailable:
-        caps["has_longitudinal_control"] = params.get_bool("AlphaLongitudinalEnabled")
-      else:
-        caps["has_longitudinal_control"] = bool(CP.openpilotLongitudinalControl)
+      caps["has_longitudinal_control"] = has_longitudinal_control(CP, params.get("AlphaLongitudinalEnabled"), caps["is_release"])
       # CP.steerControlType is the physical control mode (angle / torque).
       # CP.lateralTuning.which() returns the tuning class (pid / torque / indi)
       # which is a separate concept and is not interchangeable.
@@ -200,7 +197,7 @@ def generate_capabilities(params: Params | None = None) -> dict:
       caps["has_stop_and_go"] = bool(CP.openpilotLongitudinalControl)
     except Exception:
       CP = None
-      cloudlog.exception("capabilities: failed to deserialize CarParamsPersistent")
+      cloudlog.exception("capabilities: failed to deserialize CarParams")
 
   # CarParamsSP-derived capabilities
   CP_SP = None

@@ -17,7 +17,6 @@ from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import DIRECT
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ambient_lighting import AmbientLightingController
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import snapshot_as_dict
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode
 
 from openpilot.sunnypilot.selfdrive.traffic_control.tesla_observer import (
   TeslaTrafficControlObserver, publish_tesla_traffic_control,
@@ -67,16 +66,13 @@ def longitudinal_context(sm, now: float) -> tuple[int, bool, bool, float, bool, 
           bool(car_control.longActive), float(car_control.actuators.accel), car_control_valid)
 
 
-def speed_limit_context(sm, now: float, assist_configured: bool | None = None) -> tuple[float, bool]:
+def speed_limit_context(sm, now: float, enabled: bool) -> tuple[float, bool]:
   plan = sm["longitudinalPlanSP"]
   plan_recv_time = float(sm.recv_time["longitudinalPlanSP"])
   plan_valid = (sm.seen["longitudinalPlanSP"] and sm.valid["longitudinalPlanSP"] and
                 now - plan_recv_time <= CONTEXT_STALE_S)
-  resolver = plan.speedLimit.resolver
-  limit_valid = bool(resolver.speedLimitValid or resolver.speedLimitLastValid)
-  target = float(resolver.speedLimitFinalLast)
-  configured = bool(plan.speedLimit.assist.enabled) if assist_configured is None else assist_configured
-  valid = plan_valid and configured and limit_valid and target > 0.0
+  target = float(plan.speedLimit.teslaTarget)
+  valid = plan_valid and enabled and target > 0.0
   return (target if valid else 0.0, valid)
 
 
@@ -91,7 +87,7 @@ class TeslaCardAdapter:
     self.sm = submaster
     self.traffic_control_observer = TeslaTrafficControlObserver() if self.enabled else None
     self.lighting_parser = self._create_lighting_parser() if self.enabled else None
-    self.speed_limit_assist_configured: bool | None = None
+    self.speed_limit_config = (False, 1)
     self.ambient = AmbientLightingController() if self.enabled else None
 
     self.lane_gate = TeslaChLaneGate(submaster, prefer_log_time)
@@ -229,7 +225,9 @@ class TeslaCardAdapter:
       if update_config is not None:
         update_config(snapshot_as_dict(params))
       self._startup_configured = True
-    self.speed_limit_assist_configured = params.get("SpeedLimitMode", return_default=True) == Mode.assist
+    if self.enabled:
+      self.speed_limit_config = (params.get("TeslaSpeedLimitEnabled", return_default=True),
+                                 params.get("TeslaSpeedLimitStep", return_default=True))
     if self.ambient is not None:
       self.ambient.service_params(params)
 
@@ -267,5 +265,5 @@ class TeslaCardAdapter:
 
     update_speed_limit = getattr(state, "update_speed_limit_target", None)
     if update_speed_limit is not None:
-      state.tesla_speed_limit_assist_enabled = self.speed_limit_assist_configured
-      update_speed_limit(*speed_limit_context(self.sm, timestamp, self.speed_limit_assist_configured))
+      state.tesla_speed_limit_assist_enabled, state.tesla_speed_limit_step = self.speed_limit_config
+      update_speed_limit(*speed_limit_context(self.sm, timestamp, state.tesla_speed_limit_assist_enabled))

@@ -14,6 +14,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MA
 
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver, ALL_SOURCES
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy
+from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
@@ -74,6 +75,48 @@ def resolver_class():
 
 
 class TestSpeedLimitResolverValidation(OpenpilotTestCase):
+
+  def test_tesla_target_is_independent_of_sp_assist(self, mocker):
+    from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import speed_limit_context
+    from opendbc.car import structs
+    from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+
+    params = Params()
+    for key, value in (("SpeedLimitMode", 0), ("SpeedLimitPolicy", 1), ("SpeedLimitOffsetType", 0),
+                       ("TeslaSpeedLimitPolicy", 0), ("TeslaSpeedLimitOffsetType", 2), ("TeslaSpeedLimitValueOffset", 10)):
+      params.put(key, value, block=True)
+    sm = setup_sm_mock(mocker)
+    sm["carStateSP"].speedLimit = 20.
+    sm["liveMapDataSP"].speedLimit = 10.
+    planner = LongitudinalPlannerSP(structs.CarParams(brand="tesla"), structs.CarParamsSP(), None)
+    for resolver in (planner.resolver, planner.tesla_resolver):
+      resolver.update(20., sm)
+    pm = mocker.Mock()
+    sm.all_checks.return_value = True
+    planner.publish_longitudinal_plan_sp(sm, pm)
+    plan = pm.send.call_args.args[1].longitudinalPlanSP
+    assert plan.speedLimit.resolver.speedLimitFinalLast == 10.
+    assert not plan.speedLimit.assist.enabled
+    sm.__getitem__.side_effect = {"longitudinalPlanSP": plan}.__getitem__
+    sm.seen = sm.valid = {"longitudinalPlanSP": True}
+    sm.recv_time = {"longitudinalPlanSP": 10.}
+    assert speed_limit_context(sm, 10., True) == (22., True)
+    assert speed_limit_context(sm, 10., False) == (0., False)
+    assert speed_limit_context(sm, 20., True) == (0., False)
+
+  def test_tesla_drops_old_target_when_source_changes(self, mocker):
+    params = Params()
+    params.put("TeslaSpeedLimitPolicy", int(Policy.car_state_only), block=True)
+    resolver = SpeedLimitResolver("Tesla")
+    sm = setup_sm_mock(mocker)
+    sm["carStateSP"].speedLimit = 20.
+    sm["liveMapDataSP"].speedLimitValid = False
+    resolver.update(20., sm)
+    assert resolver.speed_limit_final_last == 20.
+    params.put("TeslaSpeedLimitPolicy", int(Policy.map_data_only), block=True)
+    resolver.update(20., sm)
+    assert not resolver.speed_limit_last_valid
+    assert resolver.speed_limit_final_last == 0.
 
   @parameterized.expand(list(Policy), names=["policy"])
   def test_initial_state(self, resolver_class, policy):

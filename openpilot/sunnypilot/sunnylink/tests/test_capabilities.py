@@ -21,6 +21,8 @@ from openpilot.sunnypilot.sunnylink.capabilities import (
   PROTOCOL_VERSION,
   generate_capabilities,
 )
+from opendbc.car.structs import CarParams
+from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 
 
@@ -61,6 +63,23 @@ class TestProtocolVersion(OpenpilotTestCase):
     assert PROTOCOL_VERSION == LATEST_KNOWN, (
       "Test invariant: PROTOCOL_VERSION must equal max(KNOWN_PROTOCOL_VERSIONS)."
     )
+
+
+class TestLongitudinalCapability(OpenpilotTestCase):
+  def test_current_and_cached_tesla_use_the_same_alpha_preference(self):
+    params = Params()
+    tesla = CarParams.new_message(brand="tesla", alphaLongitudinalAvailable=True).to_bytes()
+    other = CarParams.new_message(brand="hyundai", alphaLongitudinalAvailable=True).to_bytes()
+    params.put("CarParamsPersistent", tesla, block=True)
+    assert generate_capabilities(params)["has_longitudinal_control"]
+    params.put("CarParams", other, block=True)
+    assert not generate_capabilities(params)["has_longitudinal_control"]
+    params.put("CarParams", tesla, block=True)
+    assert generate_capabilities(params)["has_longitudinal_control"]
+    params.put_bool("AlphaLongitudinalEnabled", False, block=True)
+    assert not generate_capabilities(params)["has_longitudinal_control"]
+    params.remove("CarParams")
+    assert not generate_capabilities(params)["has_longitudinal_control"]
 
 
 class TestOpaquePerBrandFlags(OpenpilotTestCase):

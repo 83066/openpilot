@@ -174,7 +174,7 @@ def draw_lane_change_status(rect):
   if not lines:
     return
   height = len(lines) * step + margin * 2
-  x = rect.x + margin
+  x = rect.x + rect.width - width - margin
   y = min(rect.y + rect.height * 0.30, rect.y + rect.height - height - margin)
   rl.draw_rectangle_rec(rl.Rectangle(x, y, width, height), rl.Color(0, 0, 0, 108))
   for index, line in enumerate(lines):

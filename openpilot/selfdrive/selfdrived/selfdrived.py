@@ -135,7 +135,7 @@ class SelfdriveD(CruiseHelper):
     car_recognized = self.CP.brand != 'mock'
 
     # cleanup old params
-    if not self.CP.alphaLongitudinalAvailable:
+    if not self.CP.alphaLongitudinalAvailable and self.params.get_bool("AlphaLongitudinalEnabled"):
       self.params.remove("AlphaLongitudinalEnabled")
 
     self.CS_prev = car.CarState.new_message()

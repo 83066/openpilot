@@ -20,7 +20,6 @@ class ParamReader(Protocol):
 INITIALIZATION_KEYS = (
   "TeslaCoopSteering",
   "TeslaMadsScreenButton",
-  "TeslaARS408Radar",
   "DynamicAutoStock",
   "DynamicAutoStockSpeedKph",
   "DynamicAutoStockSpeedLowKph",

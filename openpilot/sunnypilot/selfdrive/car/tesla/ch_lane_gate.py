@@ -307,10 +307,9 @@ class TeslaChLaneGate:
   def _lane_fresh(self, now_ns: int) -> bool:
     return _fresh(self.lane_status_ns, now_ns)
 
-  def ch_available(self, direction: int, now_ns: int) -> bool:
-    """Permissive CH gate (-1 left, 1 right): missing/stale/non-explicit states allow; only an explicit fresh block stops it."""
-    side = "Left" if direction == LEFT else "Right"
-    gate = SimpleNamespace(
+  def _gate_ns(self, now_ns: int) -> SimpleNamespace:
+    """The teslaLaneGate fields _side_codes / _turn_blocked read, built without a carStateSP message."""
+    return SimpleNamespace(
       laneStatusFresh=self._lane_fresh(now_ns),
       laneStatusSeen=self.lane_status_ns != 0,
       laneStatus=self.lane_status,
@@ -322,8 +321,16 @@ class TeslaChLaneGate:
       nearSideTargetLeft=self._near_side_target("Left", now_ns),
       nearSideTargetRight=self._near_side_target("Right", now_ns),
     )
-    blocks, _ = _side_codes(gate, side)
+
+  def ch_available(self, direction: int, now_ns: int) -> bool:
+    """Permissive CH gate (-1 left, 1 right): missing/stale/non-explicit states allow; only an explicit fresh block stops it."""
+    blocks, _ = _side_codes(self._gate_ns(now_ns), "Left" if direction == LEFT else "Right")
     return not blocks
+
+  def turn_available(self, direction: int, now_ns: int) -> bool:
+    """Junction-turn gate (-1 left, 1 right): only a fresh physical obstruction blocks, as laneTurn*Blocked does.
+    NO_LANES, one-side-only, lane-marking type and slow-target states restrict lane changes, not turns."""
+    return not self._turn_blocked("Left" if direction == LEFT else "Right", self._gate_ns(now_ns), 0, False)
 
   def _turn_blocked(self, side: str, gate, sm_now_ns: int, nav_turn_signal: bool) -> bool:
     # Junction turns use physical obstruction states, not lane-change speed/line/AP requirements.

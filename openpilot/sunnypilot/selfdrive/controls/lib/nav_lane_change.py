@@ -9,6 +9,7 @@ TURN_MAX_SPEED = 20 * 0.44704 - 3 / 3.6  # below SP's 20 mph lane-change floor w
 TURN_MIN_SPEED = 1 / 3.6  # stopped (vEgo filter noise included): never signal
 TURN_DISTANCE_M = 80  # ponytail: fixed xpilot default (XpNavTurnSignalDistance); add a param if it needs tuning
 TURN_RIGHT, TURN_LEFT = (10, 11, 12), (13, 14, 15)  # Valhalla: right/sharp right/U-turn right, U-turn/sharp left/left
+TURN_MAX_STARTS = 2  # one retry per approach, so a failed tap can never keep the shared 0x249 start gap busy
 
 LEFT_DESIRES, RIGHT_DESIRES = [1, 3, 5], [2, 4, 6]  # log.Desire turnLeft/laneChangeLeft/keepLeft and the right ones
 
@@ -48,13 +49,16 @@ class Decider:
 
 class TurnSignal:
   """Navigation turn signal (xpilot nav_lane_change TurnSignal): one stalk tap when the route's next maneuver is a turn
-  within TURN_DISTANCE_M and the car is below TURN_MAX_SPEED. Once per approach: re-arms after the condition is false."""
+  within TURN_DISTANCE_M and the car is below TURN_MAX_SPEED. Once per approach: re-arms after the condition is false;
+  rearm() allows one retry when a tap never reached the car."""
 
   def __init__(self):
     self.fired = False
+    self.starts = 0  # taps started this approach
 
-  def update(self, nav, v_ego, blinker_on, blocked=0):
-    """nav: navStateSP. blocked: direction held back (a BLE request for the other side); it is not spent."""
+  def update(self, nav, v_ego, blinker_on, blocked=0, start_allowed=None):
+    """nav: navStateSP. blocked: direction held back (a BLE request for the other side); it is not spent.
+    start_allowed(direction) -> bool: False holds the tap (obstruction, no 0x249 template) without spending it."""
     want = 0
     if (nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and
         0 < nav.navState.distanceToManeuverM <= TURN_DISTANCE_M and v_ego < TURN_MAX_SPEED):
@@ -62,8 +66,19 @@ class TurnSignal:
       want = LEFT if maneuver in TURN_LEFT else RIGHT if maneuver in TURN_RIGHT else 0
     if not want:
       self.fired = False
+      self.starts = 0
       return 0
     if self.fired or blinker_on or want == blocked or v_ego < TURN_MIN_SPEED:  # stopped: held, not spent or re-armed
       return 0
+    if start_allowed is not None and not start_allowed(want):
+      return 0
     self.fired = True
+    self.starts += 1
     return want
+
+  def rearm(self) -> bool:
+    """Allow another tap this approach; False once TURN_MAX_STARTS taps have started."""
+    if self.starts >= TURN_MAX_STARTS:
+      return False
+    self.fired = False
+    return True

@@ -163,6 +163,35 @@ def test_turn_signal():
   assert t.update(nav_state(), 5., False) == LEFT  # not spent while held
 
 
+def test_turn_signal_start_allowed_holds_without_spending():
+  from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import TurnSignal
+  t = TurnSignal()
+  asked = []
+  assert t.update(nav_state(), 5., False, start_allowed=lambda d: asked.append(d) or False) == 0  # obstructed: held
+  assert asked == [LEFT]
+  assert t.update(nav_state(), 5., False, start_allowed=lambda d: d == LEFT) == LEFT  # not spent while held
+  assert t.update(nav_state(), 5., False, start_allowed=lambda d: True) == 0  # once per approach
+  t = TurnSignal()
+  assert t.update(nav_state(maneuver=10), 5., True, start_allowed=lambda d: asked.append(d) or True) == 0
+  assert asked == [LEFT]  # blinker already on: never asks, never spends
+
+
+def test_turn_signal_rearm_is_capped_per_approach():
+  from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import TurnSignal
+  t = TurnSignal()
+  assert t.update(nav_state(), 5., False) == LEFT
+  assert t.rearm()  # the first tap never reached the car
+  assert t.update(nav_state(), 5., False) == LEFT
+  assert not t.rearm()  # at most 2 starts per approach
+  assert t.update(nav_state(), 5., False) == 0
+  assert t.update(nav_state(distance=0xFFFFFFFF), 5., False) == 0  # leaving the zone resets the budget
+  assert t.update(nav_state(), 5., False) == LEFT
+  assert t.rearm()
+  assert t.update(nav_state(), 5., False, start_allowed=lambda d: False) == 0  # a held retry is not spent either
+  assert t.update(nav_state(), 5., False) == LEFT
+  assert not t.rearm()
+
+
 def test_tesla_turn_signal_pulse():
   from types import SimpleNamespace
   from unittest.mock import Mock

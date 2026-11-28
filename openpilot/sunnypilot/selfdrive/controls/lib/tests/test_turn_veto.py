@@ -150,3 +150,45 @@ class TestTurnVeto(TestCase):
     adapter.publish_state(state, 1_000_000_001)
     self.assertFalse(state.laneTurnLeftBlocked)
     self.assertTrue(state.laneTurnRightBlocked)
+
+  def test_turn_available_is_the_physical_turn_veto(self):
+    """The navigation junction-turn tap uses turn_available: the same physical-obstruction semantics as laneTurn*Blocked."""
+    adapter = TeslaCardAdapter('tesla', S(CS=None), {})
+    gate = adapter.lane_gate
+    state = messaging.new_message('carStateSP').carStateSP
+    now = 1_000_000_001
+
+    def apply(lane=10, request=0, auto=0, stamp=1_000_000_000):
+      gate.lane_status, gate.request_status, gate.auto_lane_status = lane, request, auto
+      gate.lane_status_ns = gate.auto_lane_status_ns = stamp
+
+    cases = ([{'lane': s} for s in range(64)] + [{'request': r} for r in range(32)] + [{'auto': a} for a in range(32)])
+    for case in cases:
+      apply(**case)
+      adapter.publish_state(state, now)
+      self.assertEqual(gate.turn_available(-1, now), not state.laneTurnLeftBlocked, case)
+      self.assertEqual(gate.turn_available(1, now), not state.laneTurnRightBlocked, case)
+    # Route 82: NO_LANES, one-side-only, solid line, lane-marking type and slow targets restrict lane changes, not turns.
+    for case in ({'lane': 3}, {'lane': 8}, {'lane': 9}, {'lane': 16}, {'request': 11}, {'request': 16}, {'request': 20},
+                 {'request': 21}, {'auto': 1}, {'auto': 6}, {'auto': 7}, {'auto': 21}, {'auto': 26}, {'auto': 27}):
+      apply(**case)
+      self.assertTrue(gate.turn_available(-1, now) and gate.turn_available(1, now), case)
+      self.assertFalse(gate.ch_available(-1, now) and gate.ch_available(1, now), case)
+    # Physical obstructions still block the obstructed side only (14/36 both sides).
+    for case, left, right in (({'lane': 14}, False, False), ({'lane': 36}, False, False), ({'lane': 29}, False, True),
+                              ({'lane': 30}, True, False), ({'request': 7}, False, True), ({'request': 8}, False, True),
+                              ({'request': 10}, False, True), ({'request': 12}, True, False), ({'request': 13}, True, False),
+                              ({'request': 15}, True, False), ({'auto': 11}, False, True), ({'auto': 13}, False, True),
+                              ({'auto': 15}, False, True), ({'auto': 22}, False, True), ({'auto': 23}, False, True),
+                              ({'auto': 12}, True, False), ({'auto': 14}, True, False), ({'auto': 16}, True, False),
+                              ({'auto': 24}, True, False), ({'auto': 25}, True, False)):
+      apply(**case)
+      self.assertEqual((gate.turn_available(-1, now), gate.turn_available(1, now)), (left, right), case)
+    # Stale or never-seen CH data fails open; a switched-off check no longer blocks.
+    apply(lane=29, stamp=now - 800_000_000)
+    self.assertTrue(gate.turn_available(-1, now))
+    apply(lane=29, stamp=0)
+    self.assertTrue(gate.turn_available(-1, now))
+    apply(auto=11)
+    gate.checks["TeslaLaneSideCheck"] = False
+    self.assertTrue(gate.turn_available(-1, now))

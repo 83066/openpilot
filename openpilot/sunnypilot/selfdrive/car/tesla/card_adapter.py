@@ -200,7 +200,8 @@ class TeslaCardAdapter:
     self.ambient.update_blindspot(left_level, right_level, self._night_mode(now_nanos), now_nanos)
     sends = self.ambient.take_can_sends(now_nanos)
     gate = self.lane_gate.snapshot(now_nanos, cs_levels)
-    return sends + self.turn_signals.update(car_state, car_control, now_nanos, self.lane_gate.ch_available, sm_now_ns, gate)
+    return sends + self.turn_signals.update(car_state, car_control, now_nanos, self.lane_gate.ch_available, sm_now_ns, gate,
+                                            self.lane_gate.turn_available)
 
   def _apply_pending_config(self) -> None:
     """Card thread only: apply the newest params snapshot once."""

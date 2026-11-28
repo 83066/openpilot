@@ -255,11 +255,12 @@ class TestTurnSignalPriority(TestCase):
     self.assertTrue(state.laneChangeRightAllowed)
     self.assertFalse(state.laneChangeRightObstacle)
 
-  def nav_turn_left(self, log_mono_time, recv_time):
-    """Route left turn ahead below lane-change speed; navStateSP stamped with the given BOOTTIME/MONOTONIC times."""
+  def nav_turn_left(self, log_mono_time, recv_time, maneuver=15):
+    """Route left turn (or the given maneuver) ahead below lane-change speed; navStateSP stamped with the given
+    BOOTTIME/MONOTONIC times."""
     nav = messaging.new_message("navStateSP").navStateSP
     nav.phoneLocationOk = nav.routeOk = nav.hasNavState = True
-    nav.navState.maneuverType, nav.navState.distanceToManeuverM = 15, 50.
+    nav.navState.maneuverType, nav.navState.distanceToManeuverM = maneuver, 50.
     self.sm["navStateSP"] = nav
     self.sm.valid["navStateSP"] = True
     self.sm.logMonoTime["navStateSP"] = log_mono_time
@@ -342,3 +343,92 @@ class TestTurnSignalPriority(TestCase):
     self.adapter.observe_can([(BASE, [auto_frame(8, blindspot=(2, 0))])])
     self.assertEqual(self.send(), [])
     self.assertFalse(self.arbiter.nav_owned)
+
+  def turns(self, now=BASE):
+    return [send.dat[2] & 15 for send in self.send(now)]
+
+  def test_nav_turn_signal_ignores_lane_change_only_ch_blocks(self):
+    # Route 82: NO_LANES (3), one-side-only (8/9), solid line (16, 0x247 11/16, 0x399 21/26/27), no lane (0x399 1/6/7) and
+    # slow targets (20/21) restrict lane changes only. A junction turn still signals and the pulse is not cut short.
+    blocks = ([("lane_status", s) for s in (3, 8, 9, 16)] + [("request_status", r) for r in (11, 16, 20, 21)] +
+              [("auto_lane_status", a) for a in (1, 6, 7, 21, 26, 27)])
+    for maneuver, turn in ((15, 6), (10, 2)):
+      for key, value in blocks:
+        with self.subTest(maneuver=maneuver, key=key, value=value):
+          self.setUp()
+          self.nav_turn_left(BASE, BASE / 1e9, maneuver)
+          setattr(self.adapter.lane_gate, key, value)
+          self.adapter.lane_gate.auto_lane_status_ns = BASE
+          self.assertEqual(self.turns(), [turn])
+          now = BASE + 50_000_000
+          self.arbiter.observe_frame(now, 0x249, stock(6), 1)
+          self.assertEqual(self.turns(now), [turn])
+          self.assertTrue(self.arbiter.nav_turn_signal_pulse)
+
+  def test_nav_turn_signal_held_by_obstruction_signals_once_clear(self):
+    for owner, attr, blocked, clear in (
+      ("lane_gate", "lane_status", 29, 10),  # 0x247 BLOCKED_LEFT
+      ("lane_gate", "request_status", 7, 0),  # 0x247 left ultrasound blocked
+      ("lane_gate", "auto_lane_status", 11, 0),  # 0x399 left-side obstacle
+      ("cs", "leftBlindspot", True, False),
+      ("stalk", "template_ns", BASE - 300_000_000, BASE - 300_000_000),  # stale 0x249 template; the next frame renews it
+    ):
+      with self.subTest(attr=attr):
+        self.setUp()
+        gate = self.adapter.lane_gate
+        target = {"lane_gate": gate, "cs": self.cs, "stalk": self.arbiter.stalk}[owner]
+        self.nav_turn_left(BASE, BASE / 1e9)
+        gate.auto_lane_status_ns = BASE
+        setattr(target, attr, blocked)
+        self.assertEqual(self.send(), [])
+        self.assertEqual(self.arbiter.nav_turn, 0)
+        setattr(target, attr, clear)
+        now = BASE + 100_000_000
+        gate.lane_status_ns = gate.auto_lane_status_ns = now
+        self.arbiter.observe_frame(now, 0x249, stock(6), 1)
+        self.assertEqual(self.turns(now), [6])  # the held approach tap was not spent
+
+  def test_nav_turn_retries_once_when_no_0x249_was_sent(self):
+    for second_tx in (True, False):
+      with self.subTest(second_tx=second_tx):
+        self.setUp()
+        self.nav_turn_left(BASE, BASE / 1e9)
+        self.arbiter.stalk.last_counter = 5  # the fresh stock frame repeats an already-sent counter: nothing to send
+        self.assertEqual(self.send(), [])
+        self.assertEqual((self.arbiter.nav_turn, self.arbiter.nav_pulse_tx_count), (-1, 0))
+        starts, sent = {BASE}, []
+        for k in range(1, 41):  # 50 ms steps for 2 s
+          now = BASE + k * 50_000_000
+          self.sm.recv_time["navStateSP"] = now / 1e9
+          counter = (5 + k) & 15 if second_tx and k >= 8 else 5
+          self.arbiter.observe_frame(now, 0x249, stock(counter), 1)
+          sent += self.turns(now)
+          if self.arbiter.nav_turn:
+            starts.add(self.arbiter.nav_pulse_ns)
+        # The 0-frame pulse ends at 350 ms and re-arms once; the retry starts at 400 ms. A second 0-frame pulse is final.
+        self.assertEqual(sorted(starts), [BASE, BASE + 400_000_000])
+        self.assertEqual(bool(sent), second_tx)
+        self.assertTrue(set(sent) <= {6})
+
+  def test_nav_turn_retries_once_when_the_car_never_blinks(self):
+    for case in ("unseen", "seen", "gas", "opposite", "ch_conflict"):
+      with self.subTest(case=case):
+        self.setUp()
+        self.nav_turn_left(BASE, BASE / 1e9)
+        self.assertEqual(self.turns(), [6])
+        starts = {BASE}
+        for k in range(1, 61):  # 50 ms steps for 3 s
+          now = BASE + k * 50_000_000
+          self.sm.recv_time["navStateSP"] = now / 1e9
+          self.cs.leftBlinker = case == "seen" and k >= 6
+          self.cs.gasPressed = case == "gas" and k == 10
+          self.cs.rightBlinker = case == "opposite" and k == 10
+          frames = [(0x249, stock((5 + k) & 15), 1)]
+          if case == "ch_conflict" and k == 10:
+            frames.append(intent_frame("right"))  # a fresh CH request for the other side
+          self.adapter.observe_can([(now, frames)])
+          self.send(now)
+          if self.arbiter.nav_turn:
+            starts.add(self.arbiter.nav_pulse_ns)
+        # Unseen: one retry 1.0 s after the first start, never a third. Seen, driver input or a conflict: no retry.
+        self.assertEqual(sorted(starts), [BASE, BASE + 1_000_000_000] if case == "unseen" else [BASE])

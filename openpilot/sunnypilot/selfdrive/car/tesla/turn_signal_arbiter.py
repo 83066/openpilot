@@ -8,6 +8,7 @@ NAV_OWN_HOLD_NS = 1_000_000_000  # a navigation tap owns the blinker until it ha
 CANCEL_PULSE_NS = 250_000_000  # short same-side 1st-detent tap to cancel a latched blinker after lane change completes
 LANE_CHANGE_MIN_COMPLETE_NS = 1_000_000_000  # matches DesireHelper LANE_CHANGE_START_TIME (1.0 s)
 POST_START_CANCEL_GUARD_NS = 1_000_000_000  # never cancel a blinker within 1 s of a 0x249 start pulse
+NAV_TURN_VERIFY_NS = 1_000_000_000  # a junction tap the car never shows as its own-side blinker this soon is retried once
 DIRECTION_NAMES = {LEFT: "left", RIGHT: "right"}
 DESIRE_LC_LEFT_IDX = 3
 DESIRE_LC_RIGHT_IDX = 4
@@ -35,6 +36,8 @@ class TurnSignalArbiter:
     self.nav_last_tap = -SPACING_NS
     self.nav_turn_signal = TurnSignal()
     self.nav_turn_signal_pulse = False  # the navigation signal comes from a route turn, not a model lane change
+    self.nav_pulse_tx_count = 0  # 0x249 frames sent for the current navigation pulse
+    self.nav_verify_ns = 0  # start of a junction tap still waiting for its own-side carState blinker (0: none)
     self.nav_own_until = 0
     self.nav_owned = False
     self.nav_owned_dir = 0  # side the navigation tap owns; the other blinker is the driver's
@@ -80,10 +83,28 @@ class TurnSignalArbiter:
     self.nav_turn, self.nav_pulse_ns, self.nav_turn_signal_pulse = direction, now_ns, turn_signal
     self.nav_own_until, self.nav_owned_dir = now_ns + NAV_OWN_HOLD_NS, direction
     self.stalk.last_started_ns = now_ns
+    self.nav_pulse_tx_count = 0
+    self.nav_verify_ns = now_ns if turn_signal else 0
 
   def _release_nav(self) -> None:
-    self.nav_turn = self.nav_own_until = self.nav_owned_dir = 0
+    # Every release is a driver, CH or obstruction cancel (or the ownership timeout after verification): never retried.
+    self.nav_turn = self.nav_own_until = self.nav_owned_dir = self.nav_verify_ns = 0
     self.nav_owned = self.nav_turn_signal_pulse = False
+
+  def _retry_nav_turn(self) -> None:
+    self.nav_verify_ns = 0
+    self.nav_turn_signal.rearm()
+
+  def _verify_nav_turn(self, cs, now_ns: int, ch_conflict: int) -> None:
+    """Re-arm the junction tap once when the car never showed the own-side blinker within NAV_TURN_VERIFY_NS of the start."""
+    if not self.nav_verify_ns:
+      return
+    left = self.nav_owned_dir == LEFT
+    own, opposite = (cs.leftBlinker, cs.rightBlinker) if left else (cs.rightBlinker, cs.leftBlinker)
+    if own or opposite or driver_input(cs) or ch_conflict == self.nav_owned_dir:
+      self.nav_verify_ns = 0  # signalled, or the driver / CH took over: this approach's tap is spent
+    elif now_ns - self.nav_verify_ns >= NAV_TURN_VERIFY_NS:
+      self._retry_nav_turn()
 
   def _track_lane_change_completion(self, cs, car_control, now_ns: int, sm_now_ns: int, gate) -> None:
     """Arm one bounded same-side 0x249 cancel tap when a completed lane change leaves the blinker latched on."""
@@ -201,11 +222,15 @@ class TurnSignalArbiter:
       return []
     return self.stalk.send(name, now_ns)
 
-  def update(self, cs, car_control, now_ns: int, ch_available, sm_now_ns: int | None = None, gate=None) -> list:
-    """ch_available(direction, now_ns): permissive CH gate (blocks only on fresh explicit CH block).
+  def update(self, cs, car_control, now_ns: int, ch_available, sm_now_ns: int | None = None, gate=None,
+             turn_available=None) -> list:
+    """ch_available(direction, now_ns): permissive CH gate (blocks only on fresh explicit CH block) for 0x24A, model
+    lane changes and auto-overtake. turn_available(direction, now_ns): junction-turn gate (physical obstructions only)
+    for navigation turn taps; defaults to ch_available.
     now_ns is the can clock (CH and stalk frames); sm_now_ns the SubMaster clock for model/nav freshness (defaults to now_ns).
     gate: TeslaChLaneGate.snapshot() for auto-overtake, None while it is off."""
     sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
+    turn_available = ch_available if turn_available is None else turn_available
     self._track_lane_change_completion(cs, car_control, now_ns, sm_now_ns, gate)
     allowed = car_control.enabled and car_control.latActive and not driver_input(cs)
     # Suppress stock 0x24A only on confirmed ordinary roads while auto-overtake is active; keep 0x24A on highways or when 0x238 is absent/unmatched.
@@ -222,6 +247,7 @@ class TurnSignalArbiter:
         self.nav_last_tap = now_ns
       return ch_sends
     ch_conflict = self._ch_conflict(now_ns)
+    self._verify_nav_turn(cs, now_ns, ch_conflict)
 
     model = self.sm['modelDataV2SP']
     safe = self.nav_enabled and cs.canValid and car_control.latActive and not driver_input(cs)
@@ -236,9 +262,12 @@ class TurnSignalArbiter:
     elif (not self.nav_turn and self.nav_enabled and cs.canValid and car_control.enabled and not driver_input(cs) and
           nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)):
       # Navigation turn signal (xpilot): below lane-change speed, no lateral/model gates; panda still needs engagement.
-      turn = self.nav_turn_signal.update(self.sm['navStateSP'], cs.vEgo, cs.leftBlinker or cs.rightBlinker, ch_conflict)
-      if (turn and not (cs.leftBlindspot if turn == LEFT else cs.rightBlindspot) and
-          not raw_blindspot_warn(gate, turn) and ch_available(turn, now_ns)):
+      # An obstruction or a missing 0x249 template holds the tap without spending it.
+      turn = self.nav_turn_signal.update(
+        self.sm['navStateSP'], cs.vEgo, cs.leftBlinker or cs.rightBlinker, ch_conflict,
+        lambda d: (not (cs.leftBlindspot if d == LEFT else cs.rightBlindspot) and not raw_blindspot_warn(gate, d) and
+                   turn_available(d, now_ns) and self.stalk.template_fresh(now_ns)))
+      if turn:
         self._start_nav(turn, now_ns, True)
 
     if self.nav_own_until:
@@ -255,7 +284,7 @@ class TurnSignalArbiter:
       nav_left = self.nav_turn == LEFT
       if self.nav_turn_signal_pulse:
         nav_obstructed = ((cs.leftBlindspot if nav_left else cs.rightBlindspot) or
-                          raw_blindspot_warn(gate, self.nav_turn) or not ch_available(self.nav_turn, now_ns))
+                          raw_blindspot_warn(gate, self.nav_turn) or not turn_available(self.nav_turn, now_ns))
         cancel = not self.nav_enabled or not car_control.enabled or driver_input(cs) or nav_obstructed
       else:
         nav_obstructed = not ch_available(self.nav_turn, now_ns)
@@ -264,6 +293,8 @@ class TurnSignalArbiter:
         self._release_nav()
       elif pulse_over:
         self.nav_turn = 0
+        if self.nav_turn_signal_pulse and not self.nav_pulse_tx_count:
+          self._retry_nav_turn()  # no 0x249 frame reached the car
     # Auto-overtake only while 0x24A has nothing pending and navigation neither requests, signals nor owns the blinker.
     nav_active = bool(self.nav_turn or self.nav_owned or direction in (LEFT, RIGHT) or self.ch.pending != "none")
     overtake_sends = self._update_overtake(cs, car_control, now_ns, ch_available, gate, ch_conflict, nav_active, sm_now_ns)
@@ -281,4 +312,6 @@ class TurnSignalArbiter:
       if opposite_status != 0 or own_status == 3:
         self._release_nav()
         return []
-    return self.stalk.send(name, now_ns)
+    sends = self.stalk.send(name, now_ns)
+    self.nav_pulse_tx_count += len(sends)
+    return sends

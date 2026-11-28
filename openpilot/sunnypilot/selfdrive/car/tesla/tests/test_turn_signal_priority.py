@@ -187,7 +187,7 @@ class TestTurnSignalPriority(TestCase):
     for auto in range(32):
       with self.subTest(auto=auto):
         self.assertEqual(self.ch_left_pulse(auto_lane_status=auto, auto_lane_status_ns=BASE),
-                         [] if auto in (11, 13, 15, 22, 23) else [6])
+                         [] if auto in (7, 11, 13, 15, 21, 22, 23, 26) else [6])
     # 0x5D9 mux 4 near-side target: blocks only when its opt-in switch is on.
     self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}), [6])
     self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}, TeslaLaneNearSideCheck=True), [])
@@ -196,6 +196,7 @@ class TestTurnSignalPriority(TestCase):
     self.assertEqual(self.ch_left_pulse(lane_status=29, lane_status_ns=BASE - 800_000_000), [6])
     self.assertEqual(self.ch_left_pulse(lane_status=29, TeslaLanePermissionCheck=False), [6])
     self.assertEqual(self.ch_left_pulse(auto_lane_status=11, auto_lane_status_ns=BASE, TeslaLaneSideCheck=False), [6])
+    self.assertEqual(self.ch_left_pulse(auto_lane_status=26, auto_lane_status_ns=BASE, TeslaLanePermissionCheck=False), [6])
 
   def test_blocked_ch_pulse_signals_after_block_clears(self):
     self.assertEqual(self.ch_left_pulse(lane_status=29), [])

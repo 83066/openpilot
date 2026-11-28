@@ -208,6 +208,39 @@ class TestChCan(TestCase):
         self.assertEqual((gate.laneStatus, gate.requestStatus, gate.autoLaneStatus), (lane, request, auto))
         self.assertEqual((state.laneChangeLeftAllowed, state.laneChangeRightAllowed), (left_allowed, right_allowed))
 
+  def test_directional_availability_and_lane_marking_blocks(self):
+    for lane, auto, expected in (
+      (29, 8, (False, True)), (30, 8, (True, False)),
+      (10, 6, (True, False)), (10, 7, (False, True)), (10, 8, (True, True)),
+      (10, 21, (False, False)), (10, 26, (False, True)), (10, 27, (True, False)),
+      (10, 1, (True, True)), (10, 5, (True, True)), (10, 31, (True, True)),
+      (29, 6, (False, False)),
+    ):
+      with self.subTest(lane=lane, auto=auto):
+        adapter = make_adapter()
+        state = self.gate_state(adapter, [lane_frame(lane), auto_frame(auto), visual_frame("left", planner=5)])
+        gate = state.teslaLaneGate
+        self.assertEqual((gate.turnIntent, gate.plannerState), (1, 5))
+        self.assertEqual((state.laneChangeLeftAllowed, state.laneChangeRightAllowed), expected)
+        self.assertEqual(tuple(adapter.lane_gate.ch_available(d, BASE + 1) for d in (-1, 1)), expected)
+        if lane == 10:
+          self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
+          self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+          for side, allowed in zip(("Left", "Right"), expected, strict=True):
+            blocks, _ = describe_lane_gate(gate, side)
+            if allowed:
+              self.assertEqual(blocks, [])
+            else:
+              self.assertTrue(blocks[0].startswith(f"0x399 lane change status={auto}: "))
+
+        adapter.lane_gate.checks["TeslaLanePermissionCheck"] = False
+        skipped = self.published(adapter, BASE + 1)
+        self.assertTrue(skipped.laneChangeLeftAllowed and skipped.laneChangeRightAllowed)
+        adapter.lane_gate.checks["TeslaLanePermissionCheck"] = True
+        adapter.observe_can([(BASE + 750 * MS, [intent_frame("right")])])
+        expired = self.published(adapter, BASE + 750 * MS + 1)
+        self.assertTrue(expired.laneChangeLeftAllowed and expired.laneChangeRightAllowed)
+
   def test_independent_timestamps_and_expiry(self):
     adapter = make_adapter()
     adapter.observe_can([(BASE, [lane_frame(1), intent_frame("none")]), (BASE + 500 * MS, [auto_frame(12)])])

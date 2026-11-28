@@ -15,13 +15,11 @@ from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.selfdrive.controls.lib.accel_boost import AccelBoostSP, ACCEL_BOOST_MAX
 
 
-def make_sm(brake_prob=0.05, gas_prob=0.3, lat_accel=0.0, v_ego=30.0, personality=0, enabled=True, should_stop=False,
-            actual_lat_accel=0.0):
+def make_sm(brake_prob=0.05, gas_prob=0.3, lat_accel=0.0, v_ego=30.0, personality=0, enabled=True, should_stop=False):
   meta = SimpleNamespace(disengagePredictions=SimpleNamespace(brakePressProbs=[0.0, brake_prob, 0.0, 0.0, 0.0, 0.0],
                                                               gasPressProbs=[0.0, gas_prob, 0.0, 0.0, 0.0, 0.0]))
   action = SimpleNamespace(shouldStop=should_stop, desiredCurvature=lat_accel / v_ego ** 2)
   return {'modelV2': SimpleNamespace(meta=meta, action=action), 'carState': SimpleNamespace(vEgo=v_ego),
-          'controlsState': SimpleNamespace(curvature=actual_lat_accel / v_ego ** 2),
           'selfdriveState': SimpleNamespace(enabled=enabled, personality=personality)}
 
 
@@ -46,14 +44,9 @@ class TestAccelBoostSP(OpenpilotTestCase):
   def test_should_stop(self):
     assert settle(make_sm(gas_prob=0.9, should_stop=True)) == 0.0
 
-  @parameterized.expand([(0.8, 1.0), (1.15, 0.5), (1.5, 0.0), (-1.15, 0.5)])
+  @parameterized.expand([(1.5, 1.0), (2.0, 0.5), (2.5, 0.0), (-2.0, 0.5)])
   def test_curve_fade(self, lat_accel, scale):
     assert abs(settle(make_sm(lat_accel=lat_accel)) - scale * ACCEL_BOOST_MAX[0]) < 1e-6
-
-  @parameterized.expand([(1.15, 0.5), (1.5, 0.0), (-1.5, 0.0)])
-  def test_curve_fade_actual_curvature(self, actual_lat_accel, scale):
-    # model already unwound desiredCurvature, wheel still turned
-    assert abs(settle(make_sm(lat_accel=0.0, actual_lat_accel=actual_lat_accel)) - scale * ACCEL_BOOST_MAX[0]) < 1e-6
 
   def test_low_speed(self):
     assert settle(make_sm(v_ego=0.5)) == 0.0

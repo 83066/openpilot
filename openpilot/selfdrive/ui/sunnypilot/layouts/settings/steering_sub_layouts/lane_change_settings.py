@@ -82,8 +82,8 @@ class LaneChangeSettingsLayout(Widget):
                "slower car, when traffic bunches ahead, or near a close side target. It only lowers acceleration and never " +
                "weakens braking. Requires CH CAN Frames.")),
       ("TeslaAutoOvertake", tr_noop("CH CAN Auto Overtake (Trial)"),
-       tr_noop("Above 60 km/h, when a slower lead stays ahead for 3 seconds and 0x239 reports a clear passing lane, send one " +
-               "turn-stalk pulse to change lanes, left first. Blind spots, CH blocks, solid lines, close targets, curves, " +
+       tr_noop("On a confirmed non-controlled-access road, when a slower lead stays ahead for 3 seconds and 0x239 reports a clear passing lane, send one " +
+               "turn-stalk pulse to change lanes. Blind spots, CH blocks, solid lines, close targets, curves, " +
                "navigation and driver input stop it; 15 s cooldown. Requires CH CAN Frames and CH CAN Turn Signals. Off by default.")),
       ("TeslaLanePermissionCheck", tr_noop("Stock Lane Change Availability"),
        tr_noop("Check fresh CH 0x247 and 0x399 before starting a lane change. 0x399 reports left/right availability and lane marking restrictions. "

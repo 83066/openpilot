@@ -189,7 +189,7 @@ def test_settings_switches_reach_adapter():
     with patch.object(ui_state, 'params', params):  # ui_state.params was created before this prefix
       page._update_toggles()
       long_assist, overtake = page._feature_toggles['TeslaChLongAssist'], page._feature_toggles['TeslaAutoOvertake']
-      assert params.get_bool('TeslaChLongAssist') and not params.get_bool('TeslaAutoOvertake')  # defaults: on / off
+      assert not params.get_bool('TeslaChLongAssist') and not params.get_bool('TeslaAutoOvertake')  # both opt-in
       assert long_assist.action_item.enabled and not overtake.action_item.enabled  # overtake also needs CH CAN Turn Signals
       params.put_bool('TeslaChTurnSignal', True, block=True)
       page._update_toggles()

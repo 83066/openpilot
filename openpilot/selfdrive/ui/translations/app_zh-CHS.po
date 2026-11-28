@@ -1723,5 +1723,5 @@ msgstr "使用原厂 0x5D9 前车距离和接近速度，在接近慢车、前�
 msgid "CH CAN Auto Overtake (Trial)"
 msgstr "CH CAN 自动超车（试用）"
 
-msgid "Above 60 km/h, when a slower lead stays ahead for 3 seconds and 0x239 reports a clear passing lane, send one turn-stalk pulse to change lanes, left first. Blind spots, CH blocks, solid lines, close targets, curves, navigation and driver input stop it; 15 s cooldown. Requires CH CAN Frames and CH CAN Turn Signals. Off by default."
-msgstr "车速高于 60 km/h 时，若较慢前车持续 3 秒且 0x239 报告有畅通的超车车道，则发送一次拨杆脉冲变道，优先向左。盲区、CH 阻挡、实线、近距离目标、弯道、导航和驾驶员操作都会阻止超车；冷却 15 秒。需要开启 CH CAN 报文和 CH CAN 转向灯。默认关闭。"
+msgid "On a confirmed non-controlled-access road, when a slower lead stays ahead for 3 seconds and 0x239 reports a clear passing lane, send one turn-stalk pulse to change lanes. Blind spots, CH blocks, solid lines, close targets, curves, navigation and driver input stop it; 15 s cooldown. Requires CH CAN Frames and CH CAN Turn Signals. Off by default."
+msgstr "在已确认的非封闭道路上，若较慢前车持续 3 秒且 0x239 报告有畅通的超车车道，则发送一次拨杆脉冲变道。盲区、CH 阻挡、实线、近距离目标、弯道、导航和驾驶员操作都会阻止超车；冷却 15 秒。需要开启 CH CAN 报文和 CH CAN 转向灯。默认关闭。"

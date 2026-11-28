@@ -28,13 +28,13 @@ CONTEXT_STALE_S = 0.2
 LIGHTING_STALE_NS = 2_000_000_000
 LIGHTING_MESSAGE = "ID3F5VCFRONT_lighting"
 DISPLAY_MESSAGE = "UI_status2"
-CONTEXT_SERVICES = ("selfdriveStateSP", "modelV2", "modelDataV2SP", "navStateSP")
+CONTEXT_SERVICES = ("selfdriveStateSP", "radarState", "modelV2", "modelDataV2SP", "navStateSP")
 # Stock Chassis bus frames a CAN gateway forwards to Panda bus 1. Vehicle-bus frames with the same IDs are
 # shorter (0x24A 1 byte, 0x399 3 bytes) or remapped by the gateway, so only 8-byte frames are CH frames.
 CH_BUS = 1
 CH_DLC = 8
 CH_INTENT_ADDRESS = 0x24A
-CH_ADDRESSES = (CH_INTENT_ADDRESS, 0x247, 0x399, 0x5D9, 0x389, GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS)
+CH_ADDRESSES = (CH_INTENT_ADDRESS, 0x238, 0x247, 0x399, 0x5D9, 0x389, GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS)
 DIRECTION_CODES = {"invalid": 0, "none": 0, "left": 1, "right": 2}
 
 

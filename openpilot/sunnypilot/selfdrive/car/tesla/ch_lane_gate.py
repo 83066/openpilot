@@ -18,7 +18,7 @@ VISUAL_DEBUG_ADDRESS, CAR_LOG_ADDRESS, STATUS2_ADDRESS = 0x24A, 0x5D9, 0x389
 GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS = 0x309, 0x2F8, 0x239
 # Other 0x5D9 muxes are valid frames that are not decoded.
 DIAGNOSTIC_KEYS = (LANE_ADDRESS, VISUAL_DEBUG_ADDRESS, STATUS2_ADDRESS, (CAR_LOG_ADDRESS, 0), (CAR_LOG_ADDRESS, 4),
-                   GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS)
+                   GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS, 0x238)
 NAV_STATE_FRESH_NS = 500_000_000
 GPS_FRESH_NS = 1_500_000_000
 NEAR_SIDE_TARGET_NS = 1_500_000_000
@@ -197,6 +197,9 @@ class TeslaChLaneGate:
   def observe_status(self, address: int, data: bytes, now_ns: int) -> None:
     """Cache an 8-byte bus 1 CH frame; each ID (and 0x5D9 mux) keeps its own timestamp, so other frames never renew it."""
     value = int.from_bytes(data, "little")
+    if address == 0x238 and not valid_tesla_checksum(address, data):
+      self.diagnostics.pop(address, None)
+      return
     if address == LANE_ADDRESS and now_ns >= self.lane_status_ns:
       self.lane_status = (value >> 50) & 0x3F
       self.request_status = (value >> 40) & 0x1F
@@ -314,7 +317,10 @@ class TeslaChLaneGate:
     auto_fresh = _fresh(self.auto_lane_status_ns, now_ns)
     raw_left = (self.auto_lane_value >> 4) & 3 if auto_fresh else None
     raw_right = (self.auto_lane_value >> 6) & 3 if auto_fresh else None
-    gate = SimpleNamespace(chEnabled=self.enabled, laneStatusFresh=self._lane_fresh(now_ns), laneStatus=self.lane_status,
+    road, fresh = self._diagnostic(0x238, now_ns)
+    matched = fresh and bool(road & (1 << 28)) and 1 <= ((road >> 3) & 7) <= 6
+    ordinary_road = not (road & (1 << 37)) if matched else None
+    gate = SimpleNamespace(ordinaryRoad=ordinary_road, chEnabled=self.enabled, laneStatusFresh=self._lane_fresh(now_ns), laneStatus=self.lane_status,
                            requestStatus=self.request_status, autoLaneStatusFresh=auto_fresh,
                            autoLaneStatus=self.auto_lane_status, leftLaneExists=False, rightLaneExists=False, virtualLaneWidth=0.0,
                            virtualLaneViewRange=0, virtualLaneC0=0.0, leftLineUsage=0, rightLineUsage=0, leftFork=0, rightFork=0,

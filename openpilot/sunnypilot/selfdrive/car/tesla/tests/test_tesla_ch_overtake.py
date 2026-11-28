@@ -41,7 +41,7 @@ def mux4_frame(lead_m=0.0, second_m=0.0, left_m=0.0, right_m=0.0, vx=None, src=1
 
 
 def good_gate(**kw):
-  gate = {"chEnabled": True, "carLogMux4Fresh": True, "leadTargetDx": 40.0, "leadTargetVxRel": -5.0, "leadTargetVxRelValid": True,
+  gate = {"chEnabled": True, "ordinaryRoad": True, "carLogMux4Fresh": True, "leadTargetDx": 40.0, "leadTargetVxRel": -5.0, "leadTargetVxRelValid": True,
               "lanesFresh": True, "virtualLaneViewRange": 60, "leftLaneExists": True, "rightLaneExists": True, "leftFork": 0, "rightFork": 0,
               "leftLaneTargetDx": 0.0, "rightLaneTargetDx": 0.0, "laneStatusFresh": True, "laneStatus": 10, "requestStatus": 0,
               "autoLaneStatusFresh": False, "autoLaneStatus": 0, "leftLineUsage": 2, "rightLineUsage": 2,
@@ -50,7 +50,7 @@ def good_gate(**kw):
 
 
 def car_state(**kw):
-  cs = {"canValid": True, "vEgo": 25.0, "vCruise": 110.0, "leftBlinker": False, "rightBlinker": False, "leftBlindspot": False,
+  cs = {"canValid": True, "vEgo": 25.0, "aEgo": 0., "vCruise": 110.0, "leftBlinker": False, "rightBlinker": False, "leftBlindspot": False,
             "rightBlindspot": False, "steeringPressed": False, "gasPressed": False, "brakePressed": False}
   return SimpleNamespace(**{**cs, **kw})
 
@@ -116,6 +116,19 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual(self.run_for(2.0), [])
     self.assertEqual(self.run_for(3.1, BASE + 2_400 * MS)[0][0], BASE + 5_400 * MS)  # a 400 ms gap restarts the dwell
 
+  def test_moving_below_60(self):
+    self.assertEqual(self.run_for(3.1, cs=car_state(vEgo=10.0, vCruise=60.0))[0][1], LEFT)
+
+  def test_accelerating_matched_lead(self):
+    sm = model_sm()
+    sm['radarState'] = SimpleNamespace(leadOne=SimpleNamespace(present=True, dRel=40., vRel=-5., aLeadK=4.))
+    sm.valid['radarState'] = True
+    for step in range(70):
+      now = BASE + step * STEP
+      sm.logMonoTime.update(modelV2=now, radarState=now)
+      self.assertEqual(self.ot.update(car_state(), CC, good_gate(), sm, now, lambda d, t: True, 0, False), 0)
+    self.assertEqual(self.ot.reason, R.NO_SLOW_LEAD)
+
   def test_vetoes_and_reasons(self):
     cases = {
       "pulling away": ({"gate": good_gate(leadTargetVxRel=2.0)}, S.OFF, R.NO_SLOW_LEAD),
@@ -124,7 +137,8 @@ class TestOvertakeStateMachine(TestCase):
       "no lead": ({"gate": good_gate(leadTargetDx=0.0)}, S.OFF, R.NO_SLOW_LEAD),
       "lead near cruise": ({"cs": car_state(vCruise=100.0), "gate": good_gate(leadTargetVxRel=0.0)}, S.OFF, R.NO_SLOW_LEAD),
       "0x5D9 stale": ({"gate": good_gate(carLogMux4Fresh=False)}, S.OFF, R.NO_SLOW_LEAD),
-      "slow ego": ({"cs": car_state(vEgo=15.0, vCruise=80.0)}, S.OFF, R.LOW_SPEED),
+      "stopped": ({"cs": car_state(vEgo=0.0)}, S.OFF, R.LOW_SPEED),
+      "unknown or controlled road": ({"gate": good_gate(ordinaryRoad=False)}, S.BLOCKED, R.NO_PASSING_LANE),
       "at set speed": ({"cs": car_state(vCruise=92.0)}, S.OFF, R.LOW_SPEED),
       "cruise unset": ({"cs": car_state(vCruise=255.0)}, S.OFF, R.LOW_SPEED),
       "curve": ({"sm": model_sm(curvature=-0.003)}, S.BLOCKED, R.HIGH_CURVATURE),
@@ -224,7 +238,8 @@ class TestOvertakePulse(TestCase):
     self.counter += 1
     self.adapter.turn_signals.sm.logMonoTime['modelDataV2SP'] = t  # modelDataV2SP and modelV2 stay fresh
     self.adapter.turn_signals.sm.logMonoTime['modelV2'] = t
-    frames = [lanes_frame(), lane_frame(10), auto_frame(8, blindspot=blindspot), (0x249, stock(self.counter & 15), 1),
+    # Matched ordinary road, map class 2, Tesla additive checksum.
+    frames = [(0x238, bytes.fromhex("100000100000005a"), 1), lanes_frame(), lane_frame(10), auto_frame(8, blindspot=blindspot), (0x249, stock(self.counter & 15), 1),
               (0x311, warning(), 0), *extra]
     if mux4:
       frames.append(mux4_frame(40.0, vx=-5.0))

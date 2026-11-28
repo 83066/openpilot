@@ -49,7 +49,7 @@ def run(suspend_ns: int):
     assert not params.get_bool("TeslaChCan") and not params.get_bool("TeslaChTurnSignal"), "both switches default off"
     params.put_bool("TeslaChCan", True, block=True)
     params.put_bool("TeslaChTurnSignal", True, block=True)
-    assert params.get("TeslaAutoOvertake", return_default=True) is False and params.get("TeslaChLongAssist", return_default=True), \
+    assert params.get("TeslaAutoOvertake", return_default=True) is False and not params.get("TeslaChLongAssist", return_default=True), \
       "defaults: overtake off, assist on"
     params.put_bool("TeslaAutoOvertake", True, block=True)
     cp, cp_sp = car_params(params)

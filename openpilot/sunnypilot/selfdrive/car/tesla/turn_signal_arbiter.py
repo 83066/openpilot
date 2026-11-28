@@ -101,7 +101,7 @@ class TurnSignalArbiter:
     raw_clear = gate is not None and (gate.blindSpotClearLeft if left else gate.blindSpotClearRight)
     if (not self.auto_overtake.enabled or not (car_control.enabled and car_control.latActive and cs.canValid) or
         driver_input(cs) or (cs.rightBlinker if left else cs.leftBlinker) or (cs.leftBlindspot if left else cs.rightBlindspot) or
-        not raw_clear or not ch_available(self.overtake_turn, now_ns) or not self.stalk.warning_fresh(now_ns) or
+        not raw_clear or not gate.ordinaryRoad or not ch_available(self.overtake_turn, now_ns) or not self.stalk.warning_fresh(now_ns) or
         self._status_conflict(self.overtake_turn) or nav_active or ch_conflict):
       self._cancel_overtake()
       return []
@@ -114,7 +114,8 @@ class TurnSignalArbiter:
     sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
     allowed = car_control.enabled and car_control.latActive and not driver_input(cs)
     # An explicit fresh CH block on the requested side holds the 0x24A request; its fresh intent still forbids opposite navigation.
-    ch_sends = self.ch.update(cs, allowed, now_ns,
+    stock_signal = not self.auto_overtake.enabled or (gate is not None and gate.ordinaryRoad is False)
+    ch_sends = self.ch.update(cs, allowed and stock_signal, now_ns,
                               lambda name: ch_available(LEFT if name == "left" else RIGHT, now_ns))
     # CH wins while it signals. A fresh but blocked CH request only blocks navigation in the opposite direction.
     if ch_sends or self.ch.pulse != "none":

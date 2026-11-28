@@ -54,7 +54,7 @@ GPS HUD 从 bus 1 的 8 字节 `0x309` 读取经纬度和水平精度，从 `0x2
   不需要开 Developer UI。运行中切换约 1 秒内生效；关闭时立即清空缓存的 CH 状态。
 - `TeslaChTurnSignal`（CH CAN 转向灯，默认关，依赖 `TeslaChCan`）：允许 `0x24A` 触发 `0x249` 拨杆脉冲。
   它在指纹识别时写入 `CarParamsSP.flags` 的 `CH_TURN_SIGNAL` 和 Panda `safetyParam` 的 `CH_TURN_SIGNAL = 4096`，下次驾驶生效。
-- `TeslaChLongAssist`（CH CAN 平顺跟车（0x5D9），默认开，运行时依赖 `TeslaChCan`）：见「0x5D9 平顺跟车」。每秒读取一次参数。
+- `TeslaChLongAssist`（CH CAN 平顺跟车（0x5D9），默认关，运行时依赖 `TeslaChCan`）：见「0x5D9 平顺跟车」。每秒读取一次参数。
 - `TeslaAutoOvertake`（CH CAN 自动超车（试用），默认关，依赖 `TeslaChCan` 和 `TeslaChTurnSignal`）：见「自动超车」。
   卡线程在下一次 CAN / 控制 / 发布入口应用参数快照，不与 params 线程竞争。只有本次驾驶的 `CarParamsSP` 带 `CH_TURN_SIGNAL` 时才真正启用。
 - `XlinkCompanionToken`（字符串，默认空）：xlink 伴随服务的可选 token，见「CH GPS 转发到 xlink」。环境变量 `XLINK_COMPANION_TOKEN` 优先。
@@ -182,12 +182,12 @@ CH GPS: 等待报文
 `TurnSignalArbiter` 拥有 `0x249`，优先级 `0x24A` > 导航 > 自动超车。条件全部满足并**连续保持 3 s**（同一方向，评估间隔不超过 250 ms）才发一次拨杆脉冲：
 
 - 开关开、`chEnabled`、C3 enabled 且 latActive、`canValid`，没有转向/油门/刹车、没有转向灯，`modelV2.meta.laneChangeState == off`。
-- `vEgo ≥ 60 km/h`，`0 < vCruise ≤ V_CRUISE_MAX` 且 `vCruise - vEgo ≥ 2.5 m/s`。
+- 新鲜、校验通过的 0x238 表示道路匹配且非受控通行，前车与本车均在移动，`0 < vCruise ≤ V_CRUISE_MAX` 且 `vCruise - vEgo ≥ 2.5 m/s`。
 - 慢前车：`0x5D9 mux 4` 新鲜，`0 < leadTargetDx ≤ 55 m`，VxRel 必须有效且 `≤ +1.0 m/s`（不超远离或速度未知的车），`vCruise - (vEgo + VxRel) ≥ 3 m/s`。
 - 曲率 `|modelV2.action.desiredCurvature| < 0.0025`；没有导航变道请求 / 导航打灯 / 导航占用转向灯，没有新鲜的 `0x24A` 左右意图或待发请求。
 - 输入都是有限值，`modelV2` 有效且 200 ms 内新鲜，曲率有限。
 - 新鲜的 `0x247` 或 `0x399` 至少有一个（两者都过期时无法判断实线和 CH 阻挡，不超车）。
-- 目标车道（先左后右）：`lanesFresh` 且 `virtualLaneViewRange ≥ 25 m`；`0x239` 报告该侧车道存在、该侧线使用状态是
+- 目标车道（两侧都有可比较的目标距离时选择较远侧，其余同等条件优先左侧）：`lanesFresh` 且 `virtualLaneViewRange ≥ 25 m`；`0x239` 报告该侧车道存在、该侧线使用状态是
   1（AVAILABLE）或 2（FUSED，不接受 0 REJECTED_UNAVAILABLE 和 3 BLACKLISTED）且分叉不是 2；该侧盲区必须**明确无车**：新鲜 `0x399`
   的原始 `blindSpotRear{Left,Right}`（位 4–5 / 6–7）为 0，且 CarState 的盲区等级不是 1/2、`*Blindspot` 为 False。原始值 3（SNA）
   不算无车；CarState 的等级把 3 折算成 0，所以它只能否决、不能证明无车；

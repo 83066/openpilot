@@ -43,6 +43,7 @@ from openpilot.selfdrive.modeld.modeld import (ChestnutGpuState, get_action_from
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
+from openpilot.sunnypilot.modeld_v2.ch_big_gate import ChBigGate
 from openpilot.sunnypilot.modeld_v2.big_model import (SourceBlender, BigReplyLatch,
                                                       ms_since_eof, nanos_since_boot, select_frame)
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
@@ -392,6 +393,7 @@ def main(demo=False):
   RELC = RoadEdgeLaneChangeController(minimum_speed=0.) if CP.brand == "tesla" else RoadEdgeLaneChangeController()
   blendful = Blendful()
   blendful_enabled = False
+  ch_gate = ChBigGate()
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -531,16 +533,6 @@ def main(demo=False):
       else:
         left_ch_blocked = sp_fresh and not sp_state.laneChangeLeftAllowed
         right_ch_blocked = sp_fresh and not sp_state.laneChangeRightAllowed
-      def reject_ch_blocked_big(big_out: dict[str, np.ndarray]) -> bool:
-        if not (left_ch_blocked or right_ch_blocked):
-          return False
-        if (left_ch_blocked and cs.leftBlinker) or (right_ch_blocked and cs.rightBlinker):
-          return True
-        nav_active = bool(latch.navigation_flags(meta_main.timestamp_eof) & 8) if latch is not None else False
-        if not nav_active:
-          return False
-        left_p, right_p = intent_probs(big_out)
-        return (left_ch_blocked and max(left_p) > 0.6) or (right_ch_blocked and max(right_p) > 0.6)
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
       gate = sp_state.teslaLaneGate if sp_fresh else None
       ch_obstacle_avoid = bool(gate is not None and gate.chEnabled and
@@ -548,9 +540,9 @@ def main(demo=False):
                                 (gate.status2Fresh and abs(gate.ppOffsetDesiredM) >= 0.15)))
       # Blendful (SP #2073) is stateful: one update per frame, on the source that drives the action (phone once w >= 0.5).
       # Yield while phone navigation is active or Tesla CH reports an active side-obstacle offset so lane-centering does not fight avoidance.
+      # ch_gate.nav_active is read before a CH rejection clears the latch, so a rejected navigation frame still yields.
       def blendful_for(output):
-        nav_active = bool(latch.navigation_flags(meta_main.timestamp_eof) & 8) if latch is not None else False
-        return (partial(blendful.update, output, v_ego, blendful_active and not nav_active,
+        return (partial(blendful.update, output, v_ego, blendful_active and not ch_gate.nav_active,
                         enabled=blendful_enabled, obstacle_avoid=ch_obstacle_avoid)
                 if (blender.w >= .5) != (output is model_output) else None)
       frame = select_frame(
@@ -560,7 +552,12 @@ def main(demo=False):
         action_for=lambda output, lat_t, long_t: (
           model.get_action_from_model(output, prev_action, lat_t, long_t, v_ego, blendful_for(output)) if output is model_output else
           stock_action_from_model(output, prev_action, *phone_action_t, v_ego, blendful_for(output))),
-        action_t=(lat_action_t, long_action_t), reject_big=reject_ch_blocked_big)
+        action_t=(lat_action_t, long_action_t),
+        # Above the turn band outside a lane change, the veto depends on the CH block category (with hysteresis).
+        reject_big=ch_gate.frame(
+          (left_ch_blocked, right_ch_blocked), (cs.leftBlinker, cs.rightBlinker),
+          lambda: bool(latch.navigation_flags(meta_main.timestamp_eof) & 8) if latch is not None else False,
+          sp_state.teslaLaneGate if sp_fresh and not (in_turn_band or in_lane_change) else None))
       model_output = frame.model_output
       action = log.ModelDataV2.Action(desiredCurvature=float(frame.desired_curvature),
                                       desiredAcceleration=float(frame.desired_acceleration), shouldStop=bool(frame.should_stop))

@@ -264,3 +264,32 @@ def test_desire_outputs_signal():
   assert taps(pred=desire_pred + 3 * 8 + 3) == 0  # fourth row is outside the horizon
   assert taps() == 0
   assert taps(blinker=833) == LEFT
+
+
+def test_category_probs_split_desire_classes():
+  import numpy as np
+  from openpilot.sunnypilot.modeld_v2.big_model import BIG_OUTPUT_LEN, parse_big_outputs
+  from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import category_probs, intent_probs
+
+  def probs(index):
+    raw = np.zeros(BIG_OUTPUT_LEN, dtype=np.float32)
+    raw[800:855] = -8.  # no blinker
+    raw[855:887] = -8.  # desire_pred quiet unless hot
+    raw[index] = 8.
+    output = parse_big_outputs(raw)
+    result = category_probs(output)
+    for got, want in zip(result['all'], intent_probs(output), strict=True):
+      assert np.allclose(got, want)  # 'all' is exactly intent_probs
+    return {kind: tuple(max(side) > .6 for side in sides) for kind, sides in result.items()}
+
+  desire_state, desire_pred = 2054, 855
+  for cls, lane_change, keep, everything in ((1, (False, False), (False, False), (True, False)),
+                                             (2, (False, False), (False, False), (False, True)),
+                                             (3, (True, False), (False, False), (True, False)),
+                                             (4, (False, True), (False, False), (False, True)),
+                                             (5, (False, False), (True, False), (True, False)),
+                                             (6, (False, False), (False, True), (False, True))):
+    for index in (desire_state + cls, desire_pred + cls, desire_pred + 8 + cls):
+      assert probs(index) == {'lane_change': lane_change, 'keep': keep, 'all': everything}, (cls, index)
+    assert probs(desire_pred + 2 * 8 + cls)['lane_change'] == (False, False)  # third row is outside the horizon
+  assert probs(833)['all'] == (True, False) and probs(833)['lane_change'] == (False, False)  # meta blinker: 'all' only

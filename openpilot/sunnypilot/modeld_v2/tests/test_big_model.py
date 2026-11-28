@@ -3,13 +3,14 @@ import inspect
 # 跑法：pytest openpilot/selfdrive/modeld/tests/test_big_model.py
 import threading
 import time
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from openpilot.sunnypilot.modeld_v2.big_model import (BIG_OUTPUT_SLICES, parse_big_outputs,
+from openpilot.sunnypilot.modeld_v2.big_model import (BIG_OUTPUT_LEN, BIG_OUTPUT_SLICES, parse_big_outputs,
                                                   SourceBlender, BigReplyLatch, nanos_since_boot, select_frame)
 
 
@@ -421,3 +422,154 @@ def test_big_reply_latch_skips_replies_after_phone_sequence_reset():
   assert reply(6)[2] == 'big'
   assert reply(7, REPLY_FLAG_SEQ_RESET)[2] == 'warmup'            # 断链恢复再开新序列，重新计数
   assert [reply(i)[2] for i in (8, 9, 10)] == ['warmup', 'warmup', 'big']
+
+
+def _big_raw(state=None, pred_logit=0., blinker=None):
+  """Raw phone REPLY: desire_state class -> probability (8-class softmax, other logits 0), desire_pred logits all
+  pred_logit (0 -> 0.125 per class), meta blinkers off unless blinker = 833 (left) / 834 (right)."""
+  raw = np.full(BIG_OUTPUT_LEN, 0.01, dtype=np.float32)
+  raw[800:855] = -8.
+  raw[855:887] = pred_logit
+  raw[2054:2062] = 0.
+  for cls, p in (state or {}).items():
+    raw[2054 + cls] = np.log(7 * p / (1 - p))
+  if blinker is not None:
+    raw[blinker] = 8.
+  return raw
+
+
+def _ch_state(lane=10, request=0, auto=0):
+  """carStateSP from the real TeslaChLaneGate with fresh 0x247 / 0x399."""
+  import openpilot.cereal.messaging as messaging
+  from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import TeslaChLaneGate
+  gate = TeslaChLaneGate({})
+  gate.lane_status, gate.request_status, gate.auto_lane_status = lane, request, auto
+  gate.lane_status_ns = gate.auto_lane_status_ns = 1_000_000_000
+  state = messaging.new_message('carStateSP').carStateSP
+  gate.publish(state, 1_000_000_001)
+  return state
+
+
+class _ChFrames:
+  """modeld's per-frame CH wiring around the real BigReplyLatch -> select_frame -> SourceBlender -> Blendful."""
+
+  def __init__(self, monkeypatch):
+    from openpilot.sunnypilot.modeld_v2.blendful import Blendful
+    from openpilot.sunnypilot.modeld_v2.ch_big_gate import ChBigGate
+    monkeypatch.setattr(threading.Thread, 'start', lambda self: None)
+    self.latch = BigReplyLatch(_FakeSM)
+    self.blender = SourceBlender(fade_frames=1)
+    self.ch_gate = ChBigGate()
+    self.blendful = Blendful()
+    self.blendful_active = []
+    update = self.blendful.update
+
+    def recording_update(output, v_ego, active, k, **kw):
+      self.blendful_active.append(active)
+      return update(output, v_ego, active, k, **kw)
+    self.blendful.update = recording_update
+    self.small = parse_big_outputs(_big_raw())
+    self.t_eof = nanos_since_boot() - 5_000_000_000
+
+  def step(self, state, raw=None, flags=12, blinkers=(False, False), classify=True):
+    self.t_eof += 50_000_000
+    if raw is not None:
+      # parse_big_outputs normalizes in place; BigReplyLatch builds a fresh array per reply, so copy shared cases
+      self.latch._on_reply(self.t_eof, raw.copy(), self.t_eof + 12_000_000, flags=flags)
+    blocked = (not state.laneChangeLeftAllowed, not state.laneChangeRightAllowed)
+    reject = self.ch_gate.frame(blocked, blinkers, lambda: bool(self.latch.navigation_flags(self.t_eof) & 8),
+                                state.teslaLaneGate if classify else None)
+
+    def blendful_for(output):
+      return (partial(self.blendful.update, output, 20., not self.ch_gate.nav_active, enabled=True, obstacle_avoid=False)
+              if (self.blender.w >= .5) != (output is self.small) else None)
+
+    def action_for(output, lat_t, long_t):
+      fn = blendful_for(output)
+      return SimpleNamespace(desiredCurvature=fn(0.) if fn else 0., desiredAcceleration=0., shouldStop=False)
+
+    self.blendful_active.clear()
+    frame = select_frame(self.small, latch=self.latch, enabled=True, run_count=10, timestamp_eof=self.t_eof,
+                         deadline_after_eof_ms=70., warmup_frames=4, current_time_ns=nanos_since_boot,
+                         blender=self.blender, action_for=action_for, action_t=(0., 0.), reject_big=reject)
+    assert len(self.blendful_active) == 1  # Blendful is stateful: exactly one update per frame
+    return frame.source, self.blendful_active[0]
+
+
+def test_ch_big_gate_rejects_by_block_category(monkeypatch):
+  # Right side blocked by each CH category; probabilities: lane change 4, keep 6, turn 2, meta right blinker.
+  obstacle, solid, no_lane, slow = _ch_state(lane=30), _ch_state(auto=27), _ch_state(lane=8), _ch_state(request=21)
+  from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import lane_change_block_category
+  assert [lane_change_block_category(s.teslaLaneGate, "Right") for s in (obstacle, solid, no_lane, slow)] == \
+         ["obstacle", "solid_line", "no_lane", "slow_target"]
+  assert all(s.laneChangeLeftAllowed and not s.laneChangeRightAllowed for s in (obstacle, solid, no_lane, slow))
+  lane_change, keep, turn, blinker = _big_raw({4: .9}), _big_raw({6: .9}), _big_raw({2: .9}), _big_raw(blinker=834)
+  cases = (  # (state, raw, nav flags, right blinker, rejected)
+    (obstacle, lane_change, 12, False, True), (obstacle, keep, 12, False, True), (obstacle, turn, 12, False, True),
+    (obstacle, blinker, 12, False, True), (obstacle, _big_raw(), 0, True, True),
+    (obstacle, lane_change, 0, False, False), (solid, lane_change, 12, False, True), (solid, keep, 12, False, True),
+    (solid, turn, 12, False, False), (solid, blinker, 12, False, False), (solid, _big_raw(), 12, True, False),
+    (solid, lane_change, 0, False, False), (no_lane, lane_change, 12, False, True), (no_lane, keep, 12, False, False),
+    (no_lane, turn, 12, False, False), (no_lane, blinker, 12, False, False), (no_lane, _big_raw(), 12, True, False),
+    (no_lane, lane_change, 0, True, False), (slow, lane_change, 12, False, True), (slow, keep, 12, False, False),
+    (slow, turn, 12, True, False),
+  )
+  for state, raw, flags, right_blinker, rejected in cases:
+    frames = _ChFrames(monkeypatch)
+    source, _ = frames.step(state, raw, flags, (False, right_blinker))
+    assert source == ('off' if rejected else 'big'), (state.teslaLaneGate.laneStatus, state.teslaLaneGate.autoLaneStatus,
+                                                      state.teslaLaneGate.requestStatus, flags, right_blinker)
+  # The unblocked left side never rejects, whatever the model wants there.
+  frames = _ChFrames(monkeypatch)
+  assert frames.step(no_lane, _big_raw({3: .9}), 12, (True, False))[0] == 'big'
+
+
+def test_ch_big_gate_turn_band_and_lane_change_veto_is_unchanged(monkeypatch):
+  # Unclassified (turn band / lane change in progress): any blocked-side intent or same-side blinker rejects at > 0.6.
+  state = _ch_state(lane=8)
+  for raw, flags, blinkers, rejected in ((_big_raw({2: .9}), 12, (False, False), True), (_big_raw(), 0, (False, True), True),
+                                         (_big_raw({6: .9}), 12, (False, False), True), (_big_raw({4: .4}), 12, (False, False), False),
+                                         (_big_raw({2: .9}), 0, (False, False), False)):
+    frames = _ChFrames(monkeypatch)
+    assert frames.step(state, raw, flags, blinkers, classify=False)[0] == ('off' if rejected else 'big')
+
+
+def test_ch_big_gate_hysteresis_and_resets(monkeypatch):
+  no_lanes, clear = _ch_state(lane=3), _ch_state(lane=10)
+  assert not (no_lanes.laneChangeLeftAllowed or no_lanes.laneChangeRightAllowed)
+  frames = _ChFrames(monkeypatch)
+  sources = [frames.step(no_lanes, _big_raw({4: p}))[0] for p in (.5, .7, .5, .41, .39, .5)]
+  assert sources == ['big', 'off', 'off', 'off', 'big', 'big']  # enter above 0.6, release only below 0.4
+
+  def latched(frames):
+    assert frames.step(no_lanes, _big_raw({4: .7}))[0] == 'off'
+
+  for reset in ("unblocked", "nav_inactive", "no_reply"):
+    frames = _ChFrames(monkeypatch)
+    latched(frames)
+    if reset == "unblocked":
+      assert frames.step(clear, _big_raw({4: .5}))[0] == 'big'
+    elif reset == "nav_inactive":
+      assert frames.step(no_lanes, _big_raw({4: .5}), flags=0)[0] == 'big'
+    else:
+      assert frames.step(no_lanes)[0] == 'timeout'  # no big output to evaluate
+    assert frames.step(no_lanes, _big_raw({4: .5}))[0] == 'big', reset  # the latch was reset
+
+
+def test_ch_big_gate_keeps_blendful_yielded_on_rejected_navigation_frames(monkeypatch):
+  # Junction approach with phone navigation active: a CH-rejected big frame must not turn Blendful back on.
+  no_lanes = _ch_state(lane=3)
+  frames = _ChFrames(monkeypatch)
+  assert frames.step(no_lanes, _big_raw({2: .9})) == ('big', False)  # turn intent under NO_LANES: accepted, yielded
+  assert frames.step(no_lanes, _big_raw({4: .9})) == ('off', False)  # rejected: nav is still active, still yielded
+  assert frames.latch.navigation_flags(frames.t_eof) == 0  # the rejection cleared the latch's flags
+  assert frames.step(no_lanes, _big_raw({2: .9}), flags=0) == ('big', True)  # navigation over: Blendful may center
+  assert frames.step(no_lanes) == ('timeout', True)
+
+
+def test_modeld_ch_big_gate_wiring_source():
+  from pathlib import Path
+  src = (Path(__file__).parents[1] / "modeld.py").read_text()
+  assert "reject_big=ch_gate.frame(" in src
+  assert "blendful_active and not ch_gate.nav_active" in src
+  assert "latch.navigation_flags(meta_main.timestamp_eof) & 8) if latch is not None else False" in src

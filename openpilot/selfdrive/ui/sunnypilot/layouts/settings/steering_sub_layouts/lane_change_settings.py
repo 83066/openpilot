@@ -72,15 +72,14 @@ class LaneChangeSettingsLayout(Widget):
     for key, title, description in (
       ("TeslaChCan", tr_noop("CH CAN Frames (Bus 1)"),
        tr_noop("Use stock Chassis CAN frames that a CAN gateway forwards to Panda bus 1: 0x24A turn intent, 0x247 lane " +
-               "change availability and 0x399 obstacles. Only 8-byte frames on bus 1 are used; other lengths and buses are " +
+               "change availability and 0x399 lane change status. Only 8-byte frames on bus 1 are used; other lengths and buses are " +
                "ignored. Shows CH CAN debug info on the driving screen.")),
       ("TeslaChTurnSignal", tr_noop("CH CAN Turn Signals"),
        tr_noop("When 0x24A requests a lane change, send one turn-stalk pulse (0x249) while sunnypilot is engaged. " +
                "Requires CH CAN Frames. Takes effect on the next drive.")),
       ("TeslaLanePermissionCheck", tr_noop("Stock Lane Change Availability"),
-       tr_noop("Check CH 0x247 before starting a lane change. 8 allows left, 9 allows right, and 10 allows both. This check blocks "
-               "only on fresh blocking states. It skips missing or stale data and states 0, 2 (speed), 3 (lane markings), and 4. "
-               "Turn off to skip this check.")),
+       tr_noop("Check fresh CH 0x247 and 0x399 before starting a lane change. 0x399 reports left/right availability and lane marking restrictions. "
+               "0x247 states 29 and 30 block only the reported side.")),
       ("TeslaLaneRequestCheck", tr_noop("0x247 Slow Vehicle Check"),
        tr_noop("Left 20 / right 21. On by default. When off, this check does not block the start or trigger a recheck, but the reason "
                "is shown as skipped. Takes about one second. Change while parked.")),

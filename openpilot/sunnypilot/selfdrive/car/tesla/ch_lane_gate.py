@@ -42,6 +42,10 @@ LANE_STATE_REASONS = {
 }
 LANE_STATE_IGNORED_SPEED_AND_LINES = (2, 3)
 LANE_STATE_NOT_BLOCKING = (0, 4, *LANE_STATE_IGNORED_SPEED_AND_LINES)  # feature off / AP inactive / speed / lane lines: never block
+AUTO_LANE_PERMISSION_REASONS = {6: LANE_STATE_REASONS[8], 7: LANE_STATE_REASONS[9],
+                                21: "Solid lane line restricts lane change",
+                                26: "Left lane marking type blocks lane change", 27: "Right lane marking type blocks lane change"}
+AUTO_LANE_PERMISSION_BLOCKS = {"Left": (7, 21, 26), "Right": (6, 21, 27)}
 OBSTACLE_REASONS = {11: "Waiting for left-side obstacle to clear", 12: "Waiting for right-side obstacle to clear",
                     13: "Waiting for left-front obstacle to clear", 14: "Waiting for right-front obstacle to clear",
                     15: "Aborted: left-side obstacle present", 16: "Aborted: right-side obstacle present",
@@ -57,9 +61,9 @@ REQUEST_REASONS = {20: "Left target vehicle too slow", 21: "Right target vehicle
                    12: "Right ultrasound blocked", 13: "Right blind-spot camera blocked", 15: "Right ultrasound and camera blocked"}
 REQUEST_CHECKS = {code: "TeslaLaneRequestCheck" if code in (20, 21) else "TeslaLaneSideCheck" for code in REQUEST_REASONS}
 
-# side: (0x247 available/in-progress states, 0x247 request statuses, 0x399 obstacle states, 0x247 junction-turn obstruction states)
-SIDES = {"Left": ((8, 10, 27), (20, 7, 8, 10), (11, 13, 15, 22, 23), (14, 29, 36)),
-         "Right": ((9, 10, 28), (21, 12, 13, 15), (12, 14, 16, 24, 25), (14, 30, 36))}
+# side: (0x247 states that do not veto this side, 0x247 request statuses, 0x399 obstacles, 0x247 junction-turn obstructions)
+SIDES = {"Left": ((8, 10, 27, 30), (20, 7, 8, 10), (11, 13, 15, 22, 23), (14, 29, 36)),
+         "Right": ((9, 10, 28, 29), (21, 12, 13, 15), (12, 14, 16, 24, 25), (14, 30, 36))}
 FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data received",
                  "nav": "Navigation lane change: 0x247 has not confirmed availability"}
 
@@ -86,11 +90,14 @@ def _side_codes(gate, side: str) -> tuple[list, list]:
   """(blocking, ignored) reason codes in display order. Codes are tuples, so 100 Hz callers build no text."""
   available, requests, obstacles, _ = SIDES[side]
   mask = gate.disabledChecksMask
+  check_permission = not (mask & CHECK_BITS["TeslaLanePermissionCheck"])
   blocks, ignored = [], []
   if gate.laneStatusFresh and gate.requestStatus in requests:
     (ignored if mask & CHECK_BITS[REQUEST_CHECKS[gate.requestStatus]] else blocks).append(("request", gate.requestStatus))
   if gate.autoLaneStatusFresh and gate.autoLaneStatus in obstacles:
     (ignored if mask & CHECK_BITS[OBSTACLE_CHECKS[gate.autoLaneStatus]] else blocks).append(("auto", gate.autoLaneStatus))
+  if gate.autoLaneStatusFresh and gate.autoLaneStatus in AUTO_LANE_PERMISSION_BLOCKS[side]:
+    (blocks if check_permission else ignored).append(("auto_permission", gate.autoLaneStatus))
   near_target = gate.nearSideTargetLeft if side == "Left" else gate.nearSideTargetRight
   if near_target:
     (ignored if mask & CHECK_BITS["TeslaLaneNearSideCheck"] else blocks).append(("near_side",))
@@ -99,7 +106,7 @@ def _side_codes(gate, side: str) -> tuple[list, list]:
     ignored.insert(0, ("stale",) if gate.laneStatusSeen else ("missing",))
   elif gate.laneStatus not in available:
     explicit = gate.laneStatus not in LANE_STATE_NOT_BLOCKING
-    (blocks if explicit and not mask & CHECK_BITS["TeslaLanePermissionCheck"] else ignored).insert(0, ("availability", gate.laneStatus))
+    (blocks if explicit and check_permission else ignored).insert(0, ("availability", gate.laneStatus))
   return blocks, ignored
 
 
@@ -109,6 +116,8 @@ def _reason_text(code, side: str, tr) -> str:
     return f"{tr('0x247 request status')}={code[1]}: {tr(REQUEST_REASONS[code[1]])}"
   if kind == "auto":
     return f"{tr('0x399 lane change status')}={code[1]}: {tr(OBSTACLE_REASONS[code[1]])}"
+  if kind == "auto_permission":
+    return f"{tr('0x399 lane change status')}={code[1]}: {tr(AUTO_LANE_PERMISSION_REASONS[code[1]])}"
   if kind == "availability":
     return f"{tr('0x247 availability')}={code[1]}: {tr(LANE_STATE_REASONS.get(code[1], 'Undefined state'))}"
   if kind == "near_side":

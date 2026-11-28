@@ -1144,8 +1144,20 @@ msgid "Changing lanes right"
 msgstr "正在右變道"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
-msgid "Check CH 0x247 before starting a lane change. 8 allows left, 9 allows right, and 10 allows both. Other states or stale data block the start. Turn off to skip this check."
-msgstr "開啓：啓動變道前讀取 CH 0x247，8 允許左側、9 允許右側、10 允許雙側。其他狀態或數據過期不允許啓動；關閉：跳過此項。"
+msgid "Check fresh CH 0x247 and 0x399 before starting a lane change. 0x399 reports left/right availability and lane marking restrictions. 0x247 states 29 and 30 block only the reported side."
+msgstr "開始變道前檢查最新的 CH 0x247 和 0x399。0x399 回報左右變道可用狀態和車道線限制。0x247 的 29 和 30 只阻止對應側。"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Solid lane line restricts lane change"
+msgstr "實線限制變道"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Left lane marking type blocks lane change"
+msgstr "左側車道線類型限制變道"
+
+#: openpilot/sunnypilot/selfdrive/car/tesla/ch_lane_gate.py
+msgid "Right lane marking type blocks lane change"
+msgstr "右側車道線類型限制變道"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bms.py
 msgid "Diagnostics"
@@ -1592,8 +1604,8 @@ msgid "CH CAN Frames (Bus 1)"
 msgstr "CH CAN 報文（Bus 1）"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
-msgid "Use stock Chassis CAN frames that a CAN gateway forwards to Panda bus 1: 0x24A turn intent, 0x247 lane change availability and 0x399 obstacles. Only 8-byte frames on bus 1 are used; other lengths and buses are ignored. Shows CH CAN debug info on the driving screen."
-msgstr "使用 CAN 閘道轉發到 Panda bus 1 的原車底盤 CAN 報文：0x24A 轉向意圖、0x247 變道可用、0x399 障礙。僅使用 bus 1 上 8 位元組的幀，其他長度或匯流排一律忽略。開啓後駕駛畫面顯示 CH CAN 除錯資訊。"
+msgid "Use stock Chassis CAN frames that a CAN gateway forwards to Panda bus 1: 0x24A turn intent, 0x247 lane change availability and 0x399 lane change status. Only 8-byte frames on bus 1 are used; other lengths and buses are ignored. Shows CH CAN debug info on the driving screen."
+msgstr "使用 CAN 閘道轉發到 Panda bus 1 的原車底盤 CAN 報文：0x24A 轉向意圖、0x247 變道可用、0x399 變道狀態。僅使用 bus 1 上 8 位元組的幀，其他長度或匯流排一律忽略。開啓後駕駛畫面顯示 CH CAN 除錯資訊。"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
 msgid "CH CAN Turn Signals"

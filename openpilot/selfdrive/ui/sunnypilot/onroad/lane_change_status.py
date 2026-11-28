@@ -2,8 +2,9 @@
 import pyray as rl
 
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CHECK_BITS, LANE_STATE_REASONS, OBSTACLE_CHECKS, OBSTACLE_REASONS,
-                                                                 REQUEST_CHECKS, REQUEST_REASONS, describe_lane_gate, disabled_check_keys)
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (AUTO_LANE_PERMISSION_REASONS, CHECK_BITS, LANE_STATE_REASONS,
+                                                                 OBSTACLE_CHECKS, OBSTACLE_REASONS, REQUEST_CHECKS, REQUEST_REASONS,
+                                                                 describe_lane_gate, disabled_check_keys)
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.wrap_text import wrap_text
@@ -36,12 +37,13 @@ def _lane_gate(state):
 
 TURN_INTENTS = {0: "No lane change requested", 1: "Left lane change requested", 2: "Right lane change requested"}
 AUTO_LANE_REASONS = {
-  **OBSTACLE_REASONS,
+  **OBSTACLE_REASONS, **AUTO_LANE_PERMISSION_REASONS,
   0: LANE_STATE_REASONS[0], 1: LANE_STATE_REASONS[3], 2: LANE_STATE_REASONS[6],
-  5: LANE_STATE_REASONS[2], 6: LANE_STATE_REASONS[8], 7: LANE_STATE_REASONS[9], 8: LANE_STATE_REASONS[10],
+  5: LANE_STATE_REASONS[2], 8: LANE_STATE_REASONS[10],
   9: LANE_STATE_REASONS[27], 10: LANE_STATE_REASONS[28], 19: LANE_STATE_REASONS[12],
   20: "Canceled: other reason", 29: LANE_STATE_REASONS[13], 31: "No data",
 }
+AUTO_LANE_CHECKS = OBSTACLE_CHECKS | dict.fromkeys(AUTO_LANE_PERMISSION_REASONS, "TeslaLanePermissionCheck")
 
 
 def ch_debug_lines(gate):
@@ -61,7 +63,7 @@ def ch_debug_lines(gate):
     lane = status(True, gate.requestStatus, REQUEST_REASONS, REQUEST_CHECKS)
   else:
     lane = status(gate.laneStatusFresh, gate.laneStatus, LANE_STATE_REASONS, {})
-  obstacle = status(gate.autoLaneStatusFresh, gate.autoLaneStatus, AUTO_LANE_REASONS, OBSTACLE_CHECKS)
+  auto_lane = status(gate.autoLaneStatusFresh, gate.autoLaneStatus, AUTO_LANE_REASONS, AUTO_LANE_CHECKS)
 
   targets = []
   if gate.carLogMux4Fresh:
@@ -74,7 +76,7 @@ def ch_debug_lines(gate):
           detail += f" · {tr(action)}"
         targets.append(detail)
 
-  lines = [f"0x24A: {direction}", f"0x247: {lane}", f"0x399: {obstacle}",
+  lines = [f"0x24A: {direction}", f"0x247: {lane}", f"0x399: {auto_lane}",
            f"0x5D9: {' / '.join(targets) or tr('No target reported' if gate.carLogMux4Fresh else 'No data')}"]
   if gate.status2Fresh and abs(gate.ppOffsetDesiredM) >= 0.01:
     lines.append(f"0x389: {tr('Path offset')} {gate.ppOffsetDesiredM:+.2f} m")

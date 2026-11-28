@@ -54,7 +54,6 @@ GPS HUD 从 bus 1 的 8 字节 `0x309` 读取经纬度和水平精度，从 `0x2
   不需要开 Developer UI。运行中切换约 1 秒内生效；关闭时立即清空缓存的 CH 状态。
 - `TeslaChTurnSignal`（CH CAN 转向灯，默认关，依赖 `TeslaChCan`）：允许 `0x24A` 触发 `0x249` 拨杆脉冲。
   它在指纹识别时写入 `CarParamsSP.flags` 的 `CH_TURN_SIGNAL` 和 Panda `safetyParam` 的 `CH_TURN_SIGNAL = 4096`，下次驾驶生效。
-- `TeslaChLongAssist`（CH CAN 平顺跟车（0x5D9），默认关，运行时依赖 `TeslaChCan`）：见「0x5D9 平顺跟车」。每秒读取一次参数。
 - `TeslaAutoOvertake`（CH CAN 自动超车（试用），默认关，依赖 `TeslaChCan` 和 `TeslaChTurnSignal`）：见「自动超车」。
   卡线程在下一次 CAN / 控制 / 发布入口应用参数快照，不与 params 线程竞争。只有本次驾驶的 `CarParamsSP` 带 `CH_TURN_SIGNAL` 时才真正启用。
 - `XlinkCompanionToken`（字符串，默认空）：xlink 伴随服务的可选 token，见「CH GPS 转发到 xlink」。环境变量 `XLINK_COMPANION_TOKEN` 优先。
@@ -161,21 +160,6 @@ CH GPS: 等待报文
 - `autoOvertakeState != 0` 时底部药丸显示 `超车：评估中` / `向左超车` / `向右超车` / `超车：受阻` / `超车：冷却中`。
 - `0x5D9` 过期时目标不再画（不会停在旧位置）。
 
-## 0x5D9 平顺跟车（需求 5，`TeslaChLongAssist`）
-
-`openpilot/sunnypilot/selfdrive/controls/lib/tesla_ch_longitudinal.py` 的 `TeslaChLongitudinalAssist.limit_accel()` 只返回
-`min(base_a_target, cap)`：**绝不增加加速度，绝不减弱更强的制动**。官方规划器和 legacy 规划器（Experimental、TN-NoDEC 共用）
-各在最终 `output_a_target` 之后加一行；非 Tesla 直接返回原值。舒适上限（`comfort_cap()`）：
-
-1. 接近前车：`leadTargetDx > 0`、VxRel 有效且 `< -1.0 m/s` 时，`d_eff = max(Dx - max(8, 0.8 * vEgo), 4)`，
-   `a = -VxRel² / (2 * d_eff)`；`a < -0.15` 时上限 `max(-1.0, a)`。
-2. 车流压缩：第二前车在前车后 12 m 内且前车 VxRel `< -0.5` 时上限 0。
-3. 侧向贴近：`0 < 左侧目标 Dx < 10 m` 且 `offsetSide` 为 2/3，或右侧同理为 1/3，或 `0x389` 新鲜且 `|ppOffsetDesiredM| ≥ 0.15 m` 时上限 0.3。
-
-上限按 0.5 m/s³ 下降和回升。上限高于当前目标时不起作用，所以先降到当前目标再下降，避免从 `ACCEL_MAX` 慢慢降下来造成数秒延迟，
-也不会产生跳变。`0x5D9` 过期、`carStateSP` 无效或不再 alive、`TeslaChCan` 或开关关闭时，上限以 0.5 m/s³ 平滑释放；
-纵向复位（`reset_state`）时立即清除。`plannerd` 已订阅 `carStateSP`（在 ignore_alive/valid 列表中），无需改动。
-
 ## 自动超车（需求 5，`TeslaAutoOvertake`）
 
 `openpilot/sunnypilot/selfdrive/controls/lib/tesla_ch_overtake.py` 的 `TeslaAutoOvertake` 只决定何时、往哪边超车；
@@ -266,17 +250,15 @@ False，所以它的 False 不算无车，`valid=False` 的 `carState` 整条忽
 pytest openpilot/sunnypilot/selfdrive/car/tesla/tests openpilot/sunnypilot/selfdrive/controls/lib/tests/test_lane_change_permission.py \
   openpilot/sunnypilot/selfdrive/controls/lib/tests/test_lane_change_obstacles.py openpilot/sunnypilot/selfdrive/controls/lib/tests/test_nav_lane_change.py \
   openpilot/selfdrive/ui/tests/test_ch_gate_switches.py openpilot/selfdrive/ui/tests/test_ch_lane_overlay.py \
-  openpilot/sunnypilot/selfdrive/controls/lib/tests/test_tesla_ch_longitudinal.py openpilot/sunnypilot/system/tests openpilot/system/tests/test_phonelinkd.py
+  openpilot/sunnypilot/system/tests openpilot/system/tests/test_phonelinkd.py
 pytest opendbc_repo/opendbc/safety/tests/test_tesla.py opendbc_repo/opendbc/car/tesla/tests/test_tesla.py
 python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ch_can_e2e            # 含自动超车 → Panda
-python -m openpilot.sunnypilot.selfdrive.controls.tests.tesla_ch_long_assist_e2e  # 需先 scons 构建纵向 MPC
 python -m openpilot.sunnypilot.system.tests.ch_gps_xlink_e2e
 xvfb-run -s "-screen 0 2160x1080x24" python -m openpilot.selfdrive.ui.tests.ch_lane_overlay_e2e out.png
 python tools/tesla_ch_side_audit.py --self-test
 ```
 
-`tesla_ch_long_assist_e2e` 用 process replay 跑真实 `plannerd`（官方、Experimental、TN-NoDEC 三个后端），比较开关开/关的 `aTarget`，
-并确认非 Tesla 指纹输出完全一致。`ch_lane_overlay_e2e` 在 Xvfb 下用 raylib 实际绘制卡片并检查分隔线像素颜色。
+`ch_lane_overlay_e2e` 在 Xvfb 下用 raylib 实际绘制卡片并检查分隔线像素颜色。
 
 E2E 使用隔离的 Params/IPC：序列化的 `can` 消息 → `can_capnp_to_list` → card 适配器 → 编译后的 Panda 安全库，不向真实 CAN 发包。
 网关实际转发、车辆实际灯光和 Chassis 总线上是否也有 `0x249`/`0x311`/`0x3C2`/`0x3DF` 冲突，仍需在实车 bus 1 抓包确认。

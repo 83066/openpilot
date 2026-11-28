@@ -77,10 +77,6 @@ class LaneChangeSettingsLayout(Widget):
       ("TeslaChTurnSignal", tr_noop("CH CAN Turn Signals"),
        tr_noop("When 0x24A requests a lane change, send one turn-stalk pulse (0x249) while sunnypilot is engaged. " +
                "Requires CH CAN Frames. Takes effect on the next drive.")),
-      ("TeslaChLongAssist", tr_noop("CH CAN Smooth Following (0x5D9)"),
-       tr_noop("Uses the stock 0x5D9 lead distance and closing speed to ease off earlier and more gently when closing on a " +
-               "slower car, when traffic bunches ahead, or near a close side target. It only lowers acceleration and never " +
-               "weakens braking. Requires CH CAN Frames.")),
       ("TeslaAutoOvertake", tr_noop("CH CAN Auto Overtake (Trial)"),
        tr_noop("On a confirmed non-controlled-access road, when a slower lead stays ahead for 3 seconds and 0x239 reports a clear passing lane, send one " +
                "turn-stalk pulse to change lanes. Blind spots, CH blocks, solid lines, close targets, curves, " +
@@ -156,7 +152,6 @@ class LaneChangeSettingsLayout(Widget):
     ch_enabled = ui_state.params.get_bool("TeslaChCan")
     self._feature_toggles["TeslaChTurnSignal"].action_item.set_enabled(ch_enabled)
     self._feature_toggles["TeslaLaneNearSideCheck"].action_item.set_enabled(ch_enabled)
-    self._feature_toggles["TeslaChLongAssist"].action_item.set_enabled(ch_enabled)
     self._feature_toggles["TeslaAutoOvertake"].action_item.set_enabled(ch_enabled and ui_state.params.get_bool("TeslaChTurnSignal"))
     self._near_side_distance.set_visible(show_can_checks)
     self._separators[self._near_side_distance].set_visible(show_can_checks)

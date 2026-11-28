@@ -188,9 +188,10 @@ def test_settings_switches_reach_adapter():
     from openpilot.selfdrive.ui.ui_state import ui_state
     with patch.object(ui_state, 'params', params):  # ui_state.params was created before this prefix
       page._update_toggles()
-      long_assist, overtake = page._feature_toggles['TeslaChLongAssist'], page._feature_toggles['TeslaAutoOvertake']
-      assert not params.get_bool('TeslaChLongAssist') and not params.get_bool('TeslaAutoOvertake')  # both opt-in
-      assert long_assist.action_item.enabled and not overtake.action_item.enabled  # overtake also needs CH CAN Turn Signals
+      overtake = page._feature_toggles['TeslaAutoOvertake']
+      assert 'TeslaChLongAssist' not in page._feature_toggles
+      assert not params.get_bool('TeslaAutoOvertake')  # opt-in
+      assert not overtake.action_item.enabled  # overtake also needs CH CAN Turn Signals
       params.put_bool('TeslaChTurnSignal', True, block=True)
       page._update_toggles()
       assert overtake.action_item.enabled

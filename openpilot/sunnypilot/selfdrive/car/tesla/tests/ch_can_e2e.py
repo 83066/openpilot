@@ -49,8 +49,7 @@ def run(suspend_ns: int):
     assert not params.get_bool("TeslaChCan") and not params.get_bool("TeslaChTurnSignal"), "both switches default off"
     params.put_bool("TeslaChCan", True, block=True)
     params.put_bool("TeslaChTurnSignal", True, block=True)
-    assert params.get("TeslaAutoOvertake", return_default=True) is False and not params.get("TeslaChLongAssist", return_default=True), \
-      "defaults: overtake off, assist on"
+    assert params.get("TeslaAutoOvertake", return_default=True) is False, "default: overtake off"
     params.put_bool("TeslaAutoOvertake", True, block=True)
     cp, cp_sp = car_params(params)
     assert cp_sp.flags == TeslaFlagsSP.CH_TURN_SIGNAL and cp_sp.safetyParam == TeslaSafetyFlagsSP.CH_TURN_SIGNAL

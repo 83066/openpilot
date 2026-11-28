@@ -1714,12 +1714,6 @@ msgstr "超车：受阻"
 msgid "Overtake: Cooldown"
 msgstr "超车：冷却中"
 
-msgid "CH CAN Smooth Following (0x5D9)"
-msgstr "CH CAN 平顺跟车（0x5D9）"
-
-msgid "Uses the stock 0x5D9 lead distance and closing speed to ease off earlier and more gently when closing on a slower car, when traffic bunches ahead, or near a close side target. It only lowers acceleration and never weakens braking. Requires CH CAN Frames."
-msgstr "使用原厂 0x5D9 前车距离和接近速度，在接近慢车、前方车流压缩或侧方近距离有目标时更早、更柔和地减少加速。只会降低加速度，绝不减弱制动。需要开启 CH CAN 报文。"
-
 msgid "CH CAN Auto Overtake (Trial)"
 msgstr "CH CAN 自动超车（试用）"
 

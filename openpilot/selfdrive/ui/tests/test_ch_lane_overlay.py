@@ -45,6 +45,7 @@ def make_sm(left=True, right=False, left_allowed=True, right_allowed=True, left_
   state = messaging.new_message('carStateSP').carStateSP
   gate = state.teslaLaneGate
   gate.chEnabled = gate.lanesFresh = True
+  gate.laneStatusFresh, gate.laneStatus = True, 10  # affirmative 0x247 BOTH unless overridden
   gate.leftLaneExists, gate.rightLaneExists = left, right
   gate.virtualLaneWidth, gate.virtualLaneViewRange = 3.5625, 60
   state.laneChangeLeftAllowed, state.laneChangeRightAllowed = left_allowed, right_allowed
@@ -132,6 +133,44 @@ def test_block_or_blindspot_turns_lane_grey():
     assert styles[1][1] == overlay.GREY and styles[2][1] == overlay.GREEN, kwargs
   styles = overlay.lane_line_styles(make_sm(left=True, right=True, right_blind=True), True, 0)
   assert styles[1][1] == overlay.GREEN and styles[2][1] == overlay.GREY
+
+
+def test_solid_line_or_unconfirmed_permission_stays_grey():
+  # Unknown/inactive permission or solid-line restriction must stay grey even when fail-open laneChange*Allowed is True.
+  both_grey = [
+    {'laneStatusFresh': False, 'autoLaneStatusFresh': False},   # both 0x247 & 0x399 stale
+    {'laneStatus': 4},                                          # 0x247 stock AP inactive
+    {'laneStatus': 1},                                          # 0x247 road not suitable
+    {'laneStatus': 0},                                          # 0x247 disabled
+    {'laneStatus': 16},                                         # 0x247 lane marking type (solid line)
+    {'autoLaneStatusFresh': True, 'autoLaneStatus': 21},        # 0x399 solid lane line
+  ]
+  for kw in both_grey:
+    styles = overlay.lane_line_styles(make_sm(left=True, right=True, **kw), True, 0)
+    assert styles[1][1] == overlay.GREY and styles[2][1] == overlay.GREY, kw
+
+  # Directional restrictions (including solid-line marking type on one side) turn only that side grey.
+  left_green_right_grey = [
+    {'laneStatus': 8},                                                            # 0x247 left only
+    {'laneStatus': 10, 'requestStatus': 16},                                      # 0x247 right line type
+    {'laneStatus': 10, 'autoLaneStatusFresh': True, 'autoLaneStatus': 6},         # 0x399 left only overrides 0x247 both
+    {'laneStatus': 10, 'autoLaneStatusFresh': True, 'autoLaneStatus': 27},        # 0x399 right line type
+    {'laneStatusFresh': False, 'autoLaneStatusFresh': True, 'autoLaneStatus': 6}, # 0x399 alone confirms left only
+  ]
+  for kw in left_green_right_grey:
+    styles = overlay.lane_line_styles(make_sm(left=True, right=True, **kw), True, 0)
+    assert styles[1][1] == overlay.GREEN and styles[2][1] == overlay.GREY, kw
+
+  right_green_left_grey = [
+    {'laneStatus': 9},                                                            # 0x247 right only
+    {'laneStatus': 10, 'requestStatus': 11},                                      # 0x247 left line type
+    {'laneStatus': 10, 'autoLaneStatusFresh': True, 'autoLaneStatus': 7},         # 0x399 right only overrides 0x247 both
+    {'laneStatus': 10, 'autoLaneStatusFresh': True, 'autoLaneStatus': 26},        # 0x399 left line type
+    {'laneStatusFresh': False, 'autoLaneStatusFresh': True, 'autoLaneStatus': 7}, # 0x399 alone confirms right only
+  ]
+  for kw in right_green_left_grey:
+    styles = overlay.lane_line_styles(make_sm(left=True, right=True, **kw), True, 0)
+    assert styles[1][1] == overlay.GREY and styles[2][1] == overlay.GREEN, kw
 
 
 def test_strip_state_targets_and_overtake():

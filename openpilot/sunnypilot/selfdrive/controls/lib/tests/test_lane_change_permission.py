@@ -112,6 +112,35 @@ class TestLanePermission(OpenpilotTestCase):
       assert kwargs == {'lane_change_speed_min': speed, 'left_obstacle': obstacles[0], 'right_obstacle': obstacles[1],
                         'left_turn_blocked': turn_blocked[0], 'right_turn_blocked': turn_blocked[1]}, (brand, fresh)
 
+    # Fresh CH affirmatively confirming left lane suppresses a false-positive model road-edge block on that side only;
+    # solid line, AP inactive, missing adjacent lane, or CH block keeps RELC active.
+    gate = state.teslaLaneGate
+    gate.chEnabled = gate.lanesFresh = gate.leftLaneExists = gate.rightLaneExists = True
+    gate.laneStatusFresh, gate.laneStatus = True, 10
+    state.laneChangeLeftAllowed, state.laneChangeRightAllowed = True, False
+    sm.fresh = True
+    dh = Mock()
+    update_desire_helper(dh, sm, 'tesla', .5, True, True)
+    assert dh.update.call_args.args[3:5] == (False, True)  # left suppressed, right still CH-blocked so edge kept
+
+    for mutate in (
+      lambda g: setattr(g, 'laneStatus', 4),           # Stock AP inactive: permission unknown
+      lambda g: setattr(g, 'laneStatus', 16),          # Solid line / lane marking type
+      lambda g: setattr(g, 'requestStatus', 11),       # Left lane marking type
+      lambda g: setattr(g, 'leftLaneExists', False),   # 0x239 reports no left lane
+      lambda g: setattr(g, 'laneStatusFresh', False),  # 0x247 & 0x399 both stale
+    ):
+      state2 = messaging.new_message('carStateSP').carStateSP
+      state2.laneChangeLeftAllowed = state2.laneChangeRightAllowed = True
+      g2 = state2.teslaLaneGate
+      g2.chEnabled = g2.lanesFresh = g2.leftLaneExists = g2.rightLaneExists = True
+      g2.laneStatusFresh, g2.laneStatus = True, 10
+      mutate(g2)
+      sm2 = SM(carStateSP=state2, carState='cs', carControl=SimpleNamespace(latActive=True))
+      dh2 = Mock()
+      update_desire_helper(dh2, sm2, 'tesla', .5, True, False)
+      assert dh2.update.call_args.args[3] is True
+
   def test_old_party_status_is_not_a_blocker(self):
     adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
     adapter.ambient = Mock()

@@ -9,6 +9,7 @@ import pyray as rl
 
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import car_state_sp_fresh
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_confirmed
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -32,10 +33,11 @@ def _gate(sm, is_tesla: bool, started_frame: int):
 
 
 def _changeable(sm, gate) -> tuple[bool, bool]:
-  """A side is changeable when 0x239 reports its lane, the CH gate allows the start and no blind-spot vehicle is there."""
+  """A side is changeable only when 0x239 reports its lane, fresh 0x247/0x399 affirmatively permits it without
+  line-type or CH gate blocks, and no blind-spot vehicle is there."""
   state_sp, car_state = sm['carStateSP'], sm['carState']
-  left = gate.lanesFresh and gate.leftLaneExists and state_sp.laneChangeLeftAllowed and not car_state.leftBlindspot
-  right = gate.lanesFresh and gate.rightLaneExists and state_sp.laneChangeRightAllowed and not car_state.rightBlindspot
+  left = ch_side_confirmed(gate, "Left") and state_sp.laneChangeLeftAllowed and not car_state.leftBlindspot
+  right = ch_side_confirmed(gate, "Right") and state_sp.laneChangeRightAllowed and not car_state.rightBlindspot
   return bool(left), bool(right)
 
 

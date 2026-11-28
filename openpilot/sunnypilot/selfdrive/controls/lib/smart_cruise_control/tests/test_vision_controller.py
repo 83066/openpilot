@@ -224,6 +224,19 @@ class TestSmartCruiseControlVision(OpenpilotTestCase):
     self.scc_v.a_target = 0.
     assert self.scc_v.get_v_target_from_control() == 1.
 
+  def test_entering_turn_keeps_curvature_target_speed_and_decel(self):
+    # Regression for 14:16 / 14:19 turns: v_target (17.5 / 18.8 km/h) must not be reduced again by 4 s * a_target (-1.0 m/s^2).
+    for target_kph in (17.5, 18.8):
+      v_target = target_kph / 3.6
+      self.scc_v.enabled = self.scc_v.long_enabled = self.scc_v.is_active = True
+      self.scc_v.state = VisionState.entering
+      self.scc_v.max_pred_lat_acc = 3.5
+      self.scc_v.v_target = v_target
+      self.scc_v.a_target = self.scc_v._update_solution()
+      assert np.isclose(self.scc_v.a_target, -1.0)
+      assert np.isclose(self.scc_v.get_v_target_from_control(), v_target)
+      assert np.isclose(self.scc_v.get_a_target_from_control(), -1.0)
+
 
 def test_turn_state_uses_actual_curvature():
   from types import SimpleNamespace

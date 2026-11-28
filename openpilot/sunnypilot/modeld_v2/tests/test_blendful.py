@@ -88,6 +88,31 @@ class TestBlendful(OpenpilotTestCase):
     assert self.bf.trust < 0.05
     assert abs(push[-1]) < 0.01
 
+  def test_straight_road_obstacle_dodge_not_canceled_by_model_curvature(self):
+    # Regression for 14:34:56: on a straight road, model avoids an obstacle with k=-0.00206 at v=14 m/s.
+    # Blendful must not discount swerve by model_curvature or reset since_turning during the dodge.
+    drive(self.bf, 4.0, v=14.0, k=0.0, center=0.0, plan=0.0)
+    v, k_dodge = 14.0, -0.00206
+    lookahead = 1.5 * v
+    dodge_y = 0.5 * k_dodge * lookahead ** 2  # ~ -0.454 m
+    out = []
+    for _ in range(int(1.0 / DT_MDL)):
+      f = frame(center=0.0, plan=dodge_y, k=0.0)
+      out.append(self.bf.update(f, v, True, k_dodge))
+    assert self.bf.going_around
+    assert self.bf.trust == 0.0
+    assert abs(out[-1]) < 1e-4
+
+  def test_ch_obstacle_avoid_yields_centering_smoothly(self):
+    drive(self.bf, 5.0, v=15.0, center=0.5)
+    start = self.bf.curvature
+    assert start > 0.0
+    out = [self.bf.update(frame(center=0.5), 15.0, True, 0.0, obstacle_avoid=True) for _ in range(int(1.0 / DT_MDL))]
+    assert self.bf.going_around and self.bf.trust == 0.0
+    assert abs(out[-1]) < 1e-6
+    rates = np.diff(np.array([start, *out]) * 15.0 ** 2) / DT_MDL
+    assert np.all(rates >= -RELEASE - 1e-6)
+
   def test_fit_does_not_grow_while_trust_falls(self):
     drive(self.bf, 5.0, center=0.3)
     for i in range(40):

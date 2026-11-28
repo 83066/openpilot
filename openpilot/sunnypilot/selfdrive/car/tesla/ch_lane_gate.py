@@ -68,6 +68,8 @@ REQUEST_CHECKS = {code: "TeslaLaneRequestCheck" if code in (20, 21) else "TeslaL
 SIDES = {"Left": ((8, 10, 27), (20, 7, 8, 10), (11, 13, 15, 22, 23), (14, 29, 36)),
          "Right": ((9, 10, 28), (21, 12, 13, 15), (12, 14, 16, 24, 25), (14, 30, 36))}
 LANE_PERMISSION_BLOCKS = {"Left": (9, 14, 16, 29, 36), "Right": (8, 14, 16, 30, 36)}
+AUTO_LANE_ALLOWED = {"Left": (6, 8, 9), "Right": (7, 8, 10)}
+REQUEST_LINE_TYPE_BLOCKS = {"Left": 11, "Right": 16}
 FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data received",
                  "nav": "Navigation lane change: 0x247 has not confirmed availability"}
 
@@ -146,6 +148,22 @@ def describe_lane_gate(gate, side: str, *, tr_fn=None) -> tuple[list[str], list[
   tr = tr_fn or (lambda text: text)
   blocks, ignored = _side_codes(gate, side)
   return [_reason_text(code, side, tr) for code in blocks], [_reason_text(code, side, tr) for code in ignored]
+
+
+def ch_side_confirmed(gate, side: str) -> bool:
+  """Affirmative CH permission for 'Left'/'Right': CH enabled, fresh 0x239 lane exists, at least one fresh 0x247/0x399
+  explicitly permits that side, and neither source reports a directional or lane-marking-type restriction."""
+  if gate is None or not (gate.chEnabled and gate.lanesFresh):
+    return False
+  if not (gate.leftLaneExists if side == "Left" else gate.rightLaneExists):
+    return False
+  if gate.laneStatusFresh and (gate.laneStatus in LANE_PERMISSION_BLOCKS[side] or
+                               gate.requestStatus == REQUEST_LINE_TYPE_BLOCKS[side]):
+    return False
+  if gate.autoLaneStatusFresh and gate.autoLaneStatus in AUTO_LANE_PERMISSION_BLOCKS[side]:
+    return False
+  return bool((gate.laneStatusFresh and gate.laneStatus in SIDES[side][0]) or
+              (gate.autoLaneStatusFresh and gate.autoLaneStatus in AUTO_LANE_ALLOWED[side]))
 
 
 def blindspot_clear(raw: int | None, cs_level: int | None) -> bool:

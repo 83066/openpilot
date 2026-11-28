@@ -123,6 +123,20 @@ def main(out_path: str) -> None:
     assert near(rl.get_image_color(image, left_div, sample_y), overlay.GREEN)
     rl.unload_image(image)
 
+    # 2b) Solid line / AP inactive: right line marking type (requestStatus=16) turns right grey, AP inactive (4) turns both grey.
+    adapter.observe_can([(BASE + 120 * MS, [(0x239, both, 1), lane_frame(10, 16)])])
+    publish(BASE + 120 * MS)
+    image = frame()
+    left, right = rl.get_image_color(image, left_div, sample_y), rl.get_image_color(image, right_div, sample_y)
+    assert near(left, overlay.GREEN) and near(right, overlay.GREY), (left, right)
+    rl.unload_image(image)
+    adapter.observe_can([(BASE + 140 * MS, [(0x239, both, 1), lane_frame(4)])])
+    publish(BASE + 140 * MS)
+    image = frame()
+    left, right = rl.get_image_color(image, left_div, sample_y), rl.get_image_color(image, right_div, sample_y)
+    assert near(left, overlay.GREY) and near(right, overlay.GREY), (left, right)
+    rl.unload_image(image)
+
     # 3) 0x239 stale (> 750 ms), 0x5D9 still fresh: card stays for targets, both dividers grey, model lines back to stock.
     publish(BASE + 900 * MS)
     image = frame()

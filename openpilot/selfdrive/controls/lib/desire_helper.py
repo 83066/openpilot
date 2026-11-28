@@ -1,6 +1,7 @@
 from openpilot.cereal import log, custom
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_confirmed
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeController, AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController
 
@@ -23,6 +24,12 @@ def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge:
   tesla = brand == 'tesla'
   permission = sm['carStateSP']
   fresh = sm.all_checks(['carStateSP'])
+  # Suppress false-positive model road-edge blocks only when fresh CH affirmatively confirms that side's lane and permission.
+  gate = getattr(permission, 'teslaLaneGate', None) if (tesla and fresh) else None
+  if left_edge and ch_side_confirmed(gate, 'Left') and permission.laneChangeLeftAllowed:
+    left_edge = False
+  if right_edge and ch_side_confirmed(gate, 'Right') and permission.laneChangeRightAllowed:
+    right_edge = False
   DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
             not tesla or not fresh or permission.laneChangeLeftAllowed,
             not tesla or not fresh or permission.laneChangeRightAllowed,

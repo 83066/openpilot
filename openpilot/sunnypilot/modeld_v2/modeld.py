@@ -542,11 +542,16 @@ def main(demo=False):
         left_p, right_p = intent_probs(big_out)
         return (left_ch_blocked and max(left_p) > 0.6) or (right_ch_blocked and max(right_p) > 0.6)
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
+      gate = sp_state.teslaLaneGate if sp_fresh else None
+      ch_obstacle_avoid = bool(gate is not None and gate.chEnabled and
+                               ((gate.visualDebugFresh and gate.offsetSide != 0) or
+                                (gate.status2Fresh and abs(gate.ppOffsetDesiredM) >= 0.15)))
       # Blendful (SP #2073) is stateful: one update per frame, on the source that drives the action (phone once w >= 0.5).
-      # Yield while phone navigation is active so lane-centering does not fight navigation lane selection or lane changes.
+      # Yield while phone navigation is active or Tesla CH reports an active side-obstacle offset so lane-centering does not fight avoidance.
       def blendful_for(output):
         nav_active = bool(latch.navigation_flags(meta_main.timestamp_eof) & 8) if latch is not None else False
-        return (partial(blendful.update, output, v_ego, blendful_active and not nav_active, enabled=blendful_enabled)
+        return (partial(blendful.update, output, v_ego, blendful_active and not nav_active,
+                        enabled=blendful_enabled, obstacle_avoid=ch_obstacle_avoid)
                 if (blender.w >= .5) != (output is model_output) else None)
       frame = select_frame(
         model_output, latch=latch, enabled=phone_enabled, run_count=run_count,

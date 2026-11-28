@@ -29,8 +29,6 @@ _FINISH_LAT_ACC_TH = 1.1  # Lat Acc threshold to trigger the end of the turn cyc
 
 _A_LAT_REG_MAX = 2.  # Maximum lateral acceleration
 
-_NO_OVERSHOOT_TIME_HORIZON = 4.  # s. Time to use for velocity desired based on a_target when not overshooting.
-
 # Lookup table for the minimum smooth deceleration during the ENTERING state
 # depending on the actual maximum absolute lateral acceleration predicted on the turn ahead.
 _ENTERING_SMOOTH_DECEL_V = [-0.2, -1.]  # min decel value allowed on ENTERING state
@@ -72,7 +70,8 @@ class SmartCruiseControlVision:
 
   def get_v_target_from_control(self) -> float:
     if self.is_active:
-      return self.v_target + self.a_target * _NO_OVERSHOOT_TIME_HORIZON
+      # v_target is already the curvature speed limit; output_a_target enforces the decel rate separately.
+      return max(self.v_target, 0.0)
 
     return V_CRUISE_UNSET
 

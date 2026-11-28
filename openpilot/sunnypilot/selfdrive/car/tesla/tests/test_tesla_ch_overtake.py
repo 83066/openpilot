@@ -18,8 +18,9 @@ from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import auto_fram
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import PULSE_NS, create_stalk_frame
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
-from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (OVERTAKE_CONFIRM_NS, OVERTAKE_COOLDOWN_NS, OvertakeReason as R,
-                                                                         OvertakeState as S, TeslaAutoOvertake)
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (
+  INVALIDATE_GRACE_NS, OVERTAKE_CONFIRM_MAX_NS, OVERTAKE_CONFIRM_MIN_NS, OVERTAKE_CONFIRM_NS, OVERTAKE_COOLDOWN_NS,
+  OvertakeReason as R, OvertakeState as S, TeslaAutoOvertake, confirm_duration_ns, lead_speed_margin, min_view_range)
 
 STEP = 50 * MS
 
@@ -87,37 +88,73 @@ class TestOvertakeStateMachine(TestCase):
         fired.append((t, direction))
     return fired
 
-  def test_three_second_dwell_left_first_then_cooldown(self):
-    self.assertEqual(self.run_for(2.95), [])
+  def test_dynamic_dwell_left_first_then_cooldown(self):
+    # Closing at 5 m/s uses the fast 1.0 s dwell; steady behind a moderately slow lead uses a longer dwell (~1.8 s).
+    self.assertEqual(self.run_for(0.95), [])
     self.assertEqual((self.ot.state, self.ot.direction), (S.EVALUATING, LEFT))
-    fired = self.run_for(0.1, BASE + 3_000 * MS)
-    self.assertEqual(fired, [(BASE + OVERTAKE_CONFIRM_NS, LEFT)])
+    fired = self.run_for(0.1, BASE + 1_000 * MS)
+    self.assertEqual(fired, [(BASE + OVERTAKE_CONFIRM_MIN_NS, LEFT)])
     self.assertEqual((self.ot.state, self.ot.reason), (S.OVERTAKING_LEFT, R.READY))
-    t = BASE + OVERTAKE_CONFIRM_NS
+    t = BASE + OVERTAKE_CONFIRM_MIN_NS
     self.assertEqual(self.run_for(4.9, t + STEP), [])
     self.assertEqual(self.ot.state, S.OVERTAKING_LEFT)  # shown for 5 s
-    self.assertEqual(self.run_for(9.9, t + 5_000 * MS), [])
+    self.assertEqual(self.run_for(4.9, t + 5_000 * MS), [])
     self.assertEqual((self.ot.state, self.ot.reason), (S.COOLDOWN, R.COOLDOWN))
-    # After 15 s the dwell starts again from zero.
-    self.assertEqual(self.run_for(2.9, t + OVERTAKE_COOLDOWN_NS), [])
-    self.assertEqual(self.run_for(0.2, t + OVERTAKE_COOLDOWN_NS + 2_950 * MS)[0],
-                     (t + OVERTAKE_COOLDOWN_NS + OVERTAKE_CONFIRM_NS, LEFT))
+    # After 10 s cooldown the dwell starts again from zero.
+    self.assertEqual(self.run_for(0.9, t + OVERTAKE_COOLDOWN_NS), [])
+    self.assertEqual(self.run_for(0.2, t + OVERTAKE_COOLDOWN_NS + 950 * MS)[0],
+                     (t + OVERTAKE_COOLDOWN_NS + OVERTAKE_CONFIRM_MIN_NS, LEFT))
+    # Steady closing speed (vxRel=0) with moderate speed gain needs longer than 1.0 s, bounded by 2.0 s.
+    self.ot = TeslaAutoOvertake()
+    self.ot.set_enabled(True)
+    steady_cs = car_state(vEgo=18.0, vCruise=75.0)
+    steady_gate = good_gate(leadTargetVxRel=0.0)
+    expected_ns = confirm_duration_ns(75.0 / 3.6, 18.0, 0.0)
+    self.assertTrue(OVERTAKE_CONFIRM_MIN_NS < expected_ns <= OVERTAKE_CONFIRM_MAX_NS)
+    self.assertEqual(self.run_for((expected_ns - 100 * MS) / 1e9, cs=steady_cs, gate=steady_gate), [])
+    self.assertEqual(self.run_for(0.2, BASE + expected_ns - 50 * MS, cs=steady_cs, gate=steady_gate)[0][1], LEFT)
 
   def test_right_fallback_and_dwell_restarts_on_flip_or_gap(self):
-    self.assertEqual(self.run_for(3.1, gate=good_gate(leftLaneExists=False))[0][1], RIGHT)
+    self.assertEqual(self.run_for(1.2, gate=good_gate(leftLaneExists=False))[0][1], RIGHT)
     ot = self.ot = TeslaAutoOvertake()
     ot.set_enabled(True)
-    self.assertEqual(self.run_for(2.0), [])
-    # Left blind spot at 2 s: the candidate flips to right and needs its own 3 s.
-    self.assertEqual(self.run_for(2.9, BASE + 2_050 * MS, cs=car_state(leftBlindspot=True)), [])
-    self.assertEqual(self.run_for(0.2, BASE + 5_000 * MS, cs=car_state(leftBlindspot=True))[0], (BASE + 5_050 * MS, RIGHT))
+    self.assertEqual(self.run_for(0.7), [])
+    # Left blind spot at 0.7 s: candidate flips to right and needs its own full dwell.
+    self.assertEqual(self.run_for(0.9, BASE + 750 * MS, cs=car_state(leftBlindspot=True)), [])
+    self.assertEqual(self.run_for(0.2, BASE + 1_700 * MS, cs=car_state(leftBlindspot=True))[0], (BASE + 1_750 * MS, RIGHT))
     ot = self.ot = TeslaAutoOvertake()
     ot.set_enabled(True)
-    self.assertEqual(self.run_for(2.0), [])
-    self.assertEqual(self.run_for(3.1, BASE + 2_400 * MS)[0][0], BASE + 5_400 * MS)  # a 400 ms gap restarts the dwell
+    self.assertEqual(self.run_for(0.7), [])
+    self.assertEqual(self.run_for(1.2, BASE + 1_100 * MS)[0][0], BASE + 2_100 * MS)  # a 400 ms gap restarts the dwell
 
-  def test_moving_below_60(self):
-    self.assertEqual(self.run_for(3.1, cs=car_state(vEgo=10.0, vCruise=60.0))[0][1], LEFT)
+  def test_moving_below_60_and_approaching_at_cruise(self):
+    self.assertEqual(self.run_for(1.5, cs=car_state(vEgo=10.0, vCruise=60.0))[0][1], LEFT)
+    # Approaching a slow lead while ego is still at set cruise speed starts evaluating without waiting to slow down.
+    self.ot = TeslaAutoOvertake()
+    self.ot.set_enabled(True)
+    self.assertEqual(self.run_for(1.5, cs=car_state(vEgo=70.0 / 3.6, vCruise=70.0),
+                                  gate=good_gate(leadTargetDx=55.0, leadTargetVxRel=-4.0))[0][1], LEFT)
+
+  def test_view_range_speed_scaling_and_jitter_grace(self):
+    # At 50 km/h (13.9 m/s), 20 m view range exceeds the speed-scaled floor (15 m) and overtakes cleanly.
+    self.assertEqual(min_view_range(50.0 / 3.6), 15)
+    self.assertEqual(self.run_for(1.5, cs=car_state(vEgo=50.0 / 3.6, vCruise=70.0),
+                                  gate=good_gate(virtualLaneViewRange=20))[0][1], LEFT)
+    # Brief < 400 ms dip below hold floor pauses dwell without wiping it; sustained >= 400 ms dip resets.
+    self.ot = TeslaAutoOvertake()
+    self.ot.set_enabled(True)
+    self.assertEqual(self.run_for(0.6), [])
+    self.assertEqual(self.run_for(0.2, BASE + 650 * MS, gate=good_gate(virtualLaneViewRange=8)), [])
+    self.assertEqual(self.ot.state, S.EVALUATING)
+    fired = self.run_for(0.5, BASE + 900 * MS)
+    self.assertEqual(len(fired), 1)
+    self.assertEqual(fired[0][1], LEFT)
+    # Sustained dip >= 400 ms resets to BLOCKED / NO_PASSING_LANE.
+    self.ot = TeslaAutoOvertake()
+    self.ot.set_enabled(True)
+    self.assertEqual(self.run_for(0.6), [])
+    self.assertEqual(self.run_for(INVALIDATE_GRACE_NS / 1e9 + 0.1, BASE + 650 * MS, gate=good_gate(virtualLaneViewRange=8)), [])
+    self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.NO_PASSING_LANE))
 
   def test_accelerating_matched_lead(self):
     sm = model_sm()
@@ -133,16 +170,15 @@ class TestOvertakeStateMachine(TestCase):
     cases = {
       "pulling away": ({"gate": good_gate(leadTargetVxRel=2.0)}, S.OFF, R.NO_SLOW_LEAD),
       "vxRel invalid": ({"gate": good_gate(leadTargetVxRelValid=False)}, S.OFF, R.NO_SLOW_LEAD),
-      "lead far": ({"gate": good_gate(leadTargetDx=60.0)}, S.OFF, R.NO_SLOW_LEAD),
+      "lead far": ({"gate": good_gate(leadTargetDx=70.0)}, S.OFF, R.NO_SLOW_LEAD),
       "no lead": ({"gate": good_gate(leadTargetDx=0.0)}, S.OFF, R.NO_SLOW_LEAD),
-      "lead near cruise": ({"cs": car_state(vCruise=100.0), "gate": good_gate(leadTargetVxRel=0.0)}, S.OFF, R.NO_SLOW_LEAD),
+      "lead near cruise": ({"cs": car_state(vCruise=92.0), "gate": good_gate(leadTargetVxRel=0.0)}, S.OFF, R.NO_SLOW_LEAD),
       "0x5D9 stale": ({"gate": good_gate(carLogMux4Fresh=False)}, S.OFF, R.NO_SLOW_LEAD),
       "stopped": ({"cs": car_state(vEgo=0.0)}, S.OFF, R.LOW_SPEED),
       "crawling": ({"cs": car_state(vEgo=5.0, vCruise=50.0)}, S.OFF, R.LOW_SPEED),
       "unknown or controlled road": ({"gate": good_gate(ordinaryRoad=False)}, S.BLOCKED, R.NO_PASSING_LANE),
-      "at set speed": ({"cs": car_state(vCruise=92.0)}, S.OFF, R.LOW_SPEED),
       "cruise unset": ({"cs": car_state(vCruise=255.0)}, S.OFF, R.LOW_SPEED),
-      "curve": ({"sm": model_sm(curvature=-0.003)}, S.BLOCKED, R.HIGH_CURVATURE),
+      "curve": ({"sm": model_sm(curvature=-0.004)}, S.BLOCKED, R.HIGH_CURVATURE),
       "NaN curvature": ({"sm": model_sm(curvature=math.nan)}, S.BLOCKED, R.HIGH_CURVATURE),
       "NaN vEgo": ({"cs": car_state(vEgo=math.nan)}, S.OFF, R.LOW_SPEED),
       "inf vCruise": ({"cs": car_state(vCruise=math.inf)}, S.OFF, R.LOW_SPEED),
@@ -155,7 +191,7 @@ class TestOvertakeStateMachine(TestCase):
       "nav": ({"nav": True}, S.BLOCKED, R.NAV_CONFLICT),
       "0x24A": ({"conflict": RIGHT}, S.BLOCKED, R.NAV_CONFLICT),
       "0x239 stale": ({"gate": good_gate(lanesFresh=False)}, S.BLOCKED, R.NO_PASSING_LANE),
-      "short view": ({"gate": good_gate(virtualLaneViewRange=20)}, S.BLOCKED, R.NO_PASSING_LANE),
+      "short view": ({"gate": good_gate(virtualLaneViewRange=15)}, S.BLOCKED, R.NO_PASSING_LANE),
       "no lanes": ({"gate": good_gate(leftLaneExists=False, rightLaneExists=False)}, S.BLOCKED, R.NO_PASSING_LANE),
       "fork": ({"gate": good_gate(leftFork=2, rightLaneExists=False)}, S.BLOCKED, R.NO_PASSING_LANE),
       "blind spots": ({"cs": car_state(leftBlindspot=True, rightBlindspot=True)}, S.BLOCKED, R.LANE_BLOCKED),
@@ -251,20 +287,20 @@ class TestOvertakePulse(TestCase):
     return [(t, turns) for t in range(start, start + int(seconds * 1e9) + 1, STEP) if (turns := self.tick(t, **kw))]
 
   def test_left_pulse_after_dwell_is_bounded_and_published(self):
-    sends = self.drive(3.6)
+    sends = self.drive(1.6)
     self.assertEqual(sends[0], (BASE + OVERTAKE_CONFIRM_NS, [6]))
     self.assertTrue(all(t - sends[0][0] < PULSE_NS for t, _ in sends), sends)  # 350 ms pulse, one frame per stock counter
     self.assertTrue(all(turns == [6] for _, turns in sends))
     state = messaging.new_message('carStateSP').carStateSP
-    self.adapter.publish_state(state, BASE + 3_600 * MS)
+    self.adapter.publish_state(state, BASE + 1_600 * MS)
     gate = state.teslaLaneGate
     self.assertEqual((gate.autoOvertakeState, gate.autoOvertakeDirection, gate.autoOvertakeReason), (2, 1, 10))
-    self.assertEqual(self.drive(10.0, BASE + 3_650 * MS), [])  # cooldown
+    self.assertEqual(self.drive(8.0, BASE + 1_650 * MS), [])  # inside 10 s cooldown
 
   def test_preemption_and_aborts(self):
     # 0x24A intent for the other side forbids overtaking; the arbiter's CH path owns the stalk.
     adapter = self.adapter
-    sends = [(t, turns) for t in range(BASE, BASE + 3_600 * MS, STEP) if (turns := self.tick(t, intent_frame("right")))]
+    sends = [(t, turns) for t in range(BASE, BASE + 2_000 * MS, STEP) if (turns := self.tick(t, intent_frame("right")))]
     self.assertTrue(all(6 not in turns for _, turns in sends), sends)
     self.assertEqual((adapter.turn_signals.auto_overtake.state, adapter.turn_signals.auto_overtake.reason), (S.BLOCKED, R.NAV_CONFLICT))
 
@@ -274,7 +310,7 @@ class TestOvertakePulse(TestCase):
     model.navLaneChange, model.navigationActive, model.navigationModel = RIGHT, True, True
     self.adapter.turn_signals.sm.updated['modelDataV2SP'] = True
     self.assertFalse(self.adapter.turn_signals.nav_enabled)  # NavLaneChange off: no navigation tap, but still a request
-    self.assertEqual(self.drive(3.6), [])
+    self.assertEqual(self.drive(2.0), [])
     self.assertEqual(self.adapter.turn_signals.auto_overtake.reason, R.NAV_CONFLICT)
 
     # Steering mid-pulse aborts it; 0x311 hazards abort it.
@@ -282,18 +318,18 @@ class TestOvertakePulse(TestCase):
                          ("opposite blinker", lambda: setattr(self.cs, 'rightBlinker', True))):
       with self.subTest(name=name):
         self.setUp()
-        self.assertEqual(self.drive(3.0)[0][1], [6])
+        self.assertEqual(self.drive(1.0)[0][1], [6])
         change()
-        self.assertEqual(self.drive(0.3, BASE + 3_050 * MS), [])
+        self.assertEqual(self.drive(0.3, BASE + 1_050 * MS), [])
     self.setUp()
-    self.assertEqual(self.drive(3.0)[0][1], [6])
+    self.assertEqual(self.drive(1.0)[0][1], [6])
     hazard = warning(bits=0b0101)
-    self.adapter.observe_can([(BASE + 3_050 * MS, [(0x311, hazard, 0), (0x249, stock(14), 1)])])
-    self.assertEqual(self.adapter.control_sends(self.cs, CC, BASE + 3_050 * MS), [])
+    self.adapter.observe_can([(BASE + 1_050 * MS, [(0x311, hazard, 0), (0x249, stock(14), 1)])])
+    self.assertEqual(self.adapter.control_sends(self.cs, CC, BASE + 1_050 * MS), [])
 
   def test_stalk_gap_and_turn_signal_requirement(self):
     self.adapter.turn_signals.stalk.last_started_ns = BASE + 1_000 * MS  # e.g. a 0x24A pulse 1 s in
-    sends = self.drive(7.5)
+    sends = self.drive(5.5)
     self.assertEqual(sends[0][0], BASE + 4_000 * MS + OVERTAKE_CONFIRM_NS)  # the dwell counts only after the 3 s stalk gap
     adapter = make_adapter(turn_signal=False)
     adapter.configure_ch(True, False, True)
@@ -321,7 +357,7 @@ class TestOvertakePulse(TestCase):
     self.assertNotIn(state.teslaLaneGate.autoOvertakeState, (2, 3))
 
   def start_pulse(self):
-    sends = self.drive(3.0)
+    sends = self.drive(1.0)
     self.assertEqual(sends, [(BASE + OVERTAKE_CONFIRM_NS, [6])])
     return sends[0][0]
 

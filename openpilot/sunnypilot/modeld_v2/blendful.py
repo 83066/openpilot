@@ -17,7 +17,7 @@ MIN_LOOKAHEAD = 10.0  # m
 MIN_SPEED = 5.0  # m/s
 LINE_STD = (0.2, 0.6)
 POINT_STD = 0.1
-YIELD = (0.2, 0.45)
+YIELD = (0.15, 0.32)
 X_IDXS = np.array(ModelConstants.X_IDXS)
 
 
@@ -39,7 +39,8 @@ class Blendful:
     self.smooth = 0.0 # smooths the correction target below .53 lat accel
     self.curvature = 0.0
 
-  def update(self, model_output: dict[str, np.ndarray], v_ego: float, active: bool, model_curvature: float, enabled: bool = True) -> float:
+  def update(self, model_output: dict[str, np.ndarray], v_ego: float, active: bool, model_curvature: float,
+             enabled: bool = True, obstacle_avoid: bool = False) -> float:
     self.l_prob = self.r_prob = 0.0
     self.model_curvature = model_curvature
     if not enabled:
@@ -52,8 +53,17 @@ class Blendful:
       self.usual_offset.initialized = False
       self.lane_width.initialized = False
       self.going_around = False
-    target = 0.0 if fading else self._target(model_output, v_ego, model_curvature)
-    target = self.smooth = self.smooth + (target - self.smooth) * DT_MDL / (DT_MDL + np.interp(abs(model_curvature) * v_ego ** 2, [0.18, 0.53], [0.5, 0.0]))
+    if fading:
+      target = 0.0
+    elif obstacle_avoid:
+      self.trust = 0.0
+      self.going_around = True
+      target = 0.0
+    else:
+      target = self._target(model_output, v_ego, model_curvature)
+    releasing_for_avoid = self.going_around and (target == 0.0 or target * self.smooth <= 0.0 or abs(target) < abs(self.smooth))
+    smooth_tau = 0.0 if releasing_for_avoid else np.interp(abs(model_curvature) * v_ego ** 2, [0.18, 0.53], [0.5, 0.0])
+    target = self.smooth = self.smooth + (target - self.smooth) * DT_MDL / (DT_MDL + smooth_tau)
     build = 0.5 / max(v_ego, 1.0) ** 2 * DT_MDL  # jerk over 1 second
     release = (0.5 if fading else 2.0) / max(v_ego, 1.0) ** 2 * DT_MDL  # lets go fast, but past zero it builds like any other pull
     k = self.curvature
@@ -119,14 +129,16 @@ class Blendful:
     if min(gone) > 0.5:  # both lines gone: turns, intersections, relearn ideal model position
       self.usual_offset.initialized = False
     usual = self.usual_offset.x if self.usual_offset.initialized else offset
-    swerve = abs(offset - usual) - 0.25 * abs(model_curvature) * lookahead ** 2 / 2
-    away = swerve - abs(-center_now - usual)
     lane_curvature = 2.0 * np.polyfit(x, center, 2)[0]
+    # Discount only road curvature, never a straight-road obstacle dodge in model_curvature.
+    road_curve_k = min(abs(model_curvature), abs(lane_curvature))
+    swerve = abs(offset - usual) - 0.25 * road_curve_k * lookahead ** 2 / 2
+    away = swerve - abs(-center_now - usual)
     inside_curve = abs(lane_curvature) * lookahead ** 2 / 2 > 0.1 and (offset - usual) * lane_curvature > 0
-    self.since_turning = 0.0 if abs(model_curvature) * lookahead ** 2 / 2 > 0.5 else self.since_turning + DT_MDL
+    self.since_turning = 0.0 if abs(lane_curvature) * lookahead ** 2 / 2 > 0.5 else self.since_turning + DT_MDL
     if inside_curve:
       self.going_around = False
-    elif away > YIELD[0] and self.since_turning > 2.0:
+    elif away > YIELD[1] or (away > YIELD[0] and self.since_turning > 1.0):
       self.going_around = True
     elif swerve < YIELD[0] / 2:
       self.going_around = False
@@ -134,7 +146,7 @@ class Blendful:
     self.usual_offset.update(offset)
 
     if inside_curve:
-      lane_trust *= np.interp(abs(offset) - abs(center_now) - 0.25 * abs(model_curvature) * lookahead ** 2 / 2, (0.5, 1.0), [1.0, 0.0])
+      lane_trust *= np.interp(abs(offset) - abs(center_now) - 0.25 * road_curve_k * lookahead ** 2 / 2, (0.5, 1.0), [1.0, 0.0])
     else:
       lane_trust *= np.interp(swerve, (YIELD[0] / 2, YIELD[0]), [1.0, 0.0]) if self.going_around else np.interp(away, YIELD, [1.0, 0.0])
 

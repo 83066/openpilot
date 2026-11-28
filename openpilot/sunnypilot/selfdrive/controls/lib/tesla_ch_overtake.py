@@ -1,8 +1,9 @@
 """Tesla auto-overtake (TeslaAutoOvertake, opt-in; needs TeslaChCan and CH turn signals).
 
-A slow 0x5D9 mux 4 lead plus a clear 0x239 passing lane, held for 3 s, requests one turn-stalk pulse. TurnSignalArbiter owns
-the 0x249 pulse; this class only decides when and which way. Comparable target clearances rank eligible sides, with left as the tie-break. Driver input, a blinker,
-a lane change in progress, a navigation request or a fresh 0x24A intent stops it.
+A slow 0x5D9 mux 4 lead plus a clear 0x239 passing lane, confirmed over a closing-speed-scaled dwell (1.0-2.0 s), requests
+one turn-stalk pulse. TurnSignalArbiter owns the 0x249 pulse; this class only decides when and which way. Comparable target
+clearances rank eligible sides, with left as the tie-break. Driver input, a blinker, a lane change in progress, a navigation
+request or a fresh 0x24A intent stops it immediately.
 
 Unlike the permissive 0x24A path (only an explicit fresh CH block stops it), a self-initiated overtake needs affirmative fresh
 evidence: finite inputs, a fresh valid modelV2, a fresh raw 0x399 blind-spot clear for the passing side, 0x239 actively
@@ -40,20 +41,45 @@ class OvertakeReason(IntEnum):  # carStateSP.teslaLaneGate.autoOvertakeReason
   READY = 10
 
 
-OVERTAKE_CONFIRM_NS = 3_000_000_000
-OVERTAKE_COOLDOWN_NS = 15_000_000_000
+OVERTAKE_CONFIRM_MIN_NS = 1_000_000_000  # 1.0 s when closing quickly or large speed gain
+OVERTAKE_CONFIRM_MAX_NS = 2_000_000_000  # 2.0 s when cruising steadily behind a moderately slow lead
+OVERTAKE_CONFIRM_NS = OVERTAKE_CONFIRM_MIN_NS
+OVERTAKE_COOLDOWN_NS = 10_000_000_000
 OVERTAKE_SHOW_NS = 5_000_000_000  # the HUD keeps "Overtaking" this long, then shows the cooldown
 EVAL_GAP_NS = 250_000_000  # a longer gap between evaluations restarts the dwell
-MIN_SPEED = 30.0 * CV.KPH_TO_MS  # avoid triggering overtakes in low-speed traffic crawls
-MIN_CRUISE_GAP, MIN_LEAD_GAP = 2.5, 3.0  # m/s below set speed: ego, and the lead
-MAX_LEAD_DX, MAX_LEAD_VX_REL = 55.0, 1.0
-MIN_VIEW_RANGE = 25  # m, 0x239 DAS_virtualLaneViewRange
-MAX_CURVATURE = 0.0025  # 1/m
-CLEAR_MARGIN_M, CLEAR_MIN_M = 15.0, 40.0
+INVALIDATE_GRACE_NS = 400_000_000  # soft view-range dropout tolerance; safety vetoes still abort immediately
+MIN_SPEED = 25.0 * CV.KPH_TO_MS  # avoid triggering overtakes in low-speed traffic crawls
+MAX_LEAD_DX, MAX_LEAD_VX_REL = 65.0, 1.5
+MIN_VIEW_ENTER_LO, MIN_VIEW_ENTER_HI = 15, 22  # m, speed-scaled 0x239 DAS_virtualLaneViewRange
+VIEW_HYSTERESIS_M = 4  # m lower hold floor once already evaluating
+MAX_CURVATURE = 0.0035  # 1/m (~285 m radius)
+OBJ_LENGTH_M, D_SAFETY_M = 5.0, 7.0  # d_lb_car = d_rel + obj_length + d_safety
+CLEAR_MARGIN_M, CLEAR_MIN_M = OBJ_LENGTH_M + D_SAFETY_M, 30.0
 FORK_SELECTED = 2
 LINE_USABLE = (1, 2)  # 0x239 DAS_{left,right}LineUsage AVAILABLE / FUSED; 0 REJECTED_UNAVAILABLE, 3 BLACKLISTED
 MODEL_FRESH_NS = 200_000_000
 DIRECTION_CODES = {0: 0, LEFT: 1, RIGHT: 2}
+
+
+def lead_speed_margin(v_lead: float, active: bool = False) -> float:
+  """Speed advantage over lead (m/s) required to activate/keep evaluating, negatively correlated with lead speed."""
+  activate = max(1.2, min(2.0, 2.27 - 0.0533 * max(v_lead, 0.0)))
+  return max(0.7, activate - 0.4) if active else activate
+
+
+def confirm_duration_ns(v_cruise: float, v_lead: float, vx_rel: float) -> int:
+  """Dynamic confirmation dwell: faster when closing quickly or when passing yields a large speed gain."""
+  closing = max(0.0, -vx_rel)
+  gain = max(0.0, v_cruise - v_lead)
+  urgency = max(closing, 0.45 * gain)
+  seconds = max(OVERTAKE_CONFIRM_MIN_NS / 1e9, min(OVERTAKE_CONFIRM_MAX_NS / 1e9, 2.0 - 0.25 * urgency))
+  return int(round(seconds * 1e9))
+
+
+def min_view_range(v_ego: float, active: bool = False) -> int:
+  """Speed-scaled 0x239 view-range floor with Schmitt-trigger hysteresis while evaluating."""
+  enter = max(MIN_VIEW_ENTER_LO, min(MIN_VIEW_ENTER_HI, int(max(v_ego, 0.0) * 1.1)))
+  return max(10, enter - VIEW_HYSTERESIS_M) if active else enter
 
 
 def solid_line(gate, left: bool) -> bool:
@@ -68,13 +94,16 @@ class TeslaAutoOvertake:
     self.last_overtake_ns: int | None = None
     self.last_direction = 0
     self.candidate = 0
-    self.candidate_ns = 0
+    self.confirm_elapsed_ns = 0
     self.last_eval_ns = 0
+    self.invalid_since_ns: int | None = None
     self.state, self.reason, self.direction = OvertakeState.OFF, OvertakeReason.DISABLED, 0
 
   def _set(self, state: OvertakeState, reason: OvertakeReason, direction: int = 0) -> int:
     self.state, self.reason, self.direction = state, reason, direction
-    self.candidate = 0  # any failed condition restarts the 3 s dwell
+    self.candidate = 0  # any hard failure restarts the confirmation dwell
+    self.confirm_elapsed_ns = 0
+    self.invalid_since_ns = None
     return 0
 
   def set_enabled(self, enabled: bool) -> None:
@@ -93,11 +122,14 @@ class TeslaAutoOvertake:
     self._set(OvertakeState.BLOCKED if self.enabled else OvertakeState.OFF,
               OvertakeReason.LANE_BLOCKED if self.enabled else OvertakeReason.DISABLED)
 
-  def _pick_side(self, cs, gate, now_ns: int, ch_available, route_lane_allowed) -> tuple[int, OvertakeReason]:
-    if not gate.ordinaryRoad or not gate.lanesFresh or gate.virtualLaneViewRange < MIN_VIEW_RANGE:
-      return 0, OvertakeReason.NO_PASSING_LANE
+  def _pick_side(self, cs, gate, now_ns: int, ch_available, route_lane_allowed) -> tuple[int, OvertakeReason, bool]:
+    """Returns (direction, reason, soft_view_drop). soft_view_drop is True only when 0x239 view range briefly dips."""
+    if not gate.ordinaryRoad or not gate.lanesFresh:
+      return 0, OvertakeReason.NO_PASSING_LANE, False
+    if gate.virtualLaneViewRange < min_view_range(cs.vEgo, active=bool(self.candidate)):
+      return 0, OvertakeReason.NO_PASSING_LANE, True
     if not (gate.laneStatusFresh or gate.autoLaneStatusFresh):
-      return 0, OvertakeReason.LANE_BLOCKED  # 0x247 and 0x399 both stale: solid lines and CH blocks are unknown
+      return 0, OvertakeReason.LANE_BLOCKED, False  # 0x247 and 0x399 both stale: solid lines and CH blocks are unknown
     clear_dx = max(gate.leadTargetDx + CLEAR_MARGIN_M, CLEAR_MIN_M)
     reasons = []
     candidates = []
@@ -120,8 +152,8 @@ class TeslaAutoOvertake:
       # Compare measured clearances only. NO_TARGET supplies no distance for ranking.
       if all(dx > 0 for _, dx in candidates):
         candidates.sort(key=lambda item: item[1], reverse=True)
-      return candidates[0][0], OvertakeReason.READY
-    return 0, reasons[0] if reasons else OvertakeReason.NO_PASSING_LANE
+      return candidates[0][0], OvertakeReason.READY, False
+    return 0, reasons[0] if reasons else OvertakeReason.NO_PASSING_LANE, False
 
   def update(self, cs, car_control, gate, sm, now_ns: int, ch_available, ch_conflict: int, nav_active_request: bool,
              sm_now_ns: int | None = None, prefer_log_time: bool = False, route_lane_allowed=None) -> int:
@@ -143,22 +175,20 @@ class TeslaAutoOvertake:
         str(model.meta.laneChangeState) != 'off'):
       return self._set(OvertakeState.OFF, OvertakeReason.NONE)
     v_cruise = cs.vCruise * CV.KPH_TO_MS
-    if (not (math.isfinite(cs.vEgo) and math.isfinite(v_cruise)) or cs.vEgo < MIN_SPEED or not 0 < cs.vCruise <= V_CRUISE_MAX or
-        v_cruise - cs.vEgo < MIN_CRUISE_GAP):
+    if not (math.isfinite(cs.vEgo) and math.isfinite(v_cruise)) or cs.vEgo < MIN_SPEED or not 0 < cs.vCruise <= V_CRUISE_MAX:
       return self._set(OvertakeState.OFF, OvertakeReason.LOW_SPEED)
     # Only a valid closing-or-matching vxRel counts: never overtake a lead that is pulling away or of unknown speed.
+    v_lead = cs.vEgo + gate.leadTargetVxRel
+    margin = lead_speed_margin(v_lead, active=bool(self.candidate))
     if not (gate.carLogMux4Fresh and 0.0 < gate.leadTargetDx <= MAX_LEAD_DX and gate.leadTargetVxRelValid and
-            gate.leadTargetVxRel <= MAX_LEAD_VX_REL and v_cruise - (cs.vEgo + gate.leadTargetVxRel) >= MIN_LEAD_GAP):
-      return self._set(OvertakeState.OFF, OvertakeReason.NO_SLOW_LEAD)
-
-    if cs.vEgo + gate.leadTargetVxRel <= 0:
+            gate.leadTargetVxRel <= MAX_LEAD_VX_REL and v_lead > 0 and v_cruise - v_lead >= margin):
       return self._set(OvertakeState.OFF, OvertakeReason.NO_SLOW_LEAD)
 
     if sm.valid.get('radarState') and sm_fresh(sm, 'radarState', sm_now_ns, MODEL_FRESH_NS, prefer_log_time):
       lead = sm['radarState'].leadOne
       if lead.present and abs(lead.dRel - gate.leadTargetDx) <= 3.0 and abs(lead.vRel - gate.leadTargetVxRel) <= 1.0:
         # If the same lead is pulling clear over the confirmation window, wait in lane.
-        projected_rel = lead.vRel + (lead.aLeadK - cs.aEgo) * 3.0
+        projected_rel = lead.vRel + (lead.aLeadK - cs.aEgo) * 2.0
         if not math.isfinite(projected_rel) or projected_rel > MAX_LEAD_VX_REL:
           return self._set(OvertakeState.OFF, OvertakeReason.NO_SLOW_LEAD)
 
@@ -167,15 +197,26 @@ class TeslaAutoOvertake:
       return self._set(OvertakeState.BLOCKED, OvertakeReason.HIGH_CURVATURE)
     if nav_active_request or ch_conflict:
       return self._set(OvertakeState.BLOCKED, OvertakeReason.NAV_CONFLICT)
-    direction, reason = self._pick_side(cs, gate, now_ns, ch_available, route_lane_allowed)
+    direction, reason, soft_view_drop = self._pick_side(cs, gate, now_ns, ch_available, route_lane_allowed)
     if not direction:
+      if soft_view_drop and self.candidate and 0 <= now_ns - self.last_eval_ns <= EVAL_GAP_NS:
+        if self.invalid_since_ns is None:
+          self.invalid_since_ns = now_ns
+        if now_ns - self.invalid_since_ns < INVALIDATE_GRACE_NS:
+          self.last_eval_ns = now_ns
+          self.state, self.reason, self.direction = OvertakeState.EVALUATING, OvertakeReason.NONE, self.candidate
+          return 0
       return self._set(OvertakeState.BLOCKED, reason)
 
-    if direction != self.candidate or now_ns - self.last_eval_ns > EVAL_GAP_NS:
-      self.candidate, self.candidate_ns = direction, now_ns
+    if direction != self.candidate or now_ns - self.last_eval_ns > EVAL_GAP_NS or now_ns < self.last_eval_ns:
+      self.candidate = direction
+      self.confirm_elapsed_ns = 0
+    elif self.invalid_since_ns is None:
+      self.confirm_elapsed_ns += now_ns - self.last_eval_ns
+    self.invalid_since_ns = None
     self.last_eval_ns = now_ns
     self.state, self.reason, self.direction = OvertakeState.EVALUATING, OvertakeReason.NONE, direction
-    if now_ns - self.candidate_ns < OVERTAKE_CONFIRM_NS:
+    if self.confirm_elapsed_ns < confirm_duration_ns(v_cruise, v_lead, gate.leadTargetVxRel):
       return 0
     self.last_overtake_ns, self.last_direction = now_ns, direction
     state = OvertakeState.OVERTAKING_LEFT if direction == LEFT else OvertakeState.OVERTAKING_RIGHT

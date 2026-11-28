@@ -31,7 +31,7 @@ CHECK_BITS = {"TeslaLanePermissionCheck": 1, "TeslaLaneRequestCheck": 2, "TeslaL
 CHECK_KEYS = tuple(CHECK_BITS)
 
 LANE_STATE_REASONS = {
-  0: "Feature disabled", 1: "Road not suitable", 2: "Vehicle speed out of range", 3: "No lane markings", 4: "Stock Autopilot inactive",
+  0: "Feature disabled", 1: "Road not suitable", 2: "Vehicle speed out of range", 3: "No available lane for change", 4: "Stock Autopilot inactive",
   5: "Fork mode", 6: "Ultrasonic sensors not ready", 7: "Invalid mode", 8: "Only left lane change available", 9: "Only right lane change available",
   10: "Both lane changes available", 11: "Canceled: stock Autopilot inactive", 12: "Canceled: turn signal", 13: "Canceled: timeout",
   14: "Canceled: blind spot occupied", 15: "Canceled: invalid mode", 16: "Canceled: lane marking type", 17: "Canceled: fork available",

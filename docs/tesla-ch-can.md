@@ -178,8 +178,8 @@ CH GPS: 等待报文
   1（AVAILABLE）或 2（FUSED，不接受 0 REJECTED_UNAVAILABLE 和 3 BLACKLISTED）且分叉不是 2；该侧盲区必须**明确无车**：新鲜 `0x399`
   的原始 `blindSpotRear{Left,Right}`（位 4–5 / 6–7）为 0，且 CarState 的盲区等级不是 1/2、`*Blindspot` 为 False。原始值 3（SNA）
   不算无车；CarState 的等级把 3 折算成 0，所以它只能否决、不能证明无车；
-  `ch_available()` 放行（显式 CH 阻挡、近侧目标）；不是实线（新鲜 `0x247` `laneStatus == 16` 或请求状态左 11 / 右 16，
-  新鲜 `0x399` 21 或左 26 / 右 27）；该侧 `0x5D9` 目标 Dx 为 0 或 `≥ max(前车 Dx + 12, 30) m`。
+  `ch_available()` 放行（显式 CH 阻挡、近侧目标）；不是实线或双侧不可变道（新鲜 `0x247` `laneStatus` 为 3 或 16，或请求状态左 11 / 右 16，
+  新鲜 `0x399` 为 1、21 或左 26 / 右 27）；该侧 `0x5D9` 目标 Dx 为 0 或 `≥ max(前车 Dx + 12, 30) m`。
 
 触发后进入 10 s 冷却：前 5 s 显示「向左/右超车」，之后显示「冷却中」。拨杆脉冲复用 `StalkFrames`：需要新鲜 `0x249` 模板和 `0x311`、
 两侧灯状态为 0，并与 `0x24A`/导航共用 3 s 启动间隔和导航点按间隔；脉冲最长 350 ms，每个新 counter 一帧。驾驶员操作、退出横向、

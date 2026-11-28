@@ -56,6 +56,8 @@ AUTO_LANE_REASONS = {  # 0x399 DAS_autoLaneChangeState, opendbc tesla_can.dbc VA
   28: "Waiting for hands on wheel", 29: LANE_STATE_REASONS[13], 30: "Aborted: mission plan invalid", 31: "No data",
 }
 AUTO_LANE_CHECKS = OBSTACLE_CHECKS | dict.fromkeys(AUTO_LANE_PERMISSION_REASONS, "TeslaLanePermissionCheck")
+REQUEST_LINE_TYPE_REASONS = {11: AUTO_LANE_PERMISSION_REASONS[26], 16: AUTO_LANE_PERMISSION_REASONS[27]}
+REQUEST_DISPLAY_REASONS = {**REQUEST_REASONS, **REQUEST_LINE_TYPE_REASONS}
 
 
 def ch_debug_lines(gate):
@@ -75,8 +77,8 @@ def ch_debug_lines(gate):
                      bool(gate.disabledChecksMask & CHECK_BITS[REQUEST_CHECKS[gate.requestStatus]]))
   # A skipped request never hides 0x247 availability that actively blocks a side.
   lane_blocking = any(code[0] == "availability" for side in ("Left", "Right") for code in _side_codes(gate, side)[0])
-  if gate.laneStatusFresh and gate.requestStatus in REQUEST_REASONS and not (request_skipped and lane_blocking):
-    lane = status(True, gate.requestStatus, REQUEST_REASONS, REQUEST_CHECKS)
+  if gate.laneStatusFresh and gate.requestStatus in REQUEST_DISPLAY_REASONS and not (request_skipped and lane_blocking):
+    lane = status(True, gate.requestStatus, REQUEST_DISPLAY_REASONS, REQUEST_CHECKS)
   else:
     lane = status(gate.laneStatusFresh, gate.laneStatus, LANE_STATE_REASONS, {})
   auto_lane = status(gate.autoLaneStatusFresh, gate.autoLaneStatus, AUTO_LANE_REASONS, AUTO_LANE_CHECKS)

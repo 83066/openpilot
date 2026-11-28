@@ -197,6 +197,8 @@ class TestOvertakeStateMachine(TestCase):
       "blind spots": ({"cs": car_state(leftBlindspot=True, rightBlindspot=True)}, S.BLOCKED, R.LANE_BLOCKED),
       "CH block": ({"available": lambda d, t: False}, S.BLOCKED, R.LANE_BLOCKED),
       "solid 0x247": ({"gate": good_gate(laneStatusFresh=True, laneStatus=16)}, S.BLOCKED, R.LANE_BLOCKED),
+      "no lanes 0x247": ({"gate": good_gate(laneStatusFresh=True, laneStatus=3)}, S.BLOCKED, R.LANE_BLOCKED),
+      "no lanes 0x399": ({"gate": good_gate(autoLaneStatusFresh=True, autoLaneStatus=1)}, S.BLOCKED, R.LANE_BLOCKED),
       "occupied": ({"gate": good_gate(leftLaneTargetDx=30.0, rightLaneExists=False)}, S.BLOCKED, R.TARGET_LANE_OCCUPIED),
       "steering": ({"cs": car_state(steeringPressed=True)}, S.OFF, R.NONE),
       "blinker": ({"cs": car_state(rightBlinker=True)}, S.OFF, R.NONE),

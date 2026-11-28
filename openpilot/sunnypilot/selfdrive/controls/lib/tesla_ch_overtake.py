@@ -83,9 +83,10 @@ def min_view_range(v_ego: float, active: bool = False) -> int:
 
 
 def solid_line(gate, left: bool) -> bool:
-  """Fresh 0x247 / 0x399 lane-marking-type states: a self-initiated change never crosses them."""
-  return ((gate.laneStatusFresh and (gate.laneStatus == 16 or gate.requestStatus == (11 if left else 16))) or
-          (gate.autoLaneStatusFresh and gate.autoLaneStatus in (21, 26 if left else 27)))
+  """Fresh 0x247 / 0x399 lane-marking-type or NO_LANES states (Tesla steady-state signal when both sides are solid):
+  a self-initiated overtake never crosses them."""
+  return ((gate.laneStatusFresh and (gate.laneStatus in (3, 16) or gate.requestStatus == (11 if left else 16))) or
+          (gate.autoLaneStatusFresh and gate.autoLaneStatus in (1, 21, 26 if left else 27)))
 
 
 class TeslaAutoOvertake:

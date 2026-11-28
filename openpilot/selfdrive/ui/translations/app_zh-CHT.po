@@ -1317,8 +1317,8 @@ msgid "No Data"
 msgstr "未收到"
 
 #: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
-msgid "No lane markings"
-msgstr "無車道線"
+msgid "No available lane for change"
+msgstr "無可變道車道"
 
 #: openpilot/sunnypilot/selfdrive/car/tesla/card_adapter.py
 msgid "No rear target"

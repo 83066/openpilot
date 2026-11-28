@@ -304,9 +304,15 @@ def test_ch_hud_offset_codes_and_warning_priority():
 
   # Every DAS_autoLaneChangeState code has a label; codes without one show their raw value.
   assert set(hud.AUTO_LANE_REASONS) == set(range(32))
-  for raw in (3, 4, 17, 18, 21, 26, 27, 28, 30):
+  for raw in (1, 3, 4, 17, 18, 21, 26, 27, 28, 30):
     gate.autoLaneStatus = raw
     assert hud.ch_debug_lines(gate)[2] == '0x399: ' + hud.AUTO_LANE_REASONS[raw]
+  gate.laneStatus, gate.requestStatus = 3, 0
+  assert hud.ch_debug_lines(gate)[1] == '0x247: No available lane for change'
+  for req, label in ((11, 'Left lane marking type blocks lane change'), (16, 'Right lane marking type blocks lane change')):
+    gate.laneStatus, gate.requestStatus = 10, req
+    assert hud.ch_debug_lines(gate)[1] == '0x247: ' + label
+  gate.requestStatus = 0
   gate.laneStatus = 50
   assert hud.ch_debug_lines(gate)[1] == '0x247: Unknown state (50)'
   for po in ('app_zh-CHS.po', 'app_zh-CHT.po'):

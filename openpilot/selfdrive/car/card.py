@@ -86,6 +86,8 @@ class Car:
     self.CS_prev = car.CarState.new_message()
     self.CS_SP_prev = custom.CarStateSP.new_message()
     self.initialized_prev = False
+    self.controls_ready = False
+    self.controls_ready_deferrable: bool | None = None
 
     self.last_actuators_output = structs.CarControl.Actuators()
 
@@ -290,11 +292,19 @@ class Car:
     """control update loop, driven by carControl"""
 
     if not self.initialized_prev:
+      self.controls_ready = False
+    if not self.controls_ready:
+      if self.controls_ready_deferrable is None:
+        # a card restart within the onroad session must never leave car safety unowned
+        self.controls_ready_deferrable = not self.params.get_bool("ControlsReady")
+      if self.controls_ready_deferrable and self.tesla_adapter.defer_controls_ready(CS):
+        return
       # Initialize CarInterface, once controls are ready
       # TODO: this can make us miss at least a few cycles when doing an ECU knockout
       self.CI.init(self.CP, self.CP_SP, *self.can_callbacks)
       # signal pandad to switch to car safety mode
       self.params.put_bool("ControlsReady", True)
+      self.controls_ready = True
 
     if self.sm.all_alive(['carControl']):
       # send car controls over can

@@ -12,6 +12,7 @@ from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.common.params import Params
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
+from openpilot.sunnypilot.selfdrive.car.tesla.control_runtime import TeslaControlRuntime
 
 State = custom.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -68,7 +69,15 @@ class ModularAssistiveDrivingSystem:
 
     return False
 
+  def stock_parking_active(self) -> bool:
+    # Tesla Autopark/Summon owns every actuator; panda forwards the OEM frames and blocks ours
+    tesla_control = getattr(self.selfdrive, "tesla_control", None)
+    return isinstance(tesla_control, TeslaControlRuntime) and tesla_control.current.stock_parking
+
   def should_silent_lkas_enable(self, CS: structs.CarState) -> bool:
+    if self.stock_parking_active():
+      return False
+
     if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE and (CS.brakePressed or CS.regenBraking or self.pedal_pressed_non_gas_pressed(CS)):
       return False
 
@@ -118,6 +127,8 @@ class ModularAssistiveDrivingSystem:
 
   def update_events(self, CS: structs.CarState):
     if not self.selfdrive.enabled and self.enabled:
+      if self.stock_parking_active():
+        self.transition_paused_state()
       if CS.standstill:
         if self.events.has(EventName.doorOpen):
           self.replace_event(EventName.doorOpen, EventNameSP.silentDoorOpen)

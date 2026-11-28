@@ -304,3 +304,32 @@ class TestBrandSteeringModeRestrictions(OpenpilotTestCase):
     params = mocker.MagicMock()
     params.get = mocker.MagicMock(return_value=MadsSteeringModeOnBrake.REMAIN_ACTIVE)
     assert read_steering_mode_param(CP, CP_SP, params) == MadsSteeringModeOnBrake.REMAIN_ACTIVE
+
+
+# Tesla Autopark/Summon owns actuation: MADS pauses silently and resumes afterwards
+
+class TestTeslaStockParking(OpenpilotTestCase):
+  def test_pauses_during_stock_parking_and_resumes(self, mocker):
+    from openpilot.sunnypilot.selfdrive.car.tesla.control_runtime import TeslaControlRuntime, TeslaControlState
+    mads, sd = make_mads(mocker, MadsSteeringModeOnBrake.REMAIN_ACTIVE)
+    sd.tesla_control = TeslaControlRuntime(True)
+    mads.state_machine.state = State.enabled
+    mads.enabled = True
+    mads.active = True
+
+    sd.tesla_control.current = TeslaControlState(TeslaFlagsSP.STOCK_PARKING_ACTIVE)
+    assert mads.should_silent_lkas_enable(make_car_state(standstill=True)) is False
+    run_frames(mads, sd, make_car_state(standstill=True))
+    assert mads.state_machine.state == State.paused
+    # panda keeps controls_allowed_lateral, and a paused MADS is never counted as a lateral mismatch
+    run_frames(mads, sd, make_car_state(standstill=True), n=250)
+    assert mads.state_machine.state == State.paused
+    assert mads.lateral_mismatch_counter == 0
+
+    sd.tesla_control.current = TeslaControlState()
+    run_frames(mads, sd, make_car_state(standstill=True))
+    assert mads.state_machine.state == State.enabled
+
+  def test_mock_selfdrive_is_not_stock_parking(self, mocker):
+    mads, _ = make_mads(mocker, MadsSteeringModeOnBrake.PAUSE)
+    assert mads.should_silent_lkas_enable(make_car_state(standstill=True)) is True

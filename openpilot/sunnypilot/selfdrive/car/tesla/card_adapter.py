@@ -105,6 +105,11 @@ class TeslaCardAdapter:
       self.service_params(params)
       self._apply_pending_config()
 
+  def defer_controls_ready(self, car_state) -> bool:
+    """Keep panda out of SAFETY_TESLA (relay closed) while an OEM TACC/Autopilot session that was engaged
+    before sunnypilot finished starting is still running, e.g. engaged right after leaving Park offroad."""
+    return self.enabled and car_state.cruiseState.enabled
+
   def _create_lighting_parser(self):
     try:
       from opendbc.can import CANParser

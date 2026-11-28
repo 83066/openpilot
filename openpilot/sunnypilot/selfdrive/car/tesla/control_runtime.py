@@ -42,6 +42,10 @@ class TeslaControlState:
   def exit_recovery(self) -> bool:
     return bool(self.flags & TeslaFlagsSP.AP_HYBRID_EXIT_RECOVERY_ACTIVE)
 
+  @property
+  def stock_parking(self) -> bool:
+    return bool(self.flags & TeslaFlagsSP.STOCK_PARKING_ACTIVE)
+
 def state_is_fresh(car_state_mono_time: int, car_state_sp_mono_time: int) -> bool:
   age = car_state_mono_time - car_state_sp_mono_time
   return car_state_sp_mono_time > 0 and 0 <= age <= MAX_STATE_AGE_NS

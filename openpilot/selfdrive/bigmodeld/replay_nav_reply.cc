@@ -10,7 +10,7 @@ int main(int argc, char** argv) {
   std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
   bgm1::Reply reply;
   assert(bgm1::parse_reply(bytes.data(), bytes.size(), &reply) == bgm1::Err::kOk);
-  assert(reply.nav_ext.curve_ahead.point_count > 0);
+  assert(reply.nav_ext.curve_ahead.sample_count > 0);
   const uint64_t now = reply.t_eof + 100000000;
   NavLinkSession link;
   assert(link.on_epoch(1, [&] { return NavLinkTick{now}; }));

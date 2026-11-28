@@ -28,6 +28,19 @@ TARGET_OFFSET = 1.0  # seconds - This controls how soon before the curve you rea
                      # target velocity.
 
 
+def _smooth_curvatures(raw: list[float], window: int = 5) -> list[float]:
+  n = len(raw)
+  if n <= 1 or window <= 1:
+    return [float(k) for k in raw]
+  half = window // 2
+  out: list[float] = []
+  for i in range(n):
+    win = [float(raw[min(max(j, 0), n - 1)]) for j in range(i - half, i + half + 1)]
+    win.sort()
+    out.append(win[len(win) // 2])
+  return out
+
+
 def calculate_accel(t, target_jerk, a_ego):
   return a_ego + target_jerk * t
 
@@ -131,6 +144,17 @@ class SmartCruiseControlMap:
       if (type(sample_ns) is not int or type(valid_until_ns) is not int or
           not 0 < sample_ns <= now_ns <= valid_until_ns <= sample_ns + 2_000_000_000):
         raise ValueError("invalid or expired sample times")
+      if "curvatures" in snapshot:
+        raw = snapshot["curvatures"]
+        spacing, offset = snapshot["spacing_m"], snapshot["first_offset_m"]
+        if (not isinstance(raw, list) or not 1 <= len(raw) <= 120 or
+            not all(_is_number(k) and abs(k) <= 0.32767 for k in raw) or
+            spacing != 10 or not _is_number(offset) or abs(offset) > 1200):
+          raise ValueError("invalid curvature profile")
+        points = [{"distance_m": offset + i * spacing, "velocity": math.sqrt(2.0 / abs(k)),
+                   "latitude": 0.0, "longitude": 0.0} for i, k in enumerate(_smooth_curvatures(raw))
+                  if offset + i * spacing >= 0 and abs(k) > 1e-6]
+        return {**snapshot, "points": points}
       points = snapshot["points"]
       if not isinstance(points, list) or not 1 <= len(points) <= 8:
         raise ValueError("invalid point count")

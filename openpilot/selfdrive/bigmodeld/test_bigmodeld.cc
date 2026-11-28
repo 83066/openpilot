@@ -1907,16 +1907,17 @@ static void test_msg_framer_reply_split_inside_nav_ext() {
   r.t_eof = 123456789ULL;
   r.nav_ext.present_flags = bgm1::kNavPresentCurveAhead;
   r.nav_ext.nav_health_flags = bgm1::kNavHealthNavOk;
-  r.nav_ext.curve_ahead.point_count = 8;
-  for (int i = 0; i < 8; i++) {
-    r.nav_ext.curve_ahead.points[i] = {374220000 + i, -1220840000 - i, uint16_t(10 * i),
-                                       uint8_t(40 + i), uint8_t(200 + i)};
+  r.nav_ext.curve_ahead.sample_count = 120;
+  r.nav_ext.curve_ahead.spacing_m = 10;
+  r.nav_ext.curve_ahead.first_offset_dm = -185;
+  for (int i = 0; i < 120; i++) {
+    r.nav_ext.curve_ahead.curvature_per_m_x1e5[i] = int16_t(((i % 21) - 10) * 150);
   }
   std::vector<uint8_t> wire(bgm1::kReplyWireSize);
   CHECK(bgm1::pack_reply(r, wire.data(), wire.size()) == wire.size());
 
-  // 切点：NavExt 内、CURVE_AHEAD 第 2 个点中间（REPLY 8304 + 44 + 8 + 12 + 6）
-  const size_t cut = 8304 + 44 + 8 + 12 + 6;
+  // 切点：NavExt 内、CURVE_AHEAD 采样数组中间（REPLY 8304 + 44 + 8 + 120）
+  const size_t cut = 8304 + 44 + 8 + 120;
   CHECK(cut > bgm1::kReplyHdrSize && cut < wire.size());
 
   MsgFramer f;
@@ -1931,8 +1932,8 @@ static void test_msg_framer_reply_split_inside_nav_ext() {
   CHECK(m.type == bgm1::kTypeReply && m.size == bgm1::kReplyWireSize);
   bgm1::Reply out;
   CHECK(bgm1::parse_reply(f.data(), f.size(), &out) == bgm1::Err::kOk);
-  CHECK(out.frame_idx == 7 && out.nav_ext.curve_ahead.point_count == 8 &&
-        out.nav_ext.curve_ahead.points[7].curvature_per_m_x1e4 == 207);
+  CHECK(out.frame_idx == 7 && out.nav_ext.curve_ahead.sample_count == 120 &&
+        out.nav_ext.curve_ahead.curvature_per_m_x1e5[119] == ((119 % 21) - 10) * 150);
   f.consume(m.size);
   CHECK(f.next(&m) == MsgFramer::Result::kNeedMore);
 

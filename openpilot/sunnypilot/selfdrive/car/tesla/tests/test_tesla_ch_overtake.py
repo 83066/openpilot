@@ -138,6 +138,7 @@ class TestOvertakeStateMachine(TestCase):
       "lead near cruise": ({"cs": car_state(vCruise=100.0), "gate": good_gate(leadTargetVxRel=0.0)}, S.OFF, R.NO_SLOW_LEAD),
       "0x5D9 stale": ({"gate": good_gate(carLogMux4Fresh=False)}, S.OFF, R.NO_SLOW_LEAD),
       "stopped": ({"cs": car_state(vEgo=0.0)}, S.OFF, R.LOW_SPEED),
+      "crawling": ({"cs": car_state(vEgo=5.0, vCruise=50.0)}, S.OFF, R.LOW_SPEED),
       "unknown or controlled road": ({"gate": good_gate(ordinaryRoad=False)}, S.BLOCKED, R.NO_PASSING_LANE),
       "at set speed": ({"cs": car_state(vCruise=92.0)}, S.OFF, R.LOW_SPEED),
       "cruise unset": ({"cs": car_state(vCruise=255.0)}, S.OFF, R.LOW_SPEED),

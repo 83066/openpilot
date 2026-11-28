@@ -53,15 +53,18 @@ class AccelBoostSP:
     model = sm['modelV2']
     brake_probs = model.meta.disengagePredictions.brakePressProbs
     gas_probs = model.meta.disengagePredictions.gasPressProbs
-    if not sm['selfdriveState'].enabled or len(brake_probs) < 2 or len(gas_probs) < 2:
+    v_ego = sm['carState'].vEgo
+    desired_curv = model.action.desiredCurvature
+    if (not sm['selfdriveState'].enabled or len(brake_probs) < 2 or len(gas_probs) < 2 or
+        not (np.isfinite(v_ego) and np.isfinite(desired_curv))):
       self.boost = self.total_boost = 0.0
       return output_a_target_e2e
 
     want = max(float(np.interp(brake_probs[1], BRAKE_PROB, [1.0, 0.0])), float(np.interp(gas_probs[1], GAS_PROB, [0.0, 1.0])))
     want = 0.0 if model.action.shouldStop else want
-    want *= float(np.interp(abs(model.action.desiredCurvature) * sm['carState'].vEgo ** 2, CURVE_LAT_ACCEL, [1.0, 0.0]))
+    want *= float(np.interp(abs(desired_curv) * v_ego ** 2, CURVE_LAT_ACCEL, [1.0, 0.0]))
     target = want * get_boost_max(sm['selfdriveState'].personality)
     self.boost = float(np.clip(target, self.boost - ACCEL_BOOST_RELEASE * DT_MDL, self.boost + ACCEL_BOOST_BUILD * DT_MDL))
-    speed_scale = np.interp(sm['carState'].vEgo, [ACCEL_BOOST_MIN_SPEED, 2 * ACCEL_BOOST_MIN_SPEED], [0.0, 1.0])
+    speed_scale = np.interp(v_ego, [ACCEL_BOOST_MIN_SPEED, 2 * ACCEL_BOOST_MIN_SPEED], [0.0, 1.0])
     self.total_boost = self.boost * speed_scale * np.interp(output_a_target_e2e, [-0.7, -0.2, 5.0], [0.0, 1.0, 1.0], right=0.0)
     return output_a_target_e2e + self.total_boost

@@ -228,7 +228,8 @@ class ChGpsBridge:
     fix = self._fix
     if not fix.seq:
       return None
-    return {"type": "gps", **self._common(fix, now_ns, COMPANION_MAX_AGE_MS), "sat_used": 0, "source": SOURCE}
+    return {"type": "gps", **self._common(fix, now_ns, COMPANION_MAX_AGE_MS),
+            "motion_valid": fix.motion_ok(now_ns), "sat_used": 0, "source": SOURCE}
 
 
 # --- RFC 6455 client ---------------------------------------------------------------------------------------------

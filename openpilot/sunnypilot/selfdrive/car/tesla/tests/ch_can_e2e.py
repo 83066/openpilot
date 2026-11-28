@@ -206,18 +206,24 @@ def run(suspend_ns: int):
     with log.Event.from_bytes(can_list_to_can_capnp([], msgtype="sendcan", log_mono_time=time.monotonic_ns())) as stale:
       assert (boottime_ns() - stale.logMonoTime >= 1e9) == (suspend_ns >= 1e9), "the suspend emulation is not effective"
 
-    # Auto-overtake: both 0x239 lanes and a 0x5D9 lead 40 m ahead closing at 5 m/s, held 3 s -> one left 0x249 pulse.
-    # Self-initiated: it also needs a fresh valid modelV2 and a fresh raw 0x399 blind-spot clear (0) on the passing side.
+    # Auto-overtake: both 0x239 lanes, confirmed ordinary 0x238 road and a 0x5D9 lead 40 m ahead closing at 5 m/s,
+    # held 3 s -> one left 0x249 pulse. Self-initiated: needs fresh valid modelV2 and raw 0x399 blind-spot clear (0).
+    ordinary_road = (0x238, bytes.fromhex("100000100000005a"), 1)  # gpsRoadMatch=1, roadClass=2, controlledAccess=0
+    highway_road = (0x238, bytes.fromhex("100000102000007a"), 1)  # gpsRoadMatch=1, roadClass=2, controlledAccess=1
     overtake = adapter.turn_signals.auto_overtake
     assert overtake.enabled, "TeslaAutoOvertake needs TeslaChCan and CH_TURN_SIGNAL"
     safety.set_timer(2_000_000)  # 1 s after the 0x24A clone, so Panda's 50 ms 0x249 TX rate limit allows the next one
     start, evaluating_since, sends = time.monotonic(), None, []
     model()
-    assert can(intent_frame("none"), lanes_frame(), lane_frame(10), auto_frame(8), mux4_frame(40.0, 52.0, vx=-5.0), stock(),
-               warning) == [] and overtake.reason == OvertakeReason.LANE_BLOCKED, "raw 0x399 SNA (3) is not a clear blind spot"
+    assert can(intent_frame("none"), highway_road, lanes_frame(), lane_frame(10), auto_frame(8, blindspot=(0, 0)),
+               mux4_frame(40.0, 52.0, vx=-5.0), stock(), warning) == [] and overtake.reason == OvertakeReason.NO_PASSING_LANE, \
+      "controlled-access 0x238 must keep auto-overtake off"
+    assert can(intent_frame("none"), ordinary_road, lanes_frame(), lane_frame(10), auto_frame(8),
+               mux4_frame(40.0, 52.0, vx=-5.0), stock(), warning) == [] and overtake.reason == OvertakeReason.LANE_BLOCKED, \
+      "raw 0x399 SNA (3) is not a clear blind spot"
     while time.monotonic() - start < 8 and not sends:
       model()
-      sends = can(intent_frame("none"), lanes_frame(), lane_frame(10), auto_frame(8, blindspot=(0, 0)),
+      sends = can(intent_frame("none"), ordinary_road, lanes_frame(), lane_frame(10), auto_frame(8, blindspot=(0, 0)),
                   mux4_frame(40.0, 52.0, vx=-5.0), stock(), warning)
       if sends:
         break
@@ -239,7 +245,7 @@ def run(suspend_ns: int):
     first, later = time.monotonic(), []
     while time.monotonic() - first < 1.0:
       model()
-      later += [(time.monotonic() - first, send) for send in can(intent_frame("none"), lanes_frame(), lane_frame(10),
+      later += [(time.monotonic() - first, send) for send in can(intent_frame("none"), ordinary_road, lanes_frame(), lane_frame(10),
                                                                  auto_frame(8, blindspot=(0, 0)), mux4_frame(40.0, vx=-5.0),
                                                                  stock(), warning)]
       time.sleep(.05)

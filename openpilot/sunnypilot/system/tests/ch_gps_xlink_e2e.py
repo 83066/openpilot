@@ -75,7 +75,7 @@ def main():
     assert companion.messages.empty() and sse.empty(), "a fix per carStateSP instead of per 0x309"
     for k, (message, (received_ns, event)) in enumerate(zip(pushed, events, strict=True)):
       lat = round(LAT + (k + 1) * 1e-5, 7)
-      assert message["type"] == "gps" and message["seq"] == k + 1 and message["valid"] and message["lat"] == lat, message
+      assert message["type"] == "gps" and message["seq"] == k + 1 and message["valid"] and message["motion_valid"] and message["lat"] == lat, message
       assert 0 <= message["fix_age_ms"] < 500, message
       assert event["schema"] == "ch-gps-v1" and event["seq"] == k + 1 and event["lon"] == LON and event["valid"], event
       assert received_ns - fix_ns[k] < 150 * MS, f"SSE fix {k + 1} arrived {(received_ns - fix_ns[k]) / MS:.0f} ms late"

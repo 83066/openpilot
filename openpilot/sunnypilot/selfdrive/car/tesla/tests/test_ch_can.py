@@ -195,8 +195,8 @@ class TestChCan(TestCase):
 
   def test_gate_decodes_fields_from_noisy_frames(self):
     for lane, request, auto, left_allowed, right_allowed in (
-      (10, 0, 0, True, True), (1, 0, 0, True, True), (8, 0, 0, True, True), (9, 0, 0, True, True),
-      (14, 0, 0, False, False), (29, 0, 0, False, True), (30, 0, 0, True, False), (36, 0, 0, False, False),
+      (10, 0, 0, True, True), (1, 0, 0, True, True), (8, 0, 0, True, False), (9, 0, 0, False, True),
+      (16, 0, 0, False, False), (14, 0, 0, False, False), (29, 0, 0, False, True), (30, 0, 0, True, False), (36, 0, 0, False, False),
       (10, 20, 0, False, True), (10, 21, 0, True, False), (10, 0, 11, False, True), (10, 0, 14, True, False),
       (10, 0, 22, False, True), (10, 0, 24, True, False), (63, 31, 31, True, True), (0, 0, 0, True, True),
     ):
@@ -210,6 +210,7 @@ class TestChCan(TestCase):
 
   def test_directional_availability_and_lane_marking_blocks(self):
     for lane, auto, expected in (
+      (8, 8, (True, False)), (9, 8, (False, True)), (16, 8, (False, False)),
       (29, 8, (False, True)), (30, 8, (True, False)),
       (10, 6, (True, False)), (10, 7, (False, True)), (10, 8, (True, True)),
       (10, 21, (False, False)), (10, 26, (False, True)), (10, 27, (True, False)),
@@ -223,9 +224,10 @@ class TestChCan(TestCase):
         self.assertEqual((gate.turnIntent, gate.plannerState), (1, 5))
         self.assertEqual((state.laneChangeLeftAllowed, state.laneChangeRightAllowed), expected)
         self.assertEqual(tuple(adapter.lane_gate.ch_available(d, BASE + 1) for d in (-1, 1)), expected)
-        if lane == 10:
+        if lane in (8, 9, 10, 16):
           self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
           self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+        if lane == 10:
           for side, allowed in zip(("Left", "Right"), expected, strict=True):
             blocks, _ = describe_lane_gate(gate, side)
             if allowed:

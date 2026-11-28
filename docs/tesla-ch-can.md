@@ -83,9 +83,10 @@ CH 请求受阻时不回退到导航来绕过限制，CH 请求会打断导航�
 ## CH 变道门控
 
 `0x247.laneChangeState` 放行值（`ch_lane_gate.py` 的 `SIDES`）：左侧 8（左侧可用）/ 10（双侧可用）/ 27（正在向左变道），
-右侧 9（右侧可用）/ 10 / 28（正在向右变道）。只有显式阻挡值会阻止该侧（`TeslaLanePermissionCheck`）：14（盲区有车）、
-左 29 / 右 30（该侧受阻）和 36（盲区限制）。其他值（道路不适合、分叉、超声波、模式无效、未知等）只作为已跳过显示，从不阻止。
-`0x399` 同样只有下表的障碍值阻止。
+右侧 9（右侧可用）/ 10 / 28（正在向右变道）。以下新鲜状态会阻止该侧（`TeslaLanePermissionCheck`）：物理阻挡 14（盲区有车）、
+左 29 / 右 30（该侧受阻）和 36（盲区限制，同时计入障碍和路口转弯阻挡），以及单侧许可/线型限制：左侧 9（仅右可用）、右侧 8（仅左可用）
+与双侧 16（车道线类型限制，不计入障碍或路口转弯阻挡）。其他值（道路不适合、分叉、超声波、模式无效、未知等）只作为已跳过显示，从不阻止。
+`0x399` 除下表障碍值外，6（仅左可用）/ 7（仅右可用）/ 21（实线）/ 26（左线型）/ 27（右线型）同样按侧阻止变道许可。
 
 | 报文 | 左 | 右 | 开关 | 含义 |
 | --- | --- | --- | --- | --- |
@@ -163,10 +164,10 @@ CH GPS: 等待报文
 ## 自动超车（需求 5，`TeslaAutoOvertake`）
 
 `openpilot/sunnypilot/selfdrive/controls/lib/tesla_ch_overtake.py` 的 `TeslaAutoOvertake` 只决定何时、往哪边超车；
-`TurnSignalArbiter` 拥有 `0x249`，优先级 `0x24A` > 导航 > 自动超车。条件全部满足并**连续保持 3 s**（同一方向，评估间隔不超过 250 ms）才发一次拨杆脉冲：
+`TurnSignalArbiter` 拥有 `0x249`：封闭道路/高速或 `0x238` 缺失/未匹配时走 `0x24A` > 导航；确认普通道路（`0x238` 1.5 s 内新鲜且非受控通行）且开启自动超车时屏蔽 `0x24A`、由导航 > 自动超车控制。条件全部满足并**连续保持 3 s**（同一方向，评估间隔不超过 250 ms）才发一次拨杆脉冲：
 
 - 开关开、`chEnabled`、C3 enabled 且 latActive、`canValid`，没有转向/油门/刹车、没有转向灯，`modelV2.meta.laneChangeState == off`。
-- 新鲜、校验通过的 0x238 表示道路匹配且非受控通行，前车与本车均在移动，`0 < vCruise ≤ V_CRUISE_MAX` 且 `vCruise - vEgo ≥ 2.5 m/s`。
+- 新鲜（1.5 s 内）、校验通过的 0x238 表示道路匹配且非受控通行，`vEgo ≥ 30 km/h` 且前车在移动，`0 < vCruise ≤ V_CRUISE_MAX` 且 `vCruise - vEgo ≥ 2.5 m/s`。
 - 慢前车：`0x5D9 mux 4` 新鲜，`0 < leadTargetDx ≤ 55 m`，VxRel 必须有效且 `≤ +1.0 m/s`（不超远离或速度未知的车），`vCruise - (vEgo + VxRel) ≥ 3 m/s`。
 - 曲率 `|modelV2.action.desiredCurvature| < 0.0025`；没有导航变道请求 / 导航打灯 / 导航占用转向灯，没有新鲜的 `0x24A` 左右意图或待发请求。
 - 输入都是有限值，`modelV2` 有效且 200 ms 内新鲜，曲率有限。
@@ -210,7 +211,7 @@ card 把 `0x309` / `0x2F8` 解码进 `teslaLaneGate`，并附带真实样本年�
 - `ws://<phone>:7071/v1`：`XlinkCompanionGpsPusher`（标准库 RFC 6455 客户端）主动连接手机上 xlink 的 C3CompanionServer。
   手机地址取 bigmodeld 已建立的 7070 连接对端，否则取 `BigmodelServerHost`。有 token 时先发
   `{"type": "hello", "proto": 1, "device": <hostname>, "token": <token>}`，之后每个新定位发
-  `{"type": "gps", "seq", "valid", "lat", "lon", "alt", "acc_m", "bearing_deg", "speed_mps", "fix_age_ms", "sat_used": 0, "source": "tesla_ch_can"}`，
+  `{"type": "gps", "seq", "valid", "lat", "lon", "alt", "acc_m", "bearing_deg", "speed_mps", "fix_age_ms", "motion_valid", "sat_used": 0, "source": "tesla_ch_can"}`，
   此处 `valid` 要求年龄 ≤ 500 ms。端口不可达时按 1 s → 15 s 指数退避。握手校验 `HTTP/1.1 101`、`Upgrade: websocket`、
   `Connection: upgrade` 和 `Sec-WebSocket-Accept`；读帧有总时限，单帧最大 64 KiB，服务端帧不得带掩码；回应 ping，收到 close 后回送并断开。
   畸形或超大帧直接关闭连接。phonelinkd 退出时停止推送并关闭 HTTP 服务，SSE 和推送线程立即结束。

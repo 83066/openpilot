@@ -113,8 +113,8 @@ class TurnSignalArbiter:
     gate: TeslaChLaneGate.snapshot() for auto-overtake, None while it is off."""
     sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
     allowed = car_control.enabled and car_control.latActive and not driver_input(cs)
-    # An explicit fresh CH block on the requested side holds the 0x24A request; its fresh intent still forbids opposite navigation.
-    stock_signal = not self.auto_overtake.enabled or (gate is not None and gate.ordinaryRoad is False)
+    # Suppress stock 0x24A only on confirmed ordinary roads while auto-overtake is active; keep 0x24A on highways or when 0x238 is absent/unmatched.
+    stock_signal = not (self.auto_overtake.enabled and gate is not None and gate.ordinaryRoad is True)
     ch_sends = self.ch.update(cs, allowed and stock_signal, now_ns,
                               lambda name: ch_available(LEFT if name == "left" else RIGHT, now_ns))
     # CH wins while it signals. A fresh but blocked CH request only blocks navigation in the opposite direction.

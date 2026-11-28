@@ -21,9 +21,14 @@ class TestLanePermission(OpenpilotTestCase):
     for status in range(64):
       adapter.observe_can([(STAMP + status, [lane_frame(status)])])
       adapter.publish_state(state, STAMP + 100)
-      # Only the explicit blind-spot / side-blocked states restrict; every other state stays visible as skipped.
-      assert state.laneChangeLeftAllowed == (status not in (14, 29, 36)), status
-      assert state.laneChangeRightAllowed == (status not in (14, 30, 36)), status
+      # Explicit blind-spot / side-blocked and directional availability states (8/9/16) restrict permission;
+      # only obstacle/side-blocked states (14/29/30/36) raise obstacle or turn blocks.
+      assert state.laneChangeLeftAllowed == (status not in (9, 14, 16, 29, 36)), status
+      assert state.laneChangeRightAllowed == (status not in (8, 14, 16, 30, 36)), status
+      assert state.laneChangeLeftObstacle == (status in (14, 29, 36)), status
+      assert state.laneChangeRightObstacle == (status in (14, 30, 36)), status
+      assert state.laneTurnLeftBlocked == (status in (14, 29, 36)), status
+      assert state.laneTurnRightBlocked == (status in (14, 30, 36)), status
       for side, available in (('Left', (8, 10, 27)), ('Right', (9, 10, 28))):
         blocks, ignored = describe_lane_gate(state.teslaLaneGate, side)
         shown = [r for r in blocks + ignored if r.startswith(f'0x247 availability={status}:')]

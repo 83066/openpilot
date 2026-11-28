@@ -138,19 +138,25 @@ class TestTurnSignalPriority(TestCase):
     self.assertFalse(self.arbiter.ch.armed)
 
   def test_navigation_tap_blocks_only_on_fresh_explicit_ch_block(self):
-    # Missing/stale data and every non-explicit state allow a right navigation tap.
+    # Missing/stale data and non-blocking states allow a right navigation tap.
     for status, stamp in ((10, 0), (10, BASE - 800_000_000), (30, BASE - 800_000_000), (2, BASE - 800_000_000),
-                          (0, BASE), (1, BASE), (4, BASE), (5, BASE), (6, BASE), (7, BASE), (8, BASE), (9, BASE), (10, BASE),
-                          (16, BASE), (27, BASE), (28, BASE), (29, BASE), (63, BASE)):
+                          (0, BASE), (1, BASE), (4, BASE), (5, BASE), (6, BASE), (7, BASE), (9, BASE), (10, BASE),
+                          (27, BASE), (28, BASE), (29, BASE), (63, BASE)):
       with self.subTest(allow_status=status, stamp=stamp):
         self.setUp()
         self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = status, stamp
         self.assertEqual(self.send()[0].dat[2] & 15, 2)
-    # Only explicit fresh CH blocks (blind spot occupied, right blocked, blind-spot restriction) stop the right tap.
-    for status in (14, 30, 36):
+    # Explicit fresh CH permission/obstacle blocks (only-left 8, blind spot 14/36, solid line 16, right blocked 30) stop the right tap.
+    for status in (8, 14, 16, 30, 36):
       with self.subTest(block_status=status):
         self.setUp()
         self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = status, BASE
+        self.assertEqual(self.send(), [])
+    # Fresh 0x399 right-side permission blocks (only-left 6, solid line 21, right lane type 27) also stop the right tap.
+    for auto in (6, 21, 27):
+      with self.subTest(right_auto_block=auto):
+        self.setUp()
+        self.adapter.lane_gate.auto_lane_status, self.adapter.lane_gate.auto_lane_status_ns = auto, BASE
         self.assertEqual(self.send(), [])
     # Fresh 0x247 slow target or 0x399 obstacle on the right also blocks the right tap.
     self.setUp()
@@ -175,7 +181,7 @@ class TestTurnSignalPriority(TestCase):
   def test_ch_pulse_blocked_only_by_explicit_ch_block(self):
     for status in range(64):
       with self.subTest(lane_status=status):
-        blocked = status in (14, 29, 36)
+        blocked = status in (9, 14, 16, 29, 36)
         self.assertEqual(self.ch_left_pulse(lane_status=status), [] if blocked else [6])
         ch = self.arbiter.ch
         if blocked:

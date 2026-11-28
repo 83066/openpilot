@@ -105,7 +105,7 @@ def test_stale_or_invalid_motion_reports_no_heading_or_speed():
     assert data["valid"] and not data["motion_valid"], name
     assert (data["bearing_deg"], data["speed_mps"], data["speed_kph"], data["hdop"]) == (None, None, None, None), (name, data)
     message = bridge.companion_gps_message(BASE + 1_610 * MS)
-    assert (message["bearing_deg"], message["speed_mps"]) == (None, None), name
+    assert not message["motion_valid"] and (message["bearing_deg"], message["speed_mps"]) == (None, None), name
   # Fresh motion that ages out after it was read also stops being reported.
   car, bridge = Car(), ChGpsBridge()
   car.can(BASE, position_frame(), motion_frame())
@@ -127,9 +127,10 @@ def test_payload_formats_and_validity():
                   "source": "tesla_ch_can"}
   message = bridge.companion_gps_message(BASE + 25 * MS)
   assert message == {"type": "gps", "seq": 1, "valid": True, "lat": LAT, "lon": LON, "alt": 0.0, "acc_m": 1.8,
-                     "bearing_deg": 358.28125, "speed_mps": 0.586, "fix_age_ms": 25, "sat_used": 0, "source": "tesla_ch_can"}
+                     "bearing_deg": 358.28125, "speed_mps": 0.586, "fix_age_ms": 25, "motion_valid": True,
+                     "sat_used": 0, "source": "tesla_ch_can"}
   assert list(message) == ["type", "seq", "valid", "lat", "lon", "alt", "acc_m", "bearing_deg", "speed_mps", "fix_age_ms",
-                           "sat_used", "source"]
+                           "motion_valid", "sat_used", "source"]
   assert bridge.http_payload(BASE + 1_500 * MS, True, "c3")["valid"]
   assert not bridge.http_payload(BASE + 1_501 * MS, True, "c3")["valid"]  # HTTP: stale after 1.5 s
   assert bridge.companion_gps_message(BASE + 500 * MS)["valid"] and not bridge.companion_gps_message(BASE + 501 * MS)["valid"]

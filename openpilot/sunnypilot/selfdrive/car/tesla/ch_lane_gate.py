@@ -21,6 +21,7 @@ DIAGNOSTIC_KEYS = (LANE_ADDRESS, VISUAL_DEBUG_ADDRESS, STATUS2_ADDRESS, (CAR_LOG
                    GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS, 0x238)
 NAV_STATE_FRESH_NS = 500_000_000
 GPS_FRESH_NS = 1_500_000_000
+ROAD_CONTEXT_FRESH_NS = 1_500_000_000  # 0x238 UI_driverAssistMapData repeats at 2 Hz; survive 2 missed frames
 NEAR_SIDE_TARGET_NS = 1_500_000_000
 NEAR_SIDE_MIN_M, NEAR_SIDE_MAX_M = 1, 8
 BLINDSPOT_CLEAR, BLINDSPOT_SNA = 0, 3  # 0x399 DAS_blindSpotRear{Left,Right}: 1/2 = warning levels
@@ -61,11 +62,12 @@ REQUEST_REASONS = {20: "Left target vehicle too slow", 21: "Right target vehicle
                    12: "Right ultrasound blocked", 13: "Right blind-spot camera blocked", 15: "Right ultrasound and camera blocked"}
 REQUEST_CHECKS = {code: "TeslaLaneRequestCheck" if code in (20, 21) else "TeslaLaneSideCheck" for code in REQUEST_REASONS}
 
-# side: (0x247 available/in-progress states, 0x247 request statuses, 0x399 obstacle states, 0x247 explicit block states).
-# Only the explicit laneChangeState blocks (blind spot occupied / side blocked / blind-spot restriction) may block; every other
-# state (road not suitable, fork, sonics, invalid mode, unknown, ...) stays visible as skipped and never blocks.
+# side: (0x247 available/in-progress states, 0x247 request statuses, 0x399 obstacle states, 0x247 physical obstruction states).
+# Physical obstructions (14/29/30/36) also set laneChange*Obstacle and block junction turns. Directional availability (8/9)
+# and lane-marking type (16) block only lane-change permission for the disallowed side, matching 0x399 6/7/21/26/27.
 SIDES = {"Left": ((8, 10, 27), (20, 7, 8, 10), (11, 13, 15, 22, 23), (14, 29, 36)),
          "Right": ((9, 10, 28), (21, 12, 13, 15), (12, 14, 16, 24, 25), (14, 30, 36))}
+LANE_PERMISSION_BLOCKS = {"Left": (9, 14, 16, 29, 36), "Right": (8, 14, 16, 30, 36)}
 FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data received",
                  "nav": "Navigation lane change: 0x247 has not confirmed availability"}
 
@@ -114,7 +116,7 @@ def _side_codes(gate, side: str) -> tuple[list, list]:
   if not gate.laneStatusFresh:
     ignored.insert(0, ("stale",) if gate.laneStatusSeen else ("missing",))
   elif gate.laneStatus not in available:
-    explicit = gate.laneStatus in explicit_blocks
+    explicit = gate.laneStatus in LANE_PERMISSION_BLOCKS[side]
     (blocks if explicit and check_permission else ignored).insert(0, ("availability", gate.laneStatus))
   return blocks, ignored
 
@@ -317,7 +319,7 @@ class TeslaChLaneGate:
     auto_fresh = _fresh(self.auto_lane_status_ns, now_ns)
     raw_left = (self.auto_lane_value >> 4) & 3 if auto_fresh else None
     raw_right = (self.auto_lane_value >> 6) & 3 if auto_fresh else None
-    road, fresh = self._diagnostic(0x238, now_ns)
+    road, fresh = self._diagnostic(0x238, now_ns, ROAD_CONTEXT_FRESH_NS)
     matched = fresh and bool(road & (1 << 28)) and 1 <= ((road >> 3) & 7) <= 6
     ordinary_road = not (road & (1 << 37)) if matched else None
     gate = SimpleNamespace(ordinaryRoad=ordinary_road, chEnabled=self.enabled, laneStatusFresh=self._lane_fresh(now_ns), laneStatus=self.lane_status,

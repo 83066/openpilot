@@ -44,6 +44,7 @@ OVERTAKE_CONFIRM_NS = 3_000_000_000
 OVERTAKE_COOLDOWN_NS = 15_000_000_000
 OVERTAKE_SHOW_NS = 5_000_000_000  # the HUD keeps "Overtaking" this long, then shows the cooldown
 EVAL_GAP_NS = 250_000_000  # a longer gap between evaluations restarts the dwell
+MIN_SPEED = 30.0 * CV.KPH_TO_MS  # avoid triggering overtakes in low-speed traffic crawls
 MIN_CRUISE_GAP, MIN_LEAD_GAP = 2.5, 3.0  # m/s below set speed: ego, and the lead
 MAX_LEAD_DX, MAX_LEAD_VX_REL = 55.0, 1.0
 MIN_VIEW_RANGE = 25  # m, 0x239 DAS_virtualLaneViewRange
@@ -142,7 +143,7 @@ class TeslaAutoOvertake:
         str(model.meta.laneChangeState) != 'off'):
       return self._set(OvertakeState.OFF, OvertakeReason.NONE)
     v_cruise = cs.vCruise * CV.KPH_TO_MS
-    if (not (math.isfinite(cs.vEgo) and math.isfinite(v_cruise)) or cs.vEgo <= 0. or not 0 < cs.vCruise <= V_CRUISE_MAX or
+    if (not (math.isfinite(cs.vEgo) and math.isfinite(v_cruise)) or cs.vEgo < MIN_SPEED or not 0 < cs.vCruise <= V_CRUISE_MAX or
         v_cruise - cs.vEgo < MIN_CRUISE_GAP):
       return self._set(OvertakeState.OFF, OvertakeReason.LOW_SPEED)
     # Only a valid closing-or-matching vxRel counts: never overtake a lead that is pulling away or of unknown speed.

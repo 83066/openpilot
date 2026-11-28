@@ -19,6 +19,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.map_contro
 from openpilot.common.test import OpenpilotTestCase
 
 MAP_TARGET_EIGHT_POINTS_FIXTURE = Path(__file__).parents[6] / "selfdrive/bigmodeld/tests/fixtures/map_target_eight_points.json"
+MAP_TARGET_PROFILE_FIXTURE = Path(__file__).parents[6] / "selfdrive/bigmodeld/tests/fixtures/map_target_profile.json"
 
 MapState = VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.MapState
 
@@ -87,6 +88,16 @@ class TestSmartCruiseControlMap(OpenpilotTestCase):
     # 第 0 点是沿路线 0 m，目标速度最小 → 11.111 m/s
     self.assertAlmostEqual(self.scc_m.v_target, 11.111, delta=1e-3)
     # 状态机下一拍（v_cruise > v_target）才从 enabled 进 turning
+    self.scc_m.update(True, False, 25.0, 0.0, 30.0)
+    self.assertTrue(self.scc_m.is_active)
+
+  def test_bigmodeld_curvature_profile_payload(self):
+    # BGM1 v5: 10 m signed curvature profile produced by C++ MapTargetWriter (test_nav_outputs.cc)
+    payload = MAP_TARGET_PROFILE_FIXTURE.read_text()
+    self.mem_params.put("NavMapTargetVelocities", payload, block=True)
+    self.scc_m.update(True, False, 25.0, 0.0, 30.0)
+    # Peak |k| = 0.0125 /m -> sqrt(2.0 / 0.0125) = 12.649 m/s within braking horizon
+    self.assertAlmostEqual(self.scc_m.v_target, (2.0 / 0.0125) ** 0.5, delta=1e-3)
     self.scc_m.update(True, False, 25.0, 0.0, 30.0)
     self.assertTrue(self.scc_m.is_active)
 

@@ -111,8 +111,9 @@ class TurnSignalArbiter:
     elif now_ns - self.nav_verify_ns >= NAV_TURN_VERIFY_NS:
       self._retry_nav_turn()
 
-  def _track_lane_change_completion(self, cs, car_control, now_ns: int, sm_now_ns: int, gate) -> None:
-    """Arm one bounded same-side 0x249 cancel tap when a completed lane change leaves the blinker latched on."""
+  def _track_lane_change_completion(self, cs, car_control, now_ns: int, sm_now_ns: int, gate, turn_available=None) -> None:
+    """Arm one bounded same-side 0x249 cancel tap when a completed lane change leaves the blinker latched on.
+    turn_available: the physical-obstacle CH gate (same verdict as laneChange*Obstacle); None skips the CH obstacle check."""
     try:
       model_v2 = self.sm['modelV2']
     except KeyError:
@@ -149,7 +150,8 @@ class TurnSignalArbiter:
       left = completed_dir == LEFT
       duration_ok = self.lc_started_ns > 0 and now_ns - self.lc_started_ns >= LANE_CHANGE_MIN_COMPLETE_NS
       prob_ok = (not self.lc_has_desire_state) or self.lc_prob_seen
-      aborted_by_obstacle = bool((cs.leftBlindspot if left else cs.rightBlindspot) or raw_blindspot_warn(gate, completed_dir))
+      aborted_by_obstacle = bool((cs.leftBlindspot if left else cs.rightBlindspot) or raw_blindspot_warn(gate, completed_dir) or
+                                 (turn_available is not None and not turn_available(completed_dir, now_ns)))
       own_blinker = cs.leftBlinker if left else cs.rightBlinker
       opposite_blinker = cs.rightBlinker if left else cs.leftBlinker
       stalk_capable = self.ch.enabled or self.nav_enabled or self.auto_overtake.enabled
@@ -246,8 +248,9 @@ class TurnSignalArbiter:
     gate: TeslaChLaneGate.snapshot() for auto-overtake, None while it is off.
     traffic_control: TeslaTrafficControlObserver.snapshot() for the auto-overtake traffic-control veto (optional)."""
     sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
+    # Only an explicit physical-obstacle gate marks a lane change as aborted: ch_available also blocks on lines and slow targets.
+    self._track_lane_change_completion(cs, car_control, now_ns, sm_now_ns, gate, turn_available)
     turn_available = ch_available if turn_available is None else turn_available
-    self._track_lane_change_completion(cs, car_control, now_ns, sm_now_ns, gate)
     # Updated every cycle (before any early return) so the route latch dead-reckons continuously.
     if self.auto_overtake.enabled:
       route_decision = self.route_policy.update(self.sm, cs.vEgo, now_ns, sm_now_ns, self.prefer_log_time)

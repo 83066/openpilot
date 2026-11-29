@@ -43,7 +43,7 @@ from openpilot.selfdrive.modeld.modeld import (ChestnutGpuState, get_action_from
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
-from openpilot.sunnypilot.modeld_v2.ch_big_gate import ChBigGate
+from openpilot.sunnypilot.modeld_v2.ch_big_gate import ChBigGate, ch_blocked_sides
 from openpilot.sunnypilot.modeld_v2.big_model import (SourceBlender, BigReplyLatch,
                                                       ms_since_eof, nanos_since_boot, select_frame)
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
@@ -522,17 +522,8 @@ def main(demo=False):
       cs = sm['carState']
       sp_fresh = CP.brand == 'tesla' and sm.all_checks(['carStateSP'])
       sp_state = sm['carStateSP']
-      in_turn_band = DH.lane_turn_controller.in_turn_band(cs.vEgo)
-      in_lane_change = DH.lane_change_state == log.LaneChangeState.laneChangeStarting
-      if in_turn_band:
-        left_ch_blocked = sp_fresh and sp_state.laneTurnLeftBlocked and desire != log.Desire.turnLeft
-        right_ch_blocked = sp_fresh and sp_state.laneTurnRightBlocked and desire != log.Desire.turnRight
-      elif in_lane_change:
-        left_ch_blocked = sp_fresh and sp_state.laneChangeLeftObstacle
-        right_ch_blocked = sp_fresh and sp_state.laneChangeRightObstacle
-      else:
-        left_ch_blocked = sp_fresh and not sp_state.laneChangeLeftAllowed
-        right_ch_blocked = sp_fresh and not sp_state.laneChangeRightAllowed
+      # Read before update_desire_helper below, so it matches DesireHelper's own point-of-no-return frame.
+      ch_blocked, ch_classify_gate = ch_blocked_sides(sp_fresh, sp_state, DH, cs.vEgo, desire)
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
       gate = sp_state.teslaLaneGate if sp_fresh else None
       ch_obstacle_avoid = bool(gate is not None and gate.chEnabled and
@@ -555,9 +546,9 @@ def main(demo=False):
         action_t=(lat_action_t, long_action_t),
         # Above the turn band outside a lane change, the veto depends on the CH block category (with hysteresis).
         reject_big=ch_gate.frame(
-          (left_ch_blocked, right_ch_blocked), (cs.leftBlinker, cs.rightBlinker),
+          ch_blocked, (cs.leftBlinker, cs.rightBlinker),
           lambda: bool(latch.navigation_flags(meta_main.timestamp_eof) & 8) if latch is not None else False,
-          sp_state.teslaLaneGate if sp_fresh and not (in_turn_band or in_lane_change) else None))
+          ch_classify_gate))
       model_output = frame.model_output
       action = log.ModelDataV2.Action(desiredCurvature=float(frame.desired_curvature),
                                       desiredAcceleration=float(frame.desired_acceleration), shouldStop=bool(frame.should_stop))

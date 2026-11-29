@@ -126,6 +126,12 @@ def _side_codes(gate, side: str) -> tuple[list, list]:
   return blocks, ignored
 
 
+def _physical_obstacle(code, side: str) -> bool:
+  """A blocking code that sets laneChange*Obstacle (mid-lane-change recheck). Slow targets 20/21 only gate the start."""
+  return (code[0] == "auto" or (code[0] == "request" and REQUEST_CHECKS[code[1]] == "TeslaLaneSideCheck") or
+          (code[0] == "availability" and code[1] in SIDES[side][3]))
+
+
 def valid_tesla_checksum(address: int, data: bytes, checksum_byte: int = 7) -> bool:
   """Standard Tesla additive checksum: address bytes plus every other data byte, mod 256."""
   return len(data) > checksum_byte and tesla_checksum(address, SimpleNamespace(start_bit=checksum_byte * 8), data) == data[checksum_byte]
@@ -371,10 +377,8 @@ class TeslaChLaneGate:
     right, _ = _side_codes(gate, "Right")
     state_sp.laneChangeLeftAllowed = not left
     state_sp.laneChangeRightAllowed = not right
-    state_sp.laneChangeLeftObstacle = any(
-      code[0] in ("request", "auto") or (code[0] == "availability" and code[1] in SIDES["Left"][3]) for code in left)
-    state_sp.laneChangeRightObstacle = any(
-      code[0] in ("request", "auto") or (code[0] == "availability" and code[1] in SIDES["Right"][3]) for code in right)
+    state_sp.laneChangeLeftObstacle = any(_physical_obstacle(code, "Left") for code in left)
+    state_sp.laneChangeRightObstacle = any(_physical_obstacle(code, "Right") for code in right)
     nav_turn_signal = nav_owned and nav_turn_signal_pulse
     state_sp.laneTurnLeftBlocked = self._turn_blocked("Left", gate, sm_now_ns, nav_turn_signal)
     state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, sm_now_ns, nav_turn_signal)

@@ -29,7 +29,8 @@ def test_each_obstacle_switch_both_sides():
       a.lane_gate.checks[key] = enabled
       a.publish_state(state, 1_000_000_001)
       assert getattr(state, f'laneChange{side}Allowed') == (not enabled)
-      assert getattr(state, f'laneChange{side}Obstacle') == enabled
+      # Slow targets (TeslaLaneRequestCheck) block the start only and are never mid-lane-change obstacles.
+      assert getattr(state, f'laneChange{side}Obstacle') == (enabled and key != 'TeslaLaneRequestCheck')
       blocks, ignored = describe_lane_gate(state.teslaLaneGate, side)
       assert bool(blocks) == enabled
       assert bool(ignored) == (not enabled)

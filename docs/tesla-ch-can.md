@@ -99,7 +99,10 @@ CH 请求受阻时不回退到导航来绕过限制，CH 请求会打断导航�
 
 `requestedBehaviorStatus` 9/14（盲区摄像头无效）和 11/16（车道线类型）**不**当作侧方障碍，不阻止，
 避免把摄像头失效或车道线类型误判成“旁边有车”。上表除慢车 20/21 外都计入 `laneChange*Obstacle` 和路口转弯阻止
-`laneTurn*Blocked`；慢车 20/21 只计入 `laneChange*Obstacle`。关闭对应开关后，原因显示为已跳过。
+`laneTurn*Blocked`；慢车 20/21 只在变道起步时通过 `laneChange*Allowed` 阻止，不计入 `laneChange*Obstacle`，
+因此不会触发变道中的障碍复检、手机大模型否决或路口转弯阻止。关闭对应开关后，原因显示为已跳过。
+变道中的障碍复检和同侧手机大模型否决只在 `laneChangeStarting` 的前 1.0 秒（`LANE_CHANGE_RECHECK_TIME_MAX`）内生效；
+过了这个点就完成变道、不再中止，对侧障碍仍会否决手机大模型。变道结束时该侧仍有上述物理障碍，视为障碍中止，不发送自动关闭转向灯的拨杆。
 缺失或过期数据放行，HUD 显示为已跳过（missing/stale）。
 
 开启车头侧方目标检查后，同侧连续两帧 `0x5D9 mux4` 在 1.5 秒内均报告 `0 < Dx ≤ 所设阈值`，会暂缓该侧变道起步及导航变道拨杆请求。

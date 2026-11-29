@@ -28,11 +28,13 @@ def reason_text(state):
 
 class TestObstaclePath(OpenpilotTestCase):
   def test_packets_cache_card_desire_and_display(self):
-    for req, alc, left_blocked, right_blocked in (
-      (0, 0, False, False), (20, 0, True, False), (21, 0, False, True),
-      (0, 11, True, False), (0, 12, False, True), (0, 13, True, False),
-      (0, 14, False, True), (0, 22, True, False), (0, 24, False, True),
-      (20, 24, True, True), (21, 14, False, True),
+    # (0x247 request, 0x399 status, left/right start blocked, left/right physical obstacle). Slow targets 20/21 block the
+    # start only: they never set laneChange*Obstacle, so they never abort a lane change already in progress.
+    for req, alc, left_blocked, right_blocked, left_obstacle, right_obstacle in (
+      (0, 0, False, False, False, False), (20, 0, True, False, False, False), (21, 0, False, True, False, False),
+      (0, 11, True, False, True, False), (0, 12, False, True, False, True), (0, 13, True, False, True, False),
+      (0, 14, False, True, False, True), (0, 22, True, False, True, False), (0, 24, False, True, False, True),
+      (20, 24, True, True, False, True), (21, 14, False, True, False, True),
     ):
       adapter = ch_adapter(lane_frame(10, req), auto_frame(alc))
       # A later unrelated bus 1 frame must retain both independently timestamped states.
@@ -40,7 +42,7 @@ class TestObstaclePath(OpenpilotTestCase):
       state = messaging.new_message('carStateSP').carStateSP
       adapter.publish_state(state, STAMP + 1)
       assert (state.laneChangeLeftAllowed, state.laneChangeRightAllowed) == (not left_blocked, not right_blocked)
-      assert (state.laneChangeLeftObstacle, state.laneChangeRightObstacle) == (left_blocked, right_blocked)
+      assert (state.laneChangeLeftObstacle, state.laneChangeRightObstacle) == (left_obstacle, right_obstacle)
       cs = SimpleNamespace(vEgo=15., leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False,
                            brakePressed=False, steeringPressed=False, steeringTorque=0.)
       lines = reason_text(state)
@@ -48,7 +50,7 @@ class TestObstaclePath(OpenpilotTestCase):
         assert f'0x247 request status={req}' in lines
       if alc:
         assert f'0x399 lane change status={alc}' in lines
-      for left, blocked in ((True, left_blocked), (False, right_blocked)):
+      for left, blocked, obstacle in ((True, left_blocked, left_obstacle), (False, right_blocked, right_obstacle)):
         dh = DesireHelper()
         dh.alc.update_params = lambda: None
         dh.alc.lane_change_set_timer = AutoLaneChangeMode.HALF_SECOND
@@ -63,12 +65,12 @@ class TestObstaclePath(OpenpilotTestCase):
         assert dh.lane_change_state == (LaneChangeState.preLaneChange if blocked else LaneChangeState.laneChangeStarting)
         if blocked:
           dh.lane_change_state = LaneChangeState.laneChangeStarting
-          dh.update(cs, True, 1., left_obstacle=left_blocked, right_obstacle=right_blocked)
-          assert dh.lane_change_state == LaneChangeState.preLaneChange
-          assert dh.desire == 0
+          dh.update(cs, True, 1., left_obstacle=state.laneChangeLeftObstacle, right_obstacle=state.laneChangeRightObstacle)
+          assert dh.lane_change_state == (LaneChangeState.preLaneChange if obstacle else LaneChangeState.laneChangeStarting)
+          assert (dh.desire == 0) == obstacle
           dh.alc.lane_change_recheck = False
           dh.lane_change_state = LaneChangeState.laneChangeStarting
-          dh.update(cs, True, 1., left_obstacle=left_blocked, right_obstacle=right_blocked)
+          dh.update(cs, True, 1., left_obstacle=state.laneChangeLeftObstacle, right_obstacle=state.laneChangeRightObstacle)
           assert dh.lane_change_state == LaneChangeState.laneChangeStarting
       # Turning CH CAN off revokes cached reasons; without explicit CH data nothing blocks.
       adapter.configure_ch(False, False)
@@ -76,6 +78,63 @@ class TestObstaclePath(OpenpilotTestCase):
       assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
       assert not state.laneChangeLeftObstacle and not state.laneChangeRightObstacle
       assert '0x247 no valid data received' in reason_text(state)
+
+  def test_recheck_point_of_no_return(self):
+    """A real CH obstacle aborts laneChangeStarting only before LANE_CHANGE_RECHECK_TIME_MAX; past it the change finishes."""
+    from openpilot.common.realtime import DT_MDL
+    from openpilot.selfdrive.controls.lib.desire_helper import LANE_CHANGE_RECHECK_TIME_MAX, LANE_CHANGE_START_TIME
+    assert LANE_CHANGE_RECHECK_TIME_MAX == LANE_CHANGE_START_TIME == 1.0
+    adapter = ch_adapter(lane_frame(30), auto_frame(0))  # 0x247 30: right side blocked (physical)
+    state = messaging.new_message('carStateSP').carStateSP
+    adapter.publish_state(state, STAMP + 1)
+    assert state.laneChangeRightObstacle and not state.laneChangeLeftObstacle
+    cs = SimpleNamespace(vEgo=15., leftBlinker=False, rightBlinker=True, leftBlindspot=False, rightBlindspot=False,
+                         brakePressed=False, steeringPressed=False, steeringTorque=0.)
+
+    def started():
+      dh = DesireHelper()
+      dh.alc.update_params = lambda: None
+      dh.alc.lane_change_set_timer = AutoLaneChangeMode.HALF_SECOND
+      dh.alc.lane_change_recheck = True
+      dh.lane_turn_controller.update_params = lambda: None
+      dh.lane_turn_controller.enabled = False
+      for _ in range(40):
+        dh.update(cs, True, 1., lane_change_speed_min=0.)
+        if dh.lane_change_state == LaneChangeState.laneChangeStarting:
+          return dh
+      raise AssertionError("lane change never started")
+
+    # The obstacle appears after `clean` clear frames of laneChangeStarting.
+    outcomes = {}
+    for clean in range(int(LANE_CHANGE_RECHECK_TIME_MAX / DT_MDL) + 5):
+      dh = started()
+      for _ in range(clean):
+        dh.update(cs, True, 1., lane_change_speed_min=0.)
+      assert dh.lane_change_state == LaneChangeState.laneChangeStarting
+      abortable = dh.in_abortable_lane_change
+      assert abortable == (dh.lane_change_timer < LANE_CHANGE_RECHECK_TIME_MAX)
+      dh.alc.prev_lane_change = True
+      dh.alc.lane_change_wait_timer = 0.3
+      dh.update(cs, True, 1., lane_change_speed_min=0., left_obstacle=state.laneChangeLeftObstacle,
+                right_obstacle=state.laneChangeRightObstacle)
+      outcomes[clean] = dh.lane_change_state
+      if abortable:
+        assert dh.lane_change_state == LaneChangeState.preLaneChange, clean
+        assert dh.desire == 0
+        # Item 2 kept: a pre-cutoff abort still re-arms auto lane change on this blinker.
+        assert dh.alc.prev_lane_change is False and dh.alc.lane_change_wait_timer == 0.0
+      else:
+        # Past the point of no return the obstacle (and a right blind spot) never pulls the car back.
+        for _ in range(10):
+          cs.rightBlindspot = True
+          dh.update(cs, True, 1., lane_change_speed_min=0., right_obstacle=True)
+          assert dh.lane_change_state == LaneChangeState.laneChangeStarting, clean
+          assert dh.desire != 0
+        cs.rightBlindspot = False
+    assert LaneChangeState.preLaneChange in outcomes.values() and LaneChangeState.laneChangeStarting in outcomes.values()
+    first_committed = min(k for k, v in outcomes.items() if v == LaneChangeState.laneChangeStarting)
+    assert all(v == LaneChangeState.preLaneChange for k, v in outcomes.items() if k < first_committed)
+    assert abs(first_committed * DT_MDL - LANE_CHANGE_RECHECK_TIME_MAX) <= DT_MDL + 1e-9
 
   def test_availability_reasons_and_expiry(self):
     adapter = ch_adapter(lane_frame(30, 21), auto_frame(14))
@@ -119,7 +178,7 @@ class TestObstaclePath(OpenpilotTestCase):
         gate.checks[key] = enabled
         adapter.publish_state(state, STAMP + 1)
         assert getattr(state, f'laneChange{side}Allowed') == (not enabled)
-        assert getattr(state, f'laneChange{side}Obstacle') == enabled
+        assert getattr(state, f'laneChange{side}Obstacle') == (enabled and key != 'TeslaLaneRequestCheck')
         assert bool(describe_lane_gate(state.teslaLaneGate, side)[1]) == (not enabled)
         assert state.teslaLaneGate.disabledChecksMask == CHECK_BITS['TeslaLaneNearSideCheck'] | (0 if enabled else CHECK_BITS[key])
       # A second independent blocker still wins when this one is disabled.
@@ -134,9 +193,9 @@ class TestObstaclePath(OpenpilotTestCase):
         adapter = ch_adapter(lane_frame(10, req), auto_frame(alc))
         state = messaging.new_message('carStateSP').carStateSP
         adapter.publish_state(state, STAMP + 1)
-        # 0x247 9/14 (camera invalid) and 11/16 (lane type) are never side obstacles.
-        assert state.laneChangeLeftObstacle == (req in (20, 7, 8, 10) or alc in (11, 13, 15, 22, 23))
-        assert state.laneChangeRightObstacle == (req in (21, 12, 13, 15) or alc in (12, 14, 16, 24, 25))
+        # 0x247 9/14 (camera invalid), 11/16 (lane type) and 20/21 (slow target) are never side obstacles.
+        assert state.laneChangeLeftObstacle == (req in (7, 8, 10) or alc in (11, 13, 15, 22, 23))
+        assert state.laneChangeRightObstacle == (req in (12, 13, 15) or alc in (12, 14, 16, 24, 25))
     # A short same-ID frame neither replaces, renews nor revokes the cached 8-byte CH state.
     for invalid in (auto_frame(0, dlc=3), auto_frame(0, dlc=7), lane_frame(1, dlc=7)):
       adapter = ch_adapter(lane_frame(10), auto_frame(14))

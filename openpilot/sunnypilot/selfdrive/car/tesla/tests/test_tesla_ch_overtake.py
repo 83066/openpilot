@@ -505,3 +505,59 @@ class TestOvertakePulse(TestCase):
     self.adapter.turn_signals.sm.logMonoTime['modelV2'] = t
     self.adapter.observe_can([(t, [(0x249, stock(self.counter & 15), 1), (0x311, warning(bits=0b0100), 0)])])
     self.assertEqual(self.adapter.control_sends(self.cs, CC, t), [])
+
+  def finish_lane_change(self, direction, *end_frames, ch_available=None):
+    """Hold laneChangeStarting 1.25 s with the blinker latched, then leave it with end_frames on bus 1 (raw 0x399 blind spot
+    clear, CarState blind spot clear). ch_available: call TurnSignalArbiter.update on the last frame without turn_available.
+    Returns the 0x249 cancel-tap sends of the last frame."""
+    self.setUp()
+    left = direction == "left"
+    meta = self.adapter.turn_signals.sm['modelV2'].meta
+    meta.laneChangeState, meta.laneChangeDirection = "laneChangeStarting", direction
+    meta.desireState = [0.0, 0.0, 0.0, 0.8 if left else 0.0, 0.0 if left else 0.8]
+    setattr(self.cs, "leftBlinker" if left else "rightBlinker", True)
+    status = warning(bits=0b0001 if left else 0b0100)
+    t = BASE
+    for i in range(26):
+      t = BASE + i * STEP
+      if i == 25:
+        meta.laneChangeState = "preLaneChange"
+        meta.desireState = [0.0] * 5
+      self.counter += 1
+      self.adapter.turn_signals.sm.logMonoTime['modelV2'] = t
+      self.adapter.turn_signals.sm.logMonoTime['modelDataV2SP'] = t
+      self.adapter.observe_can([(t, [(0x249, stock(self.counter & 15), 1), (0x311, status, 0), *(end_frames if i == 25 else ())])])
+      if i == 25 and ch_available is not None:
+        sends = self.adapter.turn_signals.update(self.cs, CC, t, ch_available, t, self.adapter.lane_gate.snapshot(t))
+      else:
+        sends = self.adapter.control_sends(self.cs, CC, t)
+    return [s.dat[2] & 15 for s in sends if s.address == 0x249]
+
+  def test_ch_obstacle_abort_does_not_cancel_blinker(self):
+    for direction in ("left", "right"):
+      baseline = self.finish_lane_change(direction)
+      self.assertTrue(baseline, direction)  # a clean completion taps the same-side cancel
+      left = direction == "left"
+      # Physical CH obstacles on the completed side: the lane change was aborted, keep the driver's blinker on.
+      obstacles = ((auto_frame(15 if left else 16, blindspot=(0, 0)), "0x399 side obstacle"),
+                   (auto_frame(22 if left else 24, blindspot=(0, 0)), "0x399 TTC"),
+                   (auto_frame(13 if left else 14, blindspot=(0, 0)), "0x399 front obstacle"),
+                   (lane_frame(10, 7 if left else 12), "0x247 ultrasound"),
+                   (lane_frame(10, 10 if left else 15), "0x247 ultrasound+camera"),
+                   (lane_frame(29 if left else 30), "0x247 side blocked"),
+                   (lane_frame(36), "0x247 blind-spot restriction"))
+      for frame, name in obstacles:
+        with self.subTest(direction=direction, obstacle=name):
+          self.assertEqual(self.finish_lane_change(direction, frame), [])
+      # Lane-change-only blocks (slow target, line type, no lane) and an opposite-side obstacle are not aborts.
+      others = ((lane_frame(10, 20 if left else 21), "0x247 slow target"),
+                (lane_frame(10, 11 if left else 16), "0x247 line type"),
+                (auto_frame(26 if left else 27, blindspot=(0, 0)), "0x399 line type"),
+                (lane_frame(9 if left else 8), "0x247 other side only"),
+                (auto_frame(16 if left else 15, blindspot=(0, 0)), "0x399 opposite side obstacle"))
+      for frame, name in others:
+        with self.subTest(direction=direction, block=name):
+          self.assertEqual(self.finish_lane_change(direction, frame), baseline)
+      # Callers that omit turn_available keep the old behavior: a non-obstacle ch_available block is not an abort.
+      with self.subTest(direction=direction, caller="no turn_available"):
+        self.assertEqual(self.finish_lane_change(direction, ch_available=lambda d, t: False), baseline)

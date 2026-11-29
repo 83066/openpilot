@@ -12,6 +12,9 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 1.0
+# Point of no return: past this much laneChangeStarting the obstacle recheck and the CH phone-model veto stop aborting
+# the active side, so the car finishes the lane change instead of reversing mid-straddle.
+LANE_CHANGE_RECHECK_TIME_MAX = LANE_CHANGE_START_TIME
 
 TURN_DESIRES = {
   TurnDirection.none: log.Desire.none,
@@ -51,6 +54,12 @@ class DesireHelper:
     self.alc = AutoLaneChangeController(self)
     self.lane_turn_controller = LaneTurnController(self)
     self.lane_turn_direction = TurnDirection.none
+
+  @property
+  def in_abortable_lane_change(self) -> bool:
+    """laneChangeStarting before the point of no return. modeld reads it before update(), which evaluates it before
+    advancing lane_change_timer, so both agree on the cutoff frame."""
+    return self.lane_change_state == LaneChangeState.laneChangeStarting and self.lane_change_timer < LANE_CHANGE_RECHECK_TIME_MAX
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -115,12 +124,13 @@ class DesireHelper:
           self.lane_change_prob_seen = False
 
       elif self.lane_change_state == LaneChangeState.laneChangeStarting:
+        abortable = self.in_abortable_lane_change
         self.lane_change_timer += DT_MDL
         if lane_change_prob >= 0.02:
           self.lane_change_prob_seen = True
         left = self.lane_change_direction == LaneChangeDirection.left
         blocked = (carstate.leftBlindspot or left_obstacle) if left else (carstate.rightBlindspot or right_obstacle)
-        if self.alc.lane_change_recheck and blocked:
+        if self.alc.lane_change_recheck and blocked and abortable:
           # Withdraw the lane-change desire; never command a reverse maneuver.
           self.lane_change_state = LaneChangeState.preLaneChange
           self.lane_change_timer = 0.0

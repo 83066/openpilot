@@ -168,6 +168,9 @@ class TestTurnVeto(TestCase):
       adapter.publish_state(state, now)
       self.assertEqual(gate.turn_available(-1, now), not state.laneTurnLeftBlocked, case)
       self.assertEqual(gate.turn_available(1, now), not state.laneTurnRightBlocked, case)
+      # The post-lane-change blinker cancel reads turn_available as the physical-obstacle verdict: it must match laneChange*Obstacle.
+      self.assertEqual((state.laneChangeLeftObstacle, state.laneChangeRightObstacle),
+                       (state.laneTurnLeftBlocked, state.laneTurnRightBlocked), case)
     # Route 82: NO_LANES, one-side-only, solid line, lane-marking type and slow targets restrict lane changes, not turns.
     for case in ({'lane': 3}, {'lane': 8}, {'lane': 9}, {'lane': 16}, {'request': 11}, {'request': 16}, {'request': 20},
                  {'request': 21}, {'auto': 1}, {'auto': 6}, {'auto': 7}, {'auto': 21}, {'auto': 26}, {'auto': 27}):

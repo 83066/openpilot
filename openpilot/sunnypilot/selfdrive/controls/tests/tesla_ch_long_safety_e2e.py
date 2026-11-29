@@ -384,19 +384,54 @@ def test_real_planner_envelope(params):
   matched = [r for r in d.trace if abs(r.v - 10.0) < 0.5]
   toggles = sum(1 for a, b in zip(d.trace, d.trace[1:]) if a.active != b.active)
   a_hold = [r.a_cmd for r in matched]
+  a_settled = [r.a_cmd for r in matched[-100:]]
   print(f"  match: closing 5 -> {abs(d.v - 10.0):.2f} m/s off, gap {d.gap:.1f} m, active toggles {toggles}, "
-        f"a_cmd range while matched [{min(a_hold):.2f}, {max(a_hold):.2f}]")
+        f"a_cmd settled [{min(a_settled):.2f}, {max(a_settled):.2f}]")
   check("match: activated and never collided", bool(active_idx) and min(r.gap for r in d.trace) > 2.0)
   check("match: envelope active continuously once on (no release/re-enter chatter)", toggles == 1 and d.trace[-1].active)
   check("match: reaches closing < 0.5 m/s and keeps holding", len(matched) * DT >= 5.0 and all(r.active for r in matched))
-  check("match: no sawtooth while matched (bounded accel, speed within +-1 m/s of the lead)",
-        max(abs(x) for x in a_hold) < 1.0 and all(abs(r.v - 10.0) < 1.0 for r in matched))
+  check("match: no sawtooth while matched (settled accel near 0, no sharp re-accel, speed within +-1 m/s)",
+        max(abs(x) for x in a_settled) < 0.25 and max(a_hold) < 1.0 and all(abs(r.v - 10.0) < 1.0 for r in matched))
   check("match: never speeds up past the lead while held", all(r.v <= 15.0 + 1e-6 for r in d.trace))
   d.v_lead = lambda t: 20.0
   d.run(1.2)
   check("match: lead pulling away (vx_rel > +0.5) releases cleanly to v_cruise",
         not d.trace[-1].active and abs(d.trace[-1].v_target - d.v_cruise) < 1e-3 and
         any(r.reason == "receding" for r in d.trace))
+
+  # 3b. Opus regression: 25 m/s matching 20 m/s lead starting 30 m ahead (jerk undershoot gives vx_rel > +0.5 while close).
+  d_close = Drive(params, 25.0, 30.0, v_lead=lambda t: 20.0)
+  d_close.h.adapter.configure_ch(True, False)
+  d_close.run(20.0)
+  toggles_close = sum(1 for a, b in zip(d_close.trace, d_close.trace[1:]) if a.active != b.active)
+  min_gap_close = min(r.gap for r in d_close.trace)
+  print(f"  25->20@30m: min_gap {min_gap_close:.2f} m, toggles {toggles_close}, end_v {d_close.v:.2f} m/s")
+  check("25->20@30m: never rear-ends and no receding sawtooth", min_gap_close > 5.0 and toggles_close == 1 and d_close.trace[-1].active)
+
+  # 3c. Opus regression: 25 m/s approaching 15 m/s lead at 60 m with conservative jerk lag & scaled decel_limit.
+  d_hwy = Drive(params, 25.0, 60.0, v_lead=lambda t: 15.0)
+  d_hwy.h.adapter.configure_ch(True, False)
+  d_hwy.run(20.0)
+  toggles_hwy = sum(1 for a, b in zip(d_hwy.trace, d_hwy.trace[1:]) if a.active != b.active)
+  min_gap_hwy = min(r.gap for r in d_hwy.trace)
+  print(f"  25->15@60m: min_gap {min_gap_hwy:.2f} m, toggles {toggles_hwy}, min_a_cmd {min(r.a_cmd for r in d_hwy.trace):.2f}")
+  check("25->15@60m: keeps healthy margin without sawtooth", min_gap_hwy > 12.0 and toggles_hwy == 1)
+
+  # 3d. Opus regression: 25 m/s approaching 15 m/s lead that accelerates gently (+0.5 m/s^2) up to 30 m/s.
+  d_acc = Drive(params, 25.0, 60.0, v_lead=lambda t: min(30.0, 15.0 + 0.5 * max(0.0, t - 3.0)))
+  d_acc.h.adapter.configure_ch(True, False)
+  d_acc.run(25.0)
+  toggles_acc = sum(1 for a, b in zip(d_acc.trace, d_acc.trace[1:]) if a.active != b.active)
+  print(f"  25->acc lead: min_gap {min(r.gap for r in d_acc.trace):.2f} m, toggles {toggles_acc}, end_active {d_acc.trace[-1].active}")
+  check("25->acc lead: no receding chatter and releases once lead exceeds v_cruise",
+        min(r.gap for r in d_acc.trace) > 10.0 and toggles_acc == 2 and not d_acc.trace[-1].active)
+
+  # 3e. Opus regression: 15 m/s approaching stopped lead at 80 m now comes to a full stop.
+  d_15 = Drive(params, 15.0, 80.0, v_lead=lambda t: 0.0)
+  d_15.h.adapter.configure_ch(True, False)
+  d_15.run(20.0)
+  print(f"  15->0@80m: min_gap {min(r.gap for r in d_15.trace):.2f} m, end_v {d_15.v:.2f} m/s")
+  check("15->0@80m: stops cleanly before the stopped lead", min(r.gap for r in d_15.trace) > 1.0 and d_15.v < 0.05)
 
 
 def test_clock_and_stamp(params):

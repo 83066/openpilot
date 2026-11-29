@@ -38,9 +38,10 @@ FALLBACK_MIN_GAP_NS = 800_000_000  # gate without carLogMux4MonoTime: a changed 
 MAX_CURVATURE = 0.005  # 1/m
 CRUISE_MARGIN_MS = 1.0  # ignore leads within this of the set speed
 D_MARGIN_MIN, D_MARGIN_HEADWAY_S = 8.0, 1.5
-A_COMFORT = 2.0  # m/s^2: the envelope's decel, and the cruise decel limit while it binds
-JERK_RAMP = 1.0  # m/s^3: conservative planner cruise jerk (J_CRUISE_VALS is 0.6..1.6); the decel ramp costs closing * A_COMFORT / JERK_RAMP / 2 m
-JERK_LAG_MAX_M = 20.0
+A_COMFORT = 2.0  # m/s^2: nominal envelope decel; decel_limit scales up to A_DECEL_MAX when required
+A_DECEL_MAX = 3.0  # m/s^2: conservative cap below emergency AEB to bound 1 Hz false-positive risk while covering lag
+JERK_RAMP = 0.6  # m/s^3: min of J_CRUISE_VALS (0.6..1.6); conservative decel-ramp distance closing * A_COMFORT / JERK_RAMP / 2
+JERK_LAG_MAX_M = 45.0
 AUTO_OVERTAKE_ACTIVE = (2, 3)  # OvertakeState.OVERTAKING_LEFT / RIGHT
 
 
@@ -57,6 +58,7 @@ class TeslaChLongSafety:
     self.reason = "off"
     self.v_cap = math.inf
     self._binding = False
+    self._a_limit = -A_COMFORT
     self._enter_dx = 0.0
     self._lead_id = None
     self._lead_v = 0.0
@@ -74,8 +76,8 @@ class TeslaChLongSafety:
     self.enabled = self.params.get_bool("TeslaChLongSafety") and self.params.get_bool("TeslaChCan")
 
   def decel_limit(self, a_min: float) -> float:
-    """Cruise decel limit: while the envelope binds, at least the decel it assumes."""
-    return min(a_min, -A_COMFORT) if self._binding else a_min
+    """Cruise decel limit: while the envelope binds, at least the decel required (clamped to [A_COMFORT, A_DECEL_MAX])."""
+    return min(a_min, self._a_limit) if self._binding else a_min
 
   def _reset_confirm(self) -> None:
     self._hazard_id = None
@@ -83,7 +85,7 @@ class TeslaChLongSafety:
     self._confirmed = False
 
   def _release(self, reason: str, v_cruise: float) -> float:
-    self.active, self.reason, self.v_cap, self._binding = False, reason, v_cruise, False
+    self.active, self.reason, self.v_cap, self._binding, self._a_limit = False, reason, v_cruise, False, -A_COMFORT
     self._lead_id = None
     self._reset_confirm()
     return v_cruise
@@ -153,12 +155,10 @@ class TeslaChLongSafety:
       return self._release("no_lead", v_cruise)
     if frame_id != self._lead_id:
       # The lead's own speed is fixed when its frame is first seen: v_ego + a stale vx_rel would read a braking ego as a slowing lead.
+      # Note: if the lead brakes hard between 1 Hz frames, dead-reckoned dx can be optimistic by up to ~0.5 * a_lead * 1^2 m.
       self._lead_id, self._lead_v, self._closing0 = frame_id, max(0.0, v_ego + vx_rel), max(0.0, -vx_rel)
     v_lead = self._lead_v
-    if self.active:
-      if vx_rel > RECEDING_VX_REL:
-        return self._release("receding", v_cruise)
-    else:
+    if not self.active:
       if v_ego < MIN_EGO_SPEED:
         return self._release("slow", v_cruise)
       if lead_dx > MAX_LEAD_DX or vx_rel > -MIN_CLOSING or v_lead >= v_cruise - CRUISE_MARGIN_MS:
@@ -193,15 +193,20 @@ class TeslaChLongSafety:
     stopped_lead = v_lead < STOP_LEAD_SPEED
     if stopped_lead and dx <= d_margin:
       v_safe = 0.0  # held at the stop line: a stopped lead is 0, never the noisy 0.1 m/s reading
+    if stopped_lead and self.active:
+      # Never bounce v_safe upward as closing->0 shrinks the jerk-lag margin (prevents double-stop creep toward a stopped car).
+      v_safe = min(v_safe, self.v_cap)
     if cs.standstill and not stopped_lead:
       return self._release("standstill", v_cruise)
 
     if not self.active:
       if v_safe >= v_cruise:
-        self.reason, self.v_cap, self._binding = "clear", v_cruise, False
+        self.reason, self.v_cap, self._binding, self._a_limit = "clear", v_cruise, False, -A_COMFORT
         return v_cruise
       self.active, self._enter_dx, self._confirmed = True, lead_dx, True
-    elif v_safe >= v_cruise and lead_dx > max(MAX_LEAD_DX, self._enter_dx * FAR_DX_FACTOR):
-      return self._release("clear", v_cruise)
+    elif v_safe >= v_cruise and (vx_rel > RECEDING_VX_REL or lead_dx > max(MAX_LEAD_DX, self._enter_dx * FAR_DX_FACTOR)):
+      return self._release("receding" if vx_rel > RECEDING_VX_REL else "clear", v_cruise)
+    a_req = max(0.0, v_ego * v_ego - v_lead * v_lead) / (2.0 * max(dx - D_MARGIN_MIN, 1.0))
+    self._a_limit = -min(max(a_req, A_COMFORT), A_DECEL_MAX)
     self.reason, self.v_cap, self._binding = "active", v_safe, v_safe < v_cruise
     return v_safe

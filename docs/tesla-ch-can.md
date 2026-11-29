@@ -171,17 +171,13 @@ CH GPS: 等待报文
 ## 0x5D9 纵向辅助安全（`TeslaChLongSafety`）
 
 `openpilot/sunnypilot/selfdrive/controls/lib/tesla_ch_long_safety.py` 的 `TeslaChLongSafety` 只在视觉大模型漏检或明显高估慢车/静止车距离时，
-用 1 Hz 的 `0x5D9 mux 4` 本车道前车 `leadTargetDx` / `leadTargetVxRel` 给出保守限速包络；不替代大模型和雷达前车识别，也不直接刹车。
-它由 SP 层 `LongitudinalPlannerSP.update_targets` 作为巡航目标的候选限速并入（`v_target <= v_cruise`），不改动上游 `longitudinal_planner.py`，
-默认 MPC 与 legacy MPC 通用；退出时直接放回 `v_cruise`，由 `get_cruise_accel` 自行平滑加速。参数每约 1 s 刷新，需 `TeslaChLongSafety` 与 `TeslaChCan` 同时开启。
+用 1 Hz 的 `0x5D9 mux 4` 本车道前车 `leadTargetDx` / `leadTargetVxRel` 给出保守限速包络；不替代大模型和雷达前车识别，也不替代原车 AEB。
+它由 SP 层 `LongitudinalPlannerSP.update_targets` 作为巡航目标的候选限速并入（`v_target <= v_cruise`），同时通过 `LongitudinalPlannerSP.cruise_decel_limit`（上游 `longitudinal_planner.py` 仅 1 行调用）和 legacy/Experimental/TN-NoDEC 后端的 `cruise_min_accel` 将巡航减速度下限按所需减速度放宽至 `[-2.0, -3.0] m/s²`（保守低于紧急 AEB 以限制 1 Hz 误报冲击）。参数每约 1 s 刷新，需 `TeslaChLongSafety` 与 `TeslaChCan` 同时开启。
 
-- 输入：`carStateSP.teslaLaneGate` 的 `chEnabled`、`carLogMux4Fresh`、`leadTargetDx`、`leadTargetVxRel(Valid)`、`autoOvertakeState`；
-  帧龄 ≤ 1.8 s（`carLogMux4Ns` 存在时按其与 `boottime_ns()` 计算；消息暂无该字段时以读数变化为新帧），避免 2.5 s 窗口拖尾。
-- 视觉已看到则让行：`radarState.leadOne.present` 且 `dRel ≤ leadTargetDx + 12 m`；`radarState` 无效时也让行。
-- 立即让行并清零确认：未激活纵向/踩电门/静止/`vEgo < 3 m/s`；转向灯、`laneChangeState != off`、自动超车中；`|desiredCurvature| > 0.005` 或非有限；
-  VxRel 无效、`Dx ≤ 0` 或 `> 80 m`、接近速度 `< 0.5 m/s`、`v_lead ≥ vCruise − 1 m/s`。
-- 危险判定：`ttc = Dx / 接近速度 ≤ 6 s` 或 `Dx ≤ max(18, 1.8·vEgo)`；需连续两帧不同的 `0x5D9` 危险样本（间隔 ≤ 2 s），
-  `Dx ≤ 30 m` 且 `ttc ≤ 3 s` 时单帧即可激活；条件解除立即清除。
+- 输入与时间戳：`carStateSP.teslaLaneGate` 的 `chEnabled`、`carLogMux4Fresh`、`carLogMux4MonoTime`（@59，`CLOCK_BOOTTIME`）、`leadTargetDx`、`leadTargetVxRel(Valid)`、`autoOvertakeState`；以 `sm.logMonoTime['carState']` 计算帧龄（进入 ≤ 1.8 s、保持 ≤ 2.2 s），确保实车与 `process_replay` 一致；旧日志无时间戳时降级为读数变化检测。
+- 视觉已看到则让行：`radarState.leadOne.present` 且 `dRel ≤ leadTargetDx + 12 m`；未激活且 `radarState` 无效时也让行。
+- 进入与保持分离：进入要求 `vEgo ≥ 3 m/s`、接近速度 `≥ 0.5 m/s`、`0 < Dx ≤ 80 m`、`v_lead < vCruise − 1 m/s`、危险判定（`ttc ≤ 6 s` 或 `Dx ≤ max(18, 1.8·vEgo)`）且连续两帧不同样本确认（`Dx ≤ 30 m` 且 `ttc ≤ 3 s` 时单帧快通道）。一旦激活即持续保持（含低速 `< 3 m/s`、跟停静止前车与匹配前车速度，静止前车包络单调不反弹防二次蠕行），仅在驾驶员接管/退出、转向灯/变道/超车、急弯（`|desiredCurvature| > 0.005`）、过期、视觉接管、目标消失，或 `v_safe ≥ vCruise` 且目标明显远离/拉远时释放。
+- 物理边界说明：`0x5D9` 只有 1 Hz 刷新与 80 m 触发量程，帧间前车急刹可带来约 `0.5·a·1² m` 推算偏差，高速对静止目标只能起碰撞缓解/降速兜底作用，无法保证高速全停。
 - 包络：`d_margin = max(8, 1.5·v_lead)`，`d_avail = max(0, Dx − d_margin)`，`v_safe = sqrt(v_lead² + 2·2.0·d_avail)`，限制在 `[v_lead, vCruise]`，仅当 `v_safe < vCruise` 才输出。
 
 验证：`python openpilot/sunnypilot/selfdrive/controls/tests/tesla_ch_long_safety_e2e.py`（Params → 真实 `LongitudinalPlannerSP` → 设置页，离线）。

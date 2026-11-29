@@ -14,11 +14,14 @@ the phone does not expose port 7071.
 """
 import base64
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import select
 import socket
 import struct
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -352,13 +355,42 @@ def companion_peer(params=None, proc_tcp_path: str = "/proc/net/tcp", proc_root:
   return peers[0] if peers else configured_host(params)
 
 
+class MdnsPhone:
+  def __init__(self):
+    self.expires = 0.0
+    self.host = None
+
+  def __call__(self):
+    if time.monotonic() >= self.expires:
+      self.expires = time.monotonic() + 15
+      self.host = None
+      try:
+        output = subprocess.run(["avahi-browse", "-rpt", "_bigmodel._tcp"], capture_output=True, timeout=4).stdout
+      except (OSError, subprocess.TimeoutExpired):
+        return None
+      for line in output.decode(errors="replace").splitlines():
+        f = line.split(";")
+        if len(f) >= 9 and f[0] == "=" and f[2] == "IPv4" and f[4] == "_bigmodel._tcp" and f[8] == str(BGM1_PORT):
+          try:
+            self.host = str(ipaddress.IPv4Address(f[7]))
+          except ValueError:
+            continue
+          break
+    return self.host
+
+
 class XlinkCompanionGpsPusher:
-  def __init__(self, bridge: ChGpsBridge, peer_fn, token_fn=lambda: None, device: str = "", port: int = COMPANION_PORT):
+  def __init__(self, bridge: ChGpsBridge, peer_fn, token_fn=lambda: None, device: str = "", port: int = COMPANION_PORT,
+               *, params=None, branch: str = "", discover=None):
     self.bridge = bridge
     self.peer_fn = peer_fn
     self.token_fn = token_fn
-    self.device = device
     self.port = port
+    self.params = params
+    self.identity = {"dongle_id": device, "branch": branch}
+    self.discover = discover
+    self.vehicle = (False, "unknown", 0.0)
+    self.status = None
     self.sent = 0
     self.connects = 0
     self._stop = threading.Event()
@@ -366,18 +398,62 @@ class XlinkCompanionGpsPusher:
   def stop(self) -> None:
     self._stop.set()
 
-  def _session(self, sock: socket.socket, peer: str, stop: threading.Event) -> None:
-    token = self.token_fn()
-    if token:
-      sock.sendall(ws_frame(json.dumps({"type": "hello", "proto": 1, "device": self.device, "token": token}).encode()))
-    last_seq = self.bridge.snapshot().seq  # only fixes that arrive while connected
+  def _status(self, value):
+    if self.params is not None and value != self.status:
+      self.params.put("XlinkCompanionStatus", value, block=True)
+    self.status = value
+
+  def _code(self):
+    return self.params.get("XlinkCompanionPairCode") if self.params is not None else None
+
+  def _session(self, sock, peer, stop, token, code):
+    def send(message):
+      sock.sendall(ws_frame(json.dumps(message, separators=(",", ":"), allow_nan=False).encode()))
+
+    last_seq = self.bridge.snapshot().seq
+    send({"type": "hello", "proto": 1, **self.identity, "token": "" if code else token, "pair_code": code or ""})
+    opcode, payload = ws_read_frame(sock, from_server=True)
+    ack = json.loads(payload) if opcode == 1 else None
+    if not isinstance(ack, dict) or ack.get("type") != "hello_ack" or type(ack.get("ok")) is not bool:
+      raise WebSocketError("invalid hello_ack")
+    if not ack["ok"]:
+      if code and self._code() == code:
+        self.params.remove("XlinkCompanionPairCode")
+      error = ack.get("error")
+      self._status(error if error in ("ERR_AUTH", "ERR_PROTOCOL", "ERR_TOKEN_SAVE") else "ERR_AUTH")
+      return
+    issued = ack.get("token", "")
+    if issued or code:
+      if not isinstance(issued, str) or not re.fullmatch("[0-9a-fA-F]{64}", issued):
+        raise WebSocketError("invalid issued token")
+      try:
+        self.params.put("XlinkCompanionToken", issued, block=True)
+      except (OSError, RuntimeError):
+        if code and self._code() == code:
+          self.params.remove("XlinkCompanionPairCode")
+        self._status("ERR_TOKEN_SAVE")
+        return
+      if code and self._code() == code:
+        self.params.remove("XlinkCompanionPairCode")
+    self._status("Connected")
+    next_status = 0.0
     while not stop.is_set():
-      seq = self.bridge.wait_for_update(last_seq, 1.0)
+      now = time.monotonic()
+      if now >= next_status:
+        if self._code():
+          return
+        moved = self.peer_fn()
+        if moved and moved != peer:
+          return
+        onroad, gear, speed = self.vehicle
+        send({"type": "device_status", **self.identity, "onroad": onroad, "gear": gear, "v_ego_mps": speed})
+        next_status = now + 1
+      seq = self.bridge.wait_for_update(last_seq, max(0, next_status - time.monotonic()))
       if seq != last_seq:
         last_seq = seq
         message = self.bridge.companion_gps_message(self.bridge.clock_ns())
         if message is not None and message["fix_age_ms"] is not None and message["fix_age_ms"] < COMPANION_MAX_AGE_MS:
-          sock.sendall(ws_frame(json.dumps(message, separators=(",", ":")).encode()))
+          send(message)
           self.sent += 1
       while select.select([sock], [], [], 0)[0]:  # drain: answer pings, leave on close
         opcode, payload = ws_read_frame(sock, from_server=True)
@@ -386,9 +462,6 @@ class XlinkCompanionGpsPusher:
           return
         if opcode == 0x9:
           sock.sendall(ws_frame(payload, 0xA))
-      moved = self.peer_fn()
-      if moved and moved != peer:
-        return  # the phone moved: reconnect to the new peer
 
   def run(self, stop: threading.Event | None = None) -> None:
     """Until stop (or self.stop()) is set."""
@@ -397,23 +470,23 @@ class XlinkCompanionGpsPusher:
     stop = self._stop
     delay = BACKOFF_MIN_S
     while not stop.is_set():
-      peer = self.peer_fn()
-      if not peer:
-        stop.wait(delay)
-        delay = min(delay * 2, BACKOFF_MAX_S)
+      token, code = self.token_fn(), self._code()
+      if not (token or code):
+        if self.status not in ("ERR_AUTH", "ERR_PROTOCOL", "ERR_TOKEN_SAVE"):
+          self._status("Unpaired")
+        stop.wait(1)
         continue
-      try:
-        sock = ws_connect(peer, self.port)
-      except OSError:
-        stop.wait(delay)  # 7071 not exposed yet: near-zero CPU
-        delay = min(delay * 2, BACKOFF_MAX_S)
-        continue
-      self.connects += 1
-      delay = BACKOFF_MIN_S
-      try:
-        with sock:
-          sock.settimeout(WS_TIMEOUT_S)
-          self._session(sock, peer, stop)
-      except OSError:
-        pass
+      self._status("Pairing" if code else "Connecting")
+      peer = self.peer_fn() or (self.discover and self.discover())
+      if peer:
+        try:
+          with ws_connect(peer, self.port) as sock:
+            self.connects += 1
+            self._session(sock, peer, stop, token, code)
+        except (OSError, ValueError):
+          self._status("Connection failed")
+        if self.status == "Connected":
+          self._status("Disconnected")
+          delay = BACKOFF_MIN_S
       stop.wait(delay)
+      delay = min(delay * 2, BACKOFF_MAX_S)

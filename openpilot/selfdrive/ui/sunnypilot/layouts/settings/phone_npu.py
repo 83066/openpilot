@@ -69,7 +69,14 @@ class PhoneNpuItems:
                                   lambda: bitrate_label(self._get_param("BigmodelEncoderBitrate")),
                                   lambda: tr("Per-camera HEVC bitrate (road + wide, total is 2x). Default 2 Mbps per camera (~4 Mbps total). Higher needs stronger Wi-Fi or USB tethering."),
                                   callback=self._cycle_bitrate)
-    self.items = [self.status, self.host, self.bitrate]
+    self._pair_error = False
+    self.companion = button_item_sp(lambda: tr("Xlink Companion / Pair"),
+                                    lambda: tr("Enter 6 digits") if self._pair_error else
+                                    tr("Pairing") if self._get_param("XlinkCompanionPairCode") else
+                                    tr(self._get_param("XlinkCompanionStatus") or "Unpaired"),
+                                    lambda: tr("Enter the six-digit pairing code shown on the phone."),
+                                    callback=self._edit_pair)
+    self.items = [self.status, self.host, self.bitrate, self.companion]
     for item in self.items:
       item.set_visible(lambda: not ui_state.chestnut_present)
 
@@ -79,6 +86,17 @@ class PhoneNpuItems:
     if cached is None or now >= cached[0]:
       cached = self._param_cache[key] = (now + 0.5, ui_state.params.get(key))
     return cached[1]
+
+  def _edit_pair(self):
+    InputDialogSP(tr("Xlink Companion"), tr("Enter the six-digit pairing code shown on the phone."),
+                  current_text="", callback=self._on_pair).show()
+
+  def _on_pair(self, result, text):
+    if result == DialogResult.CONFIRM:
+      self._pair_error = re.fullmatch(r"[0-9]{6}", text) is None
+      if not self._pair_error:
+        ui_state.params.put("XlinkCompanionPairCode", text, block=True)
+        self._param_cache.pop("XlinkCompanionPairCode", None)
 
   def _edit_host(self):
     current = (ui_state.params.get("BigmodelServerHost") or "").strip()

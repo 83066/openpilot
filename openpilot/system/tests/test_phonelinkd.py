@@ -245,8 +245,8 @@ def test_sample_loop_ingests_only_valid_car_state_gps(monkeypatch):
     monkeypatch.setattr(phonelinkd, "time", SimpleNamespace(monotonic=lambda: 100.2))
     with pytest.raises(StopIteration):
       phonelinkd.sample_loop(SampleBuffer(), bridge)
-    assert created["args"] == (["modelDataV2SP", "carStateSP"],)
-    assert created["kwargs"] == {"ignore_alive": ["carStateSP"], "ignore_avg_freq": ["carStateSP"]}
+    assert created["args"] == (["modelDataV2SP", "carStateSP", "deviceState", "carState"],)
+    assert created["kwargs"] == {"ignore_alive": ["carStateSP", "deviceState", "carState"], "ignore_avg_freq": ["carStateSP", "deviceState", "carState"]}
     assert sm.update.call_args.args == (100,)
     if not valid:
       assert bridge.snapshot().seq == 0  # an invalid carStateSP is never a fix
@@ -318,7 +318,7 @@ def test_main_stops_pusher_and_server_on_exit(monkeypatch):
     def shutdown(self): events.append("shutdown")
 
   class Pusher:
-    def __init__(self, *args): pass
+    def __init__(self, *args, **kwargs): pass
     def run(self, stop): pass
     def stop(self): events.append("pusher.stop")
 
@@ -333,3 +333,22 @@ def test_main_stops_pusher_and_server_on_exit(monkeypatch):
     phonelinkd.main()
   assert events[:2] == ["pusher.stop", "shutdown"] and events[-1] == "close"
   publisher.terminate.assert_called_once()
+
+
+@pytest.mark.parametrize("started,gear,speed,expected", [
+  (True, "drive", 5.0, ("drive", 5.0)),
+  (True, "sport", float("nan"), ("unknown", 0.0)),
+  (False, "drive", 5.0, ("unknown", 0.0)),
+])
+def test_companion_vehicle_state(monkeypatch, started, gear, speed, expected):
+  sm = Mock()
+  sm.update.side_effect = [None, StopIteration]
+  sm.updated = {"modelDataV2SP": False, "deviceState": True, "carState": True}
+  sm.valid = sm.alive = {"deviceState": True, "carState": True}
+  states = {"deviceState": SimpleNamespace(started=started), "carState": SimpleNamespace(gearShifter=gear, vEgo=speed)}
+  sm.__getitem__ = Mock(side_effect=states.__getitem__)
+  monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: sm)
+  pusher = SimpleNamespace()
+  with pytest.raises(StopIteration):
+    phonelinkd.sample_loop(SampleBuffer(), pusher=pusher)
+  assert pusher.vehicle == (started, *expected)

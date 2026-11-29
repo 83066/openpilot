@@ -60,6 +60,12 @@ def test_items_persist_and_hide_with_chestnut():
       items._on_host(DialogResult.CONFIRM, "")
       assert not items._host_error and not params.get("BigmodelServerHost")  # empty reads back as None = Auto
       assert items.host.action_item.text == "Auto (mDNS)"
+      for code in ("12345", "１２３４５６", "12345a"):
+        items._on_pair(DialogResult.CONFIRM, code)
+        assert not params.get("XlinkCompanionPairCode")
+      items._on_pair(DialogResult.CONFIRM, "012345")
+      assert params.get("XlinkCompanionPairCode") == "012345"
+      assert items.companion.action_item.text == "Pairing"
       items.bitrate.callback()
       assert params.get("BigmodelEncoderBitrate") == "1000000"
       assert items.bitrate.action_item.text == "1 Mbps ×2"

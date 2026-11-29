@@ -214,7 +214,8 @@ def test_find_bgm1_peers_and_companion_peer_and_token(tmp_path, monkeypatch):
 class MockCompanionServer:
   """Minimal RFC 6455 server standing in for xlink's C3CompanionServer at ws://<phone>:7071/v1."""
 
-  def __init__(self, bad_accept=False, ping=False):
+  def __init__(self, bad_accept=False, ping=False, ack=None):
+    self.ack = ack or {"type": "hello_ack", "ok": True}
     self.sock = socket.create_server(("127.0.0.1", 0))
     self.port = self.sock.getsockname()[1]
     self.messages: queue.Queue = queue.Queue()
@@ -240,8 +241,6 @@ class MockCompanionServer:
         response = ("HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade",
                     f"Sec-WebSocket-Accept: {'x' if self.bad_accept else accept}", "", "")
         conn.sendall("\r\n".join(response).encode())
-        if self.ping:
-          conn.sendall(bytes((0x89, 2)) + b"hi")  # unmasked server ping, right after the handshake
         try:
           while True:
             header = conn.recv(2, socket.MSG_PEEK)
@@ -252,7 +251,13 @@ class MockCompanionServer:
             if opcode == 0xA:
               self.pongs.append(payload)
             else:
-              self.messages.put(json.loads(payload))
+              msg = json.loads(payload)
+              if msg["type"] == "hello":
+                ack = json.dumps(self.ack, separators=(",", ":")).encode()
+                conn.sendall(bytes([0x81, len(ack)]) + ack)
+                if self.ping:
+                  conn.sendall(bytes((0x89, 2)) + b"hi")
+              self.messages.put(msg)
         except OSError:
           pass
 
@@ -272,13 +277,14 @@ def run_pusher(server, bridge, token=None):
   return pusher, stop, thread
 
 
-@pytest.mark.parametrize("token", [None, "secret"])
-def test_pusher_sends_each_new_fix_to_mock_companion(token):
+def test_pusher_sends_each_new_fix_to_mock_companion():
+  token = "a" * 64
   server, car, bridge = MockCompanionServer(ping=True), Car(), ChGpsBridge(time.monotonic_ns)
   pusher, stop, thread = run_pusher(server, bridge, token)
   try:
-    if token:
-      assert server.messages.get(timeout=2) == {"type": "hello", "proto": 1, "device": "c3", "token": "secret"}
+    assert server.messages.get(timeout=2) == {"type": "hello", "proto": 1, "dongle_id": "c3", "branch": "", "token": token, "pair_code": ""}
+    assert server.messages.get(timeout=2)["type"] == "device_status"
+    assert server.messages.get(timeout=2)["type"] == "device_status"
     for k in range(3):
       now = time.monotonic_ns()
       car.can(now, position_frame(lat=LAT + k * 1e-5), motion_frame())
@@ -322,10 +328,10 @@ def test_pusher_rejects_bad_handshake_and_backs_off(monkeypatch):
       return self.is_set()
 
   stop = Stop()
-  XlinkCompanionGpsPusher(ChGpsBridge(), lambda: "127.0.0.1", port=port).run(stop)
+  XlinkCompanionGpsPusher(ChGpsBridge(), lambda: "127.0.0.1", lambda: "a" * 64, port=port).run(stop)
   assert stop.waits == [1.0, 2.0, 4.0, 8.0, 15.0, 15.0, 15.0]
   stop = Stop()
-  XlinkCompanionGpsPusher(ChGpsBridge(), lambda: None).run(stop)  # no peer known
+  XlinkCompanionGpsPusher(ChGpsBridge(), lambda: None, lambda: "a" * 64).run(stop)  # no peer known
   assert stop.waits[-1] == 15.0
 
 
@@ -333,7 +339,7 @@ def test_pusher_reconnects_when_the_peer_moves():
   server, bridge = MockCompanionServer(), ChGpsBridge(time.monotonic_ns)
   peer = ["127.0.0.1"]
   stop = threading.Event()
-  pusher = XlinkCompanionGpsPusher(bridge, lambda: peer[0], port=server.port)
+  pusher = XlinkCompanionGpsPusher(bridge, lambda: peer[0], lambda: "a" * 64, port=server.port)
   thread = threading.Thread(target=pusher.run, args=(stop,), daemon=True)
   thread.start()
   try:
@@ -368,7 +374,7 @@ def test_ws_read_rejects_oversized_malformed_masked_and_slow_frames():
   def read(raw, **kw):
     a, b = socket.socketpair()
     with a, b:
-      a.sendall(raw)
+      threading.Thread(target=a.sendall, args=(raw,), daemon=True).start()
       return ws_read_frame(b, **kw)
 
   assert read(bytes((0x81, 127)) + struct.pack("!Q", MAX_WS_FRAME_BYTES) + b"a" * MAX_WS_FRAME_BYTES)[1] == b"a" * MAX_WS_FRAME_BYTES
@@ -448,8 +454,9 @@ def test_ws_handshake_validation():
 def test_pusher_answers_close_and_leaves_on_oversized_frame():
   for name, after, closes_with in (("close", bytes((0x88, 2)) + struct.pack("!H", 1000), (0x8, struct.pack("!H", 1000))),
                                    ("oversized", bytes((0x81, 127)) + struct.pack("!Q", MAX_WS_FRAME_BYTES + 1), None)):
-    server = RawServer(after=after)
-    pusher = XlinkCompanionGpsPusher(ChGpsBridge(time.monotonic_ns), lambda: "127.0.0.1", port=server.port)
+    ack = b'{"type":"hello_ack","ok":true}'
+    server = RawServer(after=bytes([0x81, len(ack)]) + ack + after)
+    pusher = XlinkCompanionGpsPusher(ChGpsBridge(time.monotonic_ns), lambda: "127.0.0.1", lambda: "a" * 64, port=server.port)
     thread = threading.Thread(target=pusher.run, daemon=True)
     thread.start()
     deadline = time.monotonic() + 3
@@ -460,5 +467,54 @@ def test_pusher_answers_close_and_leaves_on_oversized_frame():
     thread.join(3)
     assert pusher.connects >= 1 and not thread.is_alive(), name
     if closes_with:
-      assert server.received[:1] == [closes_with], (name, server.received)
+      assert closes_with in server.received, (name, server.received)
     server.close()
+
+@pytest.mark.parametrize("ok", [False, True])
+def test_pair_once_and_restart_with_saved_token(tmp_path, ok):
+  from openpilot.common.params import Params
+
+  params = Params(str(tmp_path))
+  params.put("XlinkCompanionPairCode", "012345", block=True)
+  token = "a" * 64
+  server = MockCompanionServer(ack={"type": "hello_ack", "ok": ok, "token": token} if ok else
+                                   {"type": "hello_ack", "ok": False, "error": "ERR_AUTH"})
+
+  def start():
+    client = XlinkCompanionGpsPusher(ChGpsBridge(), lambda: None, lambda: params.get("XlinkCompanionToken"),
+                                     "c3", server.port, params=params, branch="dev-sp-npu", discover=lambda: "127.0.0.1")
+    thread = threading.Thread(target=client.run, daemon=True)
+    thread.start()
+    return client, thread
+
+  client, thread = start()
+  try:
+    hello = server.messages.get(timeout=3)
+    assert hello["pair_code"] == "012345" and hello["token"] == ""
+    if ok:
+      assert server.messages.get(timeout=2) == {"type": "device_status", "onroad": False, "gear": "unknown",
+                                                 "v_ego_mps": 0.0, "dongle_id": "c3", "branch": "dev-sp-npu"}
+      assert params.get("XlinkCompanionToken") == token
+      client.stop()
+      thread.join(3)
+      client, thread = start()
+      hello = server.messages.get(timeout=3)
+      assert hello["pair_code"] == "" and hello["token"] == token
+    else:
+      with pytest.raises(queue.Empty):
+        server.messages.get(timeout=1.5)
+      assert params.get("XlinkCompanionStatus") == "ERR_AUTH" and client.connects == 1
+    assert not params.get("XlinkCompanionPairCode")
+  finally:
+    client.stop()
+    thread.join(3)
+    server.close()
+
+
+def test_mdns_caches_resolved_phone(monkeypatch):
+  from unittest.mock import Mock
+  browse = Mock(return_value=Mock(stdout=b"=;wlan0;IPv4;x;_bigmodel._tcp;local;x.local;192.168.1.9;7070;txt"))
+  monkeypatch.setattr(ch_gps_xlink.subprocess, "run", browse)
+  discover = ch_gps_xlink.MdnsPhone()
+  assert discover() == discover() == "192.168.1.9"
+  browse.assert_called_once()

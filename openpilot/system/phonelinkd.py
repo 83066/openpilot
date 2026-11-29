@@ -1,6 +1,7 @@
 import ctypes
 import ipaddress
 import json
+import math
 import signal
 import socket
 import subprocess
@@ -14,7 +15,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.params import Params
 from openpilot.common.version import get_version
-from openpilot.sunnypilot.system.ch_gps_xlink import (DEFAULT_BIGMODELD_EXE, ChGpsBridge, XlinkCompanionGpsPusher,
+from openpilot.sunnypilot.system.ch_gps_xlink import (DEFAULT_BIGMODELD_EXE, ChGpsBridge, MdnsPhone, XlinkCompanionGpsPusher,
                                                       companion_peer, companion_token, configured_host, find_bgm1_peers)
 
 HTTP_PORT = 8088
@@ -163,11 +164,21 @@ def make_server(samples: SampleBuffer, host: str = '0.0.0.0', port: int = HTTP_P
   return server
 
 
-def sample_loop(samples: SampleBuffer, ch_gps: ChGpsBridge | None = None) -> None:
+def sample_loop(samples: SampleBuffer, ch_gps: ChGpsBridge | None = None, pusher=None) -> None:
   # carStateSP (100 Hz, onroad only) carries the CH GPS; it must not gate modelDataV2SP, so it is exempt from alive/freq.
-  sm = messaging.SubMaster(['modelDataV2SP', 'carStateSP'], ignore_alive=['carStateSP'], ignore_avg_freq=['carStateSP'])
+  optional = ['carStateSP', 'deviceState', 'carState']
+  sm = messaging.SubMaster(['modelDataV2SP', *optional], ignore_alive=optional, ignore_avg_freq=optional)
   while True:
     sm.update(100)  # wakes on either service instead of spinning
+    if pusher and (sm.updated['deviceState'] or sm.updated['carState']):
+      onroad = sm.valid['deviceState'] and sm['deviceState'].started
+      gear, speed = 'unknown', 0.0
+      if onroad and sm.valid['carState'] and sm.alive['carState']:
+        car = sm['carState']
+        value = str(car.gearShifter)
+        gear = value if value in ('park', 'reverse', 'neutral', 'drive') else 'unknown'
+        speed = car.vEgo if math.isfinite(car.vEgo) else 0.0
+      pusher.vehicle = (onroad, gear, speed)
     if sm.updated['modelDataV2SP'] and sm.valid['modelDataV2SP']:
       samples.add(sm.logMonoTime['modelDataV2SP'] / 1e9, str(sm['modelDataV2SP'].bigSource), time.monotonic())
     if ch_gps is not None and sm.updated['carStateSP'] and sm.valid['carStateSP']:  # an invalid carStateSP is never a fix
@@ -181,7 +192,8 @@ def main():
   with make_server(samples, ch_gps=ch_gps, configured_host_fn=lambda: configured_host(params)) as server:
     # HTTP in its own thread; sampling stays in the main thread so a crash exits the process (restart_if_crash)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    pusher = XlinkCompanionGpsPusher(ch_gps, lambda: companion_peer(params), lambda: companion_token(params), socket.gethostname())
+    pusher = XlinkCompanionGpsPusher(ch_gps, lambda: companion_peer(params), lambda: params.get("XlinkCompanionToken") or companion_token(),
+                                      params.get("DongleId") or "", params=params, branch=params.get("GitBranch") or "", discover=MdnsPhone())
     threading.Thread(target=pusher.run, args=(server.stopping,), daemon=True).start()
     publisher = subprocess.Popen(['avahi-publish-service', f'LanLink-{socket.gethostname()}', '_lanlink._tcp', str(HTTP_PORT),
                                   f'version={get_version()}', f'device={HARDWARE.get_device_type()}'],
@@ -189,7 +201,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
       signal.signal(sig, lambda *_: sys.exit(0))
     try:
-      sample_loop(samples, ch_gps)
+      sample_loop(samples, ch_gps, pusher)
     finally:
       pusher.stop()
       server.shutdown()  # sets stopping: SSE streams end within their 1 s wait

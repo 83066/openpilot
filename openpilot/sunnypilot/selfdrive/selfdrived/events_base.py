@@ -225,7 +225,7 @@ class ImmediateDisableAlert(Alert):
     super().__init__("TAKE CONTROL IMMEDIATELY", alert_text_2,
                      AlertStatus.critical, AlertSize.full,
                      Priority.HIGHEST, VisualAlert.steerRequired,
-                     AudibleAlert.warningImmediateSystem, 4.),
+                     AudibleAlert.none, 0),
 
 
 # user-triggered ImmediateDisable, plays the driver sound

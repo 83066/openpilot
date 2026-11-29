@@ -203,7 +203,8 @@ def test_planner_chain(params):
   v = h.step(lead_dx=30.0, vx_rel=-10.0)
   check("confirm: second distinct frame activates smooth envelope", h.expect_envelope(v, 30.0, -10.0))
   check("source stays cruise, target never above v_cruise", h.planner.source == LongitudinalPlanSource.cruise and v <= V_CRUISE)
-  check("confirm: repeated sample dead-reckons the same frame", h.expect_envelope(h.step(lead_dx=30.0, vx_rel=-10.0, new_frame=False, advance_s=0.05), 30.0, -10.0, age_s=0.05))
+  v_rep = h.step(lead_dx=30.0, vx_rel=-10.0, new_frame=False, advance_s=0.05)
+  check("confirm: repeated sample dead-reckons the same frame", h.expect_envelope(v_rep, 30.0, -10.0, age_s=0.05))
   # 4. Release: the lead leaves, v_target returns to v_cruise at once.
   check("release: lead gone -> v_cruise", h.released(h.step(lead_dx=0.0, vx_rel=-10.0)))
   # 5. Single-frame glitch never activates.
@@ -232,7 +233,7 @@ def test_planner_chain(params):
 
   # 10. Immediate yield conditions; each one must also clear the confirmation.
   yields = {
-    "not enabled": {'enabled': False}, "driver override": {'override': True}, "standstill": {'standstill': True},
+    "not enabled": {'enabled': False}, "driver override": {'override': True},
     "blinker": {'blinker': True}, "lane change": {'lane_change': LANE_CHANGE_ACTIVE},
     "auto overtake": {'overtake_state': 2}, "tight curve": {'curvature': 0.0051}, "nan curvature": {'curvature': float("nan")},
   }
@@ -243,6 +244,8 @@ def test_planner_chain(params):
     check(f"yield[{name}]: active before", confirmed)
     check(f"yield[{name}]: releases immediately", h.released(h.step(lead_dx=35.5, vx_rel=-10.0, **kw)))
     check(f"yield[{name}]: confirmation cleared", h.released(h.step(lead_dx=35.0, vx_rel=-10.0)) and h.safety.reason == "confirming")
+  h.step(lead_dx=0.0, vx_rel=0.0)
+  check("entry[standstill]: never enters from standstill", h.released(h.step(lead_dx=20.0, vx_rel=-10.0, standstill=True)))
   for name, kw in {"lead too far": {'lead_dx': 81.0, 'vx_rel': -10.0}, "not approaching": {'lead_dx': 40.0, 'vx_rel': -0.4},
                    "lead near cruise speed": {'lead_dx': 20.0, 'vx_rel': -0.6, 'v_ego': 30.4}}.items():
     h.step(lead_dx=0.0, vx_rel=0.0)
@@ -252,8 +255,10 @@ def test_planner_chain(params):
   h.step(lead_dx=0.0, vx_rel=0.0)
   h.step(**hazard)
   h.step(lead_dx=30.0, vx_rel=-10.0)
-  check("stale: active at 0.5 s age", h.safety.active and h.expect_envelope(h.step(lead_dx=30.0, vx_rel=-10.0, new_frame=False, advance_s=0.5), 30.0, -10.0, age_s=0.5))
-  check("stale: active hold survives a 2.1 s old frame", h.expect_envelope(h.step(lead_dx=30.0, vx_rel=-10.0, new_frame=False, advance_s=1.6), 30.0, -10.0, age_s=2.1))
+  v_05 = h.step(lead_dx=30.0, vx_rel=-10.0, new_frame=False, advance_s=0.5)
+  check("stale: active at 0.5 s age", h.safety.active and h.expect_envelope(v_05, 30.0, -10.0, age_s=0.5))
+  v_21 = h.step(lead_dx=30.0, vx_rel=-10.0, new_frame=False, advance_s=1.6)
+  check("stale: active hold survives a 2.1 s old frame", h.expect_envelope(v_21, 30.0, -10.0, age_s=2.1))
   v = h.step(lead_dx=30.0, vx_rel=-10.0, new_frame=False, advance_s=0.2)
   check("stale: released > 2.2 s while gate still fresh", h.released(v) and h.safety.reason == "stale"
         and h.sm['carStateSP'].teslaLaneGate.carLogMux4Fresh)
@@ -339,7 +344,8 @@ def test_real_planner_envelope(params):
     legacy.h.adapter.configure_ch(True, False)
     legacy.run(12.0)
     a_legacy = min(r.a_cmd for r in legacy.trace)
-    print(f"  {name} backend, 12 m/s -> stopped lead at 72 m: min output_a_target {a_legacy:.2f} (cruise limit was -1.26), mpc.cruise_min_accel {legacy.h.planner.mpc.cruise_min_accel:.2f}")
+    print(f"  {name} backend, 12 m/s -> stopped lead at 72 m: min output_a_target {a_legacy:.2f}"
+          + f" (cruise limit was -1.26), mpc.cruise_min_accel {legacy.h.planner.mpc.cruise_min_accel:.2f}")
     check(f"{name}: envelope brakes below the old -1.2 cruise limit", a_legacy <= -2.0 and legacy.h.planner.mpc.cruise_min_accel == -safety_mod.A_COMFORT)
 
   off = Drive(params, 20.0, 60.0)
@@ -357,10 +363,10 @@ def test_real_planner_envelope(params):
     return drive
 
   d = stop_drive()
-  low = [(a, b) for a, b in zip(d.trace, d.trace[1:]) if b.v < safety_mod.MIN_EGO_SPEED]
+  low = [(a, b) for a, b in zip(d.trace, d.trace[1:], strict=False) if b.v < safety_mod.MIN_EGO_SPEED]
   stopped = [r for r in d.trace if r.v < 0.01]
   print(f"  stop: final v {d.v:.2f} m/s, gap {d.gap:.1f} m, min gap {min(r.gap for r in d.trace):.1f} m, "
-        f"v<3 for {len(low) * DT:.1f} s, stopped for {len(stopped) * DT:.1f} s")
+        + f"v<3 for {len(low) * DT:.1f} s, stopped for {len(stopped) * DT:.1f} s")
   check("stop: never collides, ends stopped short of the lead", min(r.gap for r in d.trace) > 0.5 and d.v < 0.01 and d.gap > 2.0)
   check("stop: active (never released) from the first activation to the end",
         d.trace[-1].active and all(r.active for r in d.trace[[r.active for r in d.trace].index(True):]))
@@ -372,9 +378,16 @@ def test_real_planner_envelope(params):
                                          ("vision takes over", {}, lambda gap: gap + 1.0, False), ("lead drives off", {}, None, True)):
     d = stop_drive()
     if lead_leaves:
-      d.v_lead = lambda t, t0=d.t: 8.0
-    d.run(2.5, vision_dx=vision, **kw)
+      d.v_lead = lambda t, t0=d.t: 14.0
+    d.run(4.0 if lead_leaves else 2.5, vision_dx=vision, **kw)
     check(f"stop: released on {name}", not d.trace[-1].active and abs(d.trace[-1].v_target - d.v_cruise) < 1e-3)
+
+  # 2b. Codex regression: stopped lead slowly creeping to 1 m/s raises v_target smoothly instead of jumping straight to v_cruise.
+  d_creep = stop_drive()
+  d_creep.v_lead = lambda t: 1.0
+  d_creep.run(1.5)
+  check("stop creep: v_target stays capped smoothly (< 5 m/s) instead of jumping to v_cruise",
+        d_creep.trace[-1].active and 0.5 <= d_creep.trace[-1].v_target < 5.0)
 
   # 3. Approaching a slower lead down to a matched speed, then it pulls away.
   d = Drive(params, 15.0, 25.0, v_lead=lambda t: 10.0)
@@ -382,11 +395,11 @@ def test_real_planner_envelope(params):
   d.run(25.0)
   active_idx = [i for i, r in enumerate(d.trace) if r.active]
   matched = [r for r in d.trace if abs(r.v - 10.0) < 0.5]
-  toggles = sum(1 for a, b in zip(d.trace, d.trace[1:]) if a.active != b.active)
+  toggles = sum(1 for a, b in zip(d.trace, d.trace[1:], strict=False) if a.active != b.active)
   a_hold = [r.a_cmd for r in matched]
   a_settled = [r.a_cmd for r in matched[-100:]]
   print(f"  match: closing 5 -> {abs(d.v - 10.0):.2f} m/s off, gap {d.gap:.1f} m, active toggles {toggles}, "
-        f"a_cmd settled [{min(a_settled):.2f}, {max(a_settled):.2f}]")
+        + f"a_cmd settled [{min(a_settled):.2f}, {max(a_settled):.2f}]")
   check("match: activated and never collided", bool(active_idx) and min(r.gap for r in d.trace) > 2.0)
   check("match: envelope active continuously once on (no release/re-enter chatter)", toggles == 1 and d.trace[-1].active)
   check("match: reaches closing < 0.5 m/s and keeps holding", len(matched) * DT >= 5.0 and all(r.active for r in matched))
@@ -403,7 +416,7 @@ def test_real_planner_envelope(params):
   d_close = Drive(params, 25.0, 30.0, v_lead=lambda t: 20.0)
   d_close.h.adapter.configure_ch(True, False)
   d_close.run(20.0)
-  toggles_close = sum(1 for a, b in zip(d_close.trace, d_close.trace[1:]) if a.active != b.active)
+  toggles_close = sum(1 for a, b in zip(d_close.trace, d_close.trace[1:], strict=False) if a.active != b.active)
   min_gap_close = min(r.gap for r in d_close.trace)
   print(f"  25->20@30m: min_gap {min_gap_close:.2f} m, toggles {toggles_close}, end_v {d_close.v:.2f} m/s")
   check("25->20@30m: never rear-ends and no receding sawtooth", min_gap_close > 5.0 and toggles_close == 1 and d_close.trace[-1].active)
@@ -412,7 +425,7 @@ def test_real_planner_envelope(params):
   d_hwy = Drive(params, 25.0, 60.0, v_lead=lambda t: 15.0)
   d_hwy.h.adapter.configure_ch(True, False)
   d_hwy.run(20.0)
-  toggles_hwy = sum(1 for a, b in zip(d_hwy.trace, d_hwy.trace[1:]) if a.active != b.active)
+  toggles_hwy = sum(1 for a, b in zip(d_hwy.trace, d_hwy.trace[1:], strict=False) if a.active != b.active)
   min_gap_hwy = min(r.gap for r in d_hwy.trace)
   print(f"  25->15@60m: min_gap {min_gap_hwy:.2f} m, toggles {toggles_hwy}, min_a_cmd {min(r.a_cmd for r in d_hwy.trace):.2f}")
   check("25->15@60m: keeps healthy margin without sawtooth", min_gap_hwy > 12.0 and toggles_hwy == 1)
@@ -421,7 +434,7 @@ def test_real_planner_envelope(params):
   d_acc = Drive(params, 25.0, 60.0, v_lead=lambda t: min(30.0, 15.0 + 0.5 * max(0.0, t - 3.0)))
   d_acc.h.adapter.configure_ch(True, False)
   d_acc.run(25.0)
-  toggles_acc = sum(1 for a, b in zip(d_acc.trace, d_acc.trace[1:]) if a.active != b.active)
+  toggles_acc = sum(1 for a, b in zip(d_acc.trace, d_acc.trace[1:], strict=False) if a.active != b.active)
   print(f"  25->acc lead: min_gap {min(r.gap for r in d_acc.trace):.2f} m, toggles {toggles_acc}, end_active {d_acc.trace[-1].active}")
   check("25->acc lead: no receding chatter and releases once lead exceeds v_cruise",
         min(r.gap for r in d_acc.trace) > 10.0 and toggles_acc == 2 and not d_acc.trace[-1].active)
@@ -480,6 +493,26 @@ def test_clock_and_stamp(params):
   check("age: active frame exactly 2.2 s old still holds", hh.safety.active and v < V_CRUISE)
   hh, v = fresh_entry(safety_mod.ACTIVE_MAX_AGE_NS + 1)
   check("age: active frame 2.2 s + 1 ns is stale", hh.released(v) and hh.safety.reason == "stale")
+
+  # 5b. Codex regression: out-of-order regressed carLogMux4MonoTime must never loosen an active cap.
+  s_oob = safety_mod.TeslaChLongSafety(params=params)
+  s_oob.refresh_params(force=True)
+  class _OobSm(dict):
+    def __init__(self, dx, vx, stamp_ns, now_ns, v_ego=10.0):
+      gate = SimpleNamespace(chEnabled=True, carLogMux4Fresh=True, carLogMux4MonoTime=stamp_ns,
+                             leadTargetDx=dx, leadTargetVxRel=vx, leadTargetVxRelValid=True, autoOvertakeState=0)
+      super().__init__(
+        carState=SimpleNamespace(vEgo=v_ego, standstill=False, leftBlinker=False, rightBlinker=False),
+        carStateSP=SimpleNamespace(teslaLaneGate=gate),
+        modelV2=SimpleNamespace(action=SimpleNamespace(desiredCurvature=0.0), meta=SimpleNamespace(laneChangeState=log.LaneChangeState.off)),
+        radarState=SimpleNamespace(leadOne=SimpleNamespace(present=False, dRel=0.0)),
+      )
+      self.seen = {'carStateSP': True, 'modelV2': True, 'radarState': True}
+      self.valid = {'carStateSP': True, 'modelV2': True, 'radarState': True}
+      self.logMonoTime = {'carState': now_ns}
+  v_stop = s_oob.update(_OobSm(7.0, -10.0, 10_000_000_000, 10_000_000_000, v_ego=10.0), True, False, 25.0)
+  v_regressed = s_oob.update(_OobSm(50.0, -5.0, 9_900_000_000, 10_100_000_000, v_ego=10.0), True, False, 25.0)
+  check("stamp regression: older out-of-order stamp holds cap instead of loosening", v_stop == 0.0 and v_regressed == 0.0)
 
   def entry_with_age(age_ns):
     hh = Harness(params)

@@ -63,6 +63,7 @@ class TeslaChLongSafety:
     self._lead_id = None
     self._lead_v = 0.0
     self._closing0 = 0.0
+    self._last_stamp_ns = 0
     self._reset_confirm()
     self._fb_key = None
     self._fb_seq = 0
@@ -112,22 +113,35 @@ class TeslaChLongSafety:
   def update(self, sm, long_enabled: bool, long_override: bool, v_cruise: float) -> float:
     """Returns the speed cap in m/s: v_cruise when not intervening, else a value in [v_lead, v_cruise)."""
     if not self.enabled:
+      self._last_stamp_ns = 0
       return self._release("off", v_cruise)
 
     cs = sm['carState']
     v_ego = float(cs.vEgo)
     if not (math.isfinite(v_ego) and math.isfinite(v_cruise)):
+      self._last_stamp_ns = 0
       return self._release("invalid", v_cruise)
 
     if not (sm.seen['carStateSP'] and sm.valid['carStateSP']):
-      self._fb_key = None
+      self._fb_key, self._last_stamp_ns = None, 0
       return self._release("no_gate", v_cruise)
     gate = sm['carStateSP'].teslaLaneGate
     if not (gate.chEnabled and gate.carLogMux4Fresh):
-      self._fb_key = None
+      self._fb_key, self._last_stamp_ns = None, 0
       return self._release("stale", v_cruise)
     # Sample before any early return, so a frame that arrived during a blinker or curve is never aged as new afterwards.
     now_ns = self._clock_ns(sm)
+    if now_ns < self._last_stamp_ns:
+      self._last_stamp_ns = 0
+    frame_ns = int(getattr(gate, "carLogMux4MonoTime", 0) or 0)
+    if 0 < frame_ns < self._last_stamp_ns:
+      # Out-of-order older timestamp: never accept stale dx/vx_rel to loosen an active cap.
+      if self.active and 0 <= now_ns - self._last_stamp_ns <= ACTIVE_MAX_AGE_NS:
+        return self.v_cap
+      self._last_stamp_ns = 0
+      return self._release("stale", v_cruise)
+    if frame_ns > self._last_stamp_ns:
+      self._last_stamp_ns = frame_ns
     frame_id, age_ns = self._sample(gate, now_ns)
 
     if not long_enabled or long_override:
@@ -196,8 +210,6 @@ class TeslaChLongSafety:
     if stopped_lead and self.active:
       # Never bounce v_safe upward as closing->0 shrinks the jerk-lag margin (prevents double-stop creep toward a stopped car).
       v_safe = min(v_safe, self.v_cap)
-    if cs.standstill and not stopped_lead:
-      return self._release("standstill", v_cruise)
 
     if not self.active:
       if v_safe >= v_cruise:

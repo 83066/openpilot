@@ -22,7 +22,7 @@ import websocket
 
 from openpilot.sunnypilot.common.clock import boottime_ns
 from openpilot.sunnypilot.system.xlink_peer import (BGM1_PORT, DEFAULT_BIGMODELD_EXE, TCP_ESTABLISHED, bigmodeld_socket_inodes,  # noqa: F401
-                                                    companion_peer, configured_host, find_bgm1_peers)  # noqa: F401
+                                                    companion_peer, configured_host, find_bgm1_peers)
 
 COMPANION_PORT = 7071
 COMPANION_PATH = "/v1"

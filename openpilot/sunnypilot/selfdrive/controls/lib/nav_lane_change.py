@@ -1,5 +1,6 @@
 """Phone-model blinker/desire intent; ready supplies vehicle/control gates. No phone road attributes are available."""
 from openpilot.sunnypilot.modeld_v2.constants import Meta
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import TURN_LEFT, TURN_RIGHT
 
 LEFT, RIGHT = -1, 1
 INTENT_HOLD_NS = 1_000_000_000
@@ -8,7 +9,6 @@ MIN_SPEED = 30 / 3.6  # model lane-change requests only from 30 km/h (xpilot nav
 TURN_MAX_SPEED = 20 * 0.44704 - 3 / 3.6  # below SP's 20 mph lane-change floor with margin: the blinker only signals the turn
 TURN_MIN_SPEED = 1 / 3.6  # stopped (vEgo filter noise included): never signal
 TURN_DISTANCE_M = 80  # ponytail: fixed xpilot default (XpNavTurnSignalDistance); add a param if it needs tuning
-TURN_RIGHT, TURN_LEFT = (10, 11, 12), (13, 14, 15)  # Valhalla: right/sharp right/U-turn right, U-turn/sharp left/left
 TURN_MAX_STARTS = 2  # one retry per approach, so a failed tap can never keep the shared 0x249 start gap busy
 
 LEFT_DESIRES, RIGHT_DESIRES = [1, 3, 5], [2, 4, 6]  # log.Desire turnLeft/laneChangeLeft/keepLeft and the right ones

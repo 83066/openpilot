@@ -9,12 +9,9 @@ import math
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import nav_state_fresh
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import (ROUTE_ALL_JUNCTIONS, ROUTE_LEFT,  # noqa: F401  (re-exported)
+                                                                        ROUTE_NEUTRAL_JUNCTION, ROUTE_RIGHT)
 
-# Valhalla maneuver types (as encoded by the xlink Amap bridge)
-ROUTE_LEFT = frozenset((6, 13, 14, 15, 16, 19, 21, 24, 38))
-ROUTE_RIGHT = frozenset((5, 9, 10, 11, 12, 18, 20, 23, 37))
-ROUTE_NEUTRAL_JUNCTION = frozenset((4, 17, 22, 25, 26, 27))
-ROUTE_ALL_JUNCTIONS = ROUTE_LEFT | ROUTE_RIGHT | ROUTE_NEUTRAL_JUNCTION
 INVALID_DISTANCE = 0xFFFFFFFF
 ROUTE_LATCH_MAX_AGE_NS = 15_000_000_000
 ROUTE_LATCH_CLEAR_PAST_M = -30.0

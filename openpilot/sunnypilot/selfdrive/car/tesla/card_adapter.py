@@ -6,7 +6,7 @@ adding Tesla branches throughout generic card.
 """
 
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.common.clock import boottime_ns
@@ -44,12 +44,29 @@ DIRECTION_CODES = {"invalid": 0, "none": 0, "left": 1, "right": 2}
 can_now_ns = boottime_ns
 
 
-def longitudinal_context(sm, now: float) -> tuple[int, bool, bool, float, bool, bool, bool, float, bool, float, bool]:
+class LongitudinalContext(NamedTuple):
+  """Positional arguments of CarState.update_longitudinal_context, in its signature order."""
+  plan_source: int
+  plan_updated: bool
+  plan_valid: bool
+  plan_recv_time: float
+  lane_change_active: bool
+  lane_change_valid: bool
+  lateral_control_ready: bool
+  now: float
+  sp_long_active: bool
+  sp_requested_accel: float
+  sp_longitudinal_context_valid: bool
+
+
+def _plan_valid(sm, now: float) -> bool:
+  return (sm.seen["longitudinalPlanSP"] and sm.valid["longitudinalPlanSP"] and
+          now - float(sm.recv_time["longitudinalPlanSP"]) <= CONTEXT_STALE_S)
+
+
+def longitudinal_context(sm, now: float) -> LongitudinalContext:
   plan = sm["longitudinalPlanSP"]
   plan_source = int(getattr(plan.longitudinalPlanSource, "raw", plan.longitudinalPlanSource))
-  plan_recv_time = float(sm.recv_time["longitudinalPlanSP"])
-  plan_valid = (sm.seen["longitudinalPlanSP"] and sm.valid["longitudinalPlanSP"] and
-                now - plan_recv_time <= CONTEXT_STALE_S)
 
   car_control = sm["carControl"]
   car_control_valid = (sm.seen["carControl"] and sm.valid["carControl"] and
@@ -62,18 +79,16 @@ def longitudinal_context(sm, now: float) -> tuple[int, bool, bool, float, bool, 
   lateral_control_ready = ((car_control_valid and bool(car_control.latActive)) or
                            (mads_state_valid and bool(selfdrive_state_sp.mads.active)))
 
-  return (plan_source, sm.updated["longitudinalPlanSP"], plan_valid, plan_recv_time,
-          lane_change_active, car_control_valid, lateral_control_ready, now,
-          bool(car_control.longActive), float(car_control.actuators.accel), car_control_valid)
+  return LongitudinalContext(plan_source, sm.updated["longitudinalPlanSP"], _plan_valid(sm, now),
+                             float(sm.recv_time["longitudinalPlanSP"]), lane_change_active, car_control_valid,
+                             lateral_control_ready, now, bool(car_control.longActive),
+                             float(car_control.actuators.accel), car_control_valid)
 
 
 def speed_limit_context(sm, now: float, enabled: bool) -> tuple[float, bool]:
   plan = sm["longitudinalPlanSP"]
-  plan_recv_time = float(sm.recv_time["longitudinalPlanSP"])
-  plan_valid = (sm.seen["longitudinalPlanSP"] and sm.valid["longitudinalPlanSP"] and
-                now - plan_recv_time <= CONTEXT_STALE_S)
   target = float(plan.speedLimit.teslaTarget)
-  valid = plan_valid and enabled and target > 0.0
+  valid = _plan_valid(sm, now) and enabled and target > 0.0
   return (target if valid else 0.0, valid)
 
 

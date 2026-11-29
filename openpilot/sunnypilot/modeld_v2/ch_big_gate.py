@@ -30,6 +30,13 @@ def ch_blocked_sides(sp_fresh: bool, sp_state, DH, v_ego: float, desire) -> tupl
     (sp_state.teslaLaneGate if sp_fresh else None)
 
 
+def ch_obstacle_avoid(gate) -> bool:
+  """Tesla CH reports an active side-obstacle offset (visual-debug offset side, or a planner offset >= 0.15 m); gate may be None."""
+  return bool(gate is not None and gate.chEnabled and
+              ((gate.visualDebugFresh and gate.offsetSide != 0) or
+               (gate.status2Fresh and abs(gate.ppOffsetDesiredM) >= 0.15)))
+
+
 class ChBigGate:
   def __init__(self):
     self.latched = [False, False]  # per-side probability rejection (left, right)

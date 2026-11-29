@@ -43,7 +43,7 @@ from openpilot.selfdrive.modeld.modeld import (ChestnutGpuState, get_action_from
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
-from openpilot.sunnypilot.modeld_v2.ch_big_gate import ChBigGate, ch_blocked_sides
+from openpilot.sunnypilot.modeld_v2.ch_big_gate import ChBigGate, ch_blocked_sides, ch_obstacle_avoid
 from openpilot.sunnypilot.modeld_v2.big_model import (SourceBlender, BigReplyLatch,
                                                       ms_since_eof, nanos_since_boot, select_frame)
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
@@ -525,16 +525,13 @@ def main(demo=False):
       # Read before update_desire_helper below, so it matches DesireHelper's own point-of-no-return frame.
       ch_blocked, ch_classify_gate = ch_blocked_sides(sp_fresh, sp_state, DH, cs.vEgo, desire)
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
-      gate = sp_state.teslaLaneGate if sp_fresh else None
-      ch_obstacle_avoid = bool(gate is not None and gate.chEnabled and
-                               ((gate.visualDebugFresh and gate.offsetSide != 0) or
-                                (gate.status2Fresh and abs(gate.ppOffsetDesiredM) >= 0.15)))
+      ch_obstacle_avoid_active = ch_obstacle_avoid(sp_state.teslaLaneGate if sp_fresh else None)
       # Blendful (SP #2073) is stateful: one update per frame, on the source that drives the action (phone once w >= 0.5).
       # Yield while phone navigation is active or Tesla CH reports an active side-obstacle offset so lane-centering does not fight avoidance.
       # ch_gate.nav_active is read before a CH rejection clears the latch, so a rejected navigation frame still yields.
       def blendful_for(output):
         return (partial(blendful.update, output, v_ego, blendful_active and not ch_gate.nav_active,
-                        enabled=blendful_enabled, obstacle_avoid=ch_obstacle_avoid)
+                        enabled=blendful_enabled, obstacle_avoid=ch_obstacle_avoid_active)
                 if (blender.w >= .5) != (output is model_output) else None)
       frame = select_frame(
         model_output, latch=latch, enabled=phone_enabled, run_count=run_count,

@@ -3,10 +3,14 @@
 A conservative backup for when the vision model misses, or clearly overestimates the distance to, a slower or stopped
 in-lane vehicle that the 1 Hz 0x5D9 mux 4 report still sees. It never replaces model/radar lead detection and never brakes
 by itself: it only returns a smooth kinematic speed envelope that LongitudinalPlannerSP.update_targets folds into the
-cruise target (v_target <= v_cruise), so the planner's own cruise-accel smoothing handles both braking and release.
+cruise target (v_target <= v_cruise), so the planner's own cruise-accel smoothing handles both braking and release. While the
+envelope binds it also lowers the planner's cruise decel limit (decel_limit) to the accel the envelope assumes.
 
-Any doubt yields immediately and clears the confirmation state: driver override, standstill / low speed, blinker, lane
-change, auto-overtake, tight curve, no valid closing speed, or a vision/radar lead that already sees the same or a closer car.
+Entry and hold are different. Entry needs speed >= MIN_EGO_SPEED, a closing speed >= MIN_CLOSING, a hazard and a confirmation.
+Once active the envelope is held through low speed, a matched lead speed and a full stop behind a stopped lead, so the car never
+releases back to v_cruise and accelerates at the target it just braked for. Hold ends only on: driver override / disengage,
+blinker, lane change, auto-overtake, tight curve, stale frame (ACTIVE_MAX_AGE_NS), vision or radar seeing the same or a closer
+car, target gone, target pulling away, or the target far away with no cap needed.
 """
 import math
 import time
@@ -17,21 +21,26 @@ from openpilot.sunnypilot.common.clock import boottime_ns
 LaneChangeState = log.LaneChangeState
 
 PARAM_REFRESH_S = 1.0  # avoid 20 Hz Params disk reads
-MAX_AGE_NS = 1_800_000_000  # tighter than the 2.5 s carLogMux4Fresh window: no 1 Hz tail after the target is gone
-MIN_EGO_SPEED = 3.0  # m/s
-MAX_LEAD_DX = 80.0  # m
-MIN_CLOSING = 0.5  # m/s
-CLOSING_MARGIN = -0.5  # vx_rel must be below this to count as approaching
+MAX_AGE_NS = 1_800_000_000  # entry: tighter than the 2.5 s carLogMux4Fresh window, no 1 Hz tail after the target is gone
+ACTIVE_MAX_AGE_NS = 2_200_000_000  # hold: one missed 1 Hz frame must not drop the protection
+MIN_EGO_SPEED = 3.0  # m/s, entry only
+MAX_LEAD_DX = 80.0  # m, entry only
+MIN_CLOSING = 0.5  # m/s, entry only
+RECEDING_VX_REL = 0.5  # m/s: hold ends when the target pulls away faster than this
+FAR_DX_FACTOR = 1.2  # hold ends when dx > max(MAX_LEAD_DX, entry dx * this) and the envelope no longer binds
+STOP_LEAD_SPEED = 0.5  # m/s: a lead this slow is stopped
 VISION_COVER_M = 12.0  # radar leadOne at or before 0x5D9 dx + this: vision already sees the car
 HAZARD_TTC_S = 6.0
 HAZARD_DX_MIN, HAZARD_HEADWAY_S = 18.0, 1.8
 URGENT_DX, URGENT_TTC_S = 30.0, 3.0  # single-frame fast path
 CONFIRM_MAX_GAP_NS = 2_000_000_000  # two distinct hazard frames must be this close
-FALLBACK_MIN_GAP_NS = 800_000_000  # gate without carLogMux4Ns: a changed reading at least this late counts as a new frame
+FALLBACK_MIN_GAP_NS = 800_000_000  # gate without carLogMux4MonoTime: a changed reading at least this late counts as a new frame
 MAX_CURVATURE = 0.005  # 1/m
 CRUISE_MARGIN_MS = 1.0  # ignore leads within this of the set speed
 D_MARGIN_MIN, D_MARGIN_HEADWAY_S = 8.0, 1.5
-A_COMFORT = 2.0  # m/s^2
+A_COMFORT = 2.0  # m/s^2: the envelope's decel, and the cruise decel limit while it binds
+JERK_RAMP = 1.0  # m/s^3: conservative planner cruise jerk (J_CRUISE_VALS is 0.6..1.6); the decel ramp costs closing * A_COMFORT / JERK_RAMP / 2 m
+JERK_LAG_MAX_M = 20.0
 AUTO_OVERTAKE_ACTIVE = (2, 3)  # OvertakeState.OVERTAKING_LEFT / RIGHT
 
 
@@ -41,12 +50,17 @@ class TeslaChLongSafety:
       from openpilot.common.params import Params
       params = Params()
     self.params = params
-    self._now_ns = now_ns
+    self._now_ns = now_ns  # only used when carState carries no logMonoTime (test stubs)
     self.enabled = False
     self._params_checked = float('-inf')
     self.active = False
     self.reason = "off"
     self.v_cap = math.inf
+    self._binding = False
+    self._enter_dx = 0.0
+    self._lead_id = None
+    self._lead_v = 0.0
+    self._closing0 = 0.0
     self._reset_confirm()
     self._fb_key = None
     self._fb_seq = 0
@@ -59,25 +73,39 @@ class TeslaChLongSafety:
     self._params_checked = now
     self.enabled = self.params.get_bool("TeslaChLongSafety") and self.params.get_bool("TeslaChCan")
 
+  def decel_limit(self, a_min: float) -> float:
+    """Cruise decel limit: while the envelope binds, at least the decel it assumes."""
+    return min(a_min, -A_COMFORT) if self._binding else a_min
+
   def _reset_confirm(self) -> None:
     self._hazard_id = None
     self._hazard_ns = 0
     self._confirmed = False
 
   def _release(self, reason: str, v_cruise: float) -> float:
-    self.active, self.reason, self.v_cap = False, reason, v_cruise
+    self.active, self.reason, self.v_cap, self._binding = False, reason, v_cruise, False
+    self._lead_id = None
     self._reset_confirm()
     return v_cruise
 
+  def _clock_ns(self, sm) -> int:
+    """carState logMonoTime shares CLOCK_BOOTTIME with the gate stamp and is replayed with the log, so process_replay stays exact."""
+    try:
+      ns = int(sm.logMonoTime['carState'])
+    except (AttributeError, KeyError, TypeError):
+      ns = 0
+    return ns if ns > 0 else self._now_ns()
+
   def _sample(self, gate, now_ns: int) -> tuple[int, int]:
-    """(frame id, frame age ns). carLogMux4Ns is the can stamp when the gate carries it; otherwise a changed reading is a new frame."""
-    frame_ns = int(getattr(gate, "carLogMux4Ns", 0) or 0)
+    """(frame id, frame age ns). carLogMux4MonoTime is the can stamp; without it (older card) a changed reading is a new frame."""
+    frame_ns = int(getattr(gate, "carLogMux4MonoTime", 0) or 0)
     if frame_ns > 0:
       return frame_ns, now_ns - frame_ns
     key = (float(gate.leadTargetDx), float(gate.leadTargetVxRel))
     if key != self._fb_key and (self._fb_key is None or now_ns - self._fb_ns >= FALLBACK_MIN_GAP_NS):
       self._fb_key, self._fb_seq, self._fb_ns = key, self._fb_seq + 1, now_ns
-    return self._fb_seq, now_ns - self._fb_ns
+    # A stopped scene repeats identical readings, which look old here; the 2.5 s carLogMux4Fresh gate bounds a held cap instead.
+    return self._fb_seq, 0 if self.active else now_ns - self._fb_ns
 
   def update(self, sm, long_enabled: bool, long_override: bool, v_cruise: float) -> float:
     """Returns the speed cap in m/s: v_cruise when not intervening, else a value in [v_lead, v_cruise)."""
@@ -88,16 +116,24 @@ class TeslaChLongSafety:
     v_ego = float(cs.vEgo)
     if not (math.isfinite(v_ego) and math.isfinite(v_cruise)):
       return self._release("invalid", v_cruise)
-    if not long_enabled or long_override or cs.standstill or v_ego < MIN_EGO_SPEED:
-      return self._release("driver_or_slow", v_cruise)
-    if cs.leftBlinker or cs.rightBlinker:
-      return self._release("blinker", v_cruise)
 
     if not (sm.seen['carStateSP'] and sm.valid['carStateSP']):
+      self._fb_key = None
       return self._release("no_gate", v_cruise)
     gate = sm['carStateSP'].teslaLaneGate
     if not (gate.chEnabled and gate.carLogMux4Fresh):
+      self._fb_key = None
       return self._release("stale", v_cruise)
+    # Sample before any early return, so a frame that arrived during a blinker or curve is never aged as new afterwards.
+    now_ns = self._clock_ns(sm)
+    frame_id, age_ns = self._sample(gate, now_ns)
+
+    if not long_enabled or long_override:
+      return self._release("driver", v_cruise)
+    if cs.standstill and not self.active:
+      return self._release("standstill", v_cruise)
+    if cs.leftBlinker or cs.rightBlinker:
+      return self._release("blinker", v_cruise)
     if gate.autoOvertakeState in AUTO_OVERTAKE_ACTIVE:
       return self._release("overtake", v_cruise)
 
@@ -109,43 +145,63 @@ class TeslaChLongSafety:
       if not math.isfinite(curvature) or abs(curvature) > MAX_CURVATURE:
         return self._release("curve", v_cruise)
 
-    now_ns = self._now_ns()
-    frame_id, age_ns = self._sample(gate, now_ns)
-    if not 0 <= age_ns <= MAX_AGE_NS:
+    if not 0 <= age_ns <= (ACTIVE_MAX_AGE_NS if self.active else MAX_AGE_NS):
       return self._release("stale", v_cruise)
 
     lead_dx, vx_rel = float(gate.leadTargetDx), float(gate.leadTargetVxRel)
-    if not (gate.leadTargetVxRelValid and math.isfinite(lead_dx) and math.isfinite(vx_rel)):
+    if not (gate.leadTargetVxRelValid and math.isfinite(lead_dx) and math.isfinite(vx_rel)) or lead_dx <= 0.0:
       return self._release("no_lead", v_cruise)
-    v_lead = max(0.0, v_ego + vx_rel)
-    if lead_dx <= 0.0 or lead_dx > MAX_LEAD_DX or vx_rel > CLOSING_MARGIN or v_lead >= v_cruise - CRUISE_MARGIN_MS:
-      return self._release("no_lead", v_cruise)
+    if frame_id != self._lead_id:
+      # The lead's own speed is fixed when its frame is first seen: v_ego + a stale vx_rel would read a braking ego as a slowing lead.
+      self._lead_id, self._lead_v, self._closing0 = frame_id, max(0.0, v_ego + vx_rel), max(0.0, -vx_rel)
+    v_lead = self._lead_v
+    if self.active:
+      if vx_rel > RECEDING_VX_REL:
+        return self._release("receding", v_cruise)
+    else:
+      if v_ego < MIN_EGO_SPEED:
+        return self._release("slow", v_cruise)
+      if lead_dx > MAX_LEAD_DX or vx_rel > -MIN_CLOSING or v_lead >= v_cruise - CRUISE_MARGIN_MS:
+        return self._release("no_lead", v_cruise)
 
-    # Without a valid radarState the vision state is unknown, so yield rather than guess that the model missed the car.
-    if not (sm.seen['radarState'] and sm.valid['radarState']):
+    # Without a valid radarState the vision state is unknown: never start on a guess, but keep holding what already started.
+    if sm.seen['radarState'] and sm.valid['radarState']:
+      lead = sm['radarState'].leadOne
+      if lead.present and lead.dRel <= lead_dx + VISION_COVER_M:
+        return self._release("vision_sees", v_cruise)
+    elif not self.active:
       return self._release("no_radar", v_cruise)
-    lead = sm['radarState'].leadOne
-    if lead.present and lead.dRel <= lead_dx + VISION_COVER_M:
-      return self._release("vision_sees", v_cruise)
 
-    closing = -vx_rel
-    ttc = lead_dx / closing
-    if not (ttc <= HAZARD_TTC_S or lead_dx <= max(HAZARD_DX_MIN, v_ego * HAZARD_HEADWAY_S)):
-      return self._release("no_hazard", v_cruise)
+    closing = max(0.0, v_ego - v_lead)
+    if not self.active:
+      ttc = lead_dx / max(closing, MIN_CLOSING)
+      if not (ttc <= HAZARD_TTC_S or lead_dx <= max(HAZARD_DX_MIN, v_ego * HAZARD_HEADWAY_S)):
+        return self._release("no_hazard", v_cruise)
+      sample_ns = now_ns - age_ns
+      if frame_id != self._hazard_id:
+        self._confirmed = self._hazard_id is not None and 0 < sample_ns - self._hazard_ns <= CONFIRM_MAX_GAP_NS
+        self._hazard_id, self._hazard_ns = frame_id, sample_ns
+      if not self._confirmed and not (lead_dx <= URGENT_DX and ttc <= URGENT_TTC_S):
+        self.active, self.reason, self.v_cap, self._binding = False, "confirming", v_cruise, False
+        return v_cruise
 
-    sample_ns = now_ns - age_ns
-    if frame_id != self._hazard_id:
-      self._confirmed = self._hazard_id is not None and 0 < sample_ns - self._hazard_ns <= CONFIRM_MAX_GAP_NS
-      self._hazard_id, self._hazard_ns = frame_id, sample_ns
-    if not self._confirmed and not (lead_dx <= URGENT_DX and ttc <= URGENT_TTC_S):
-      self.active, self.reason, self.v_cap = False, "confirming", v_cruise
-      return v_cruise
-
-    d_avail = max(0.0, lead_dx - max(D_MARGIN_MIN, v_lead * D_MARGIN_HEADWAY_S))
+    # The 1 Hz frame is dead-reckoned to now with the mean closing speed; the margin also pays for the jerk-limited decel ramp.
+    dx = max(0.0, lead_dx - 0.5 * (self._closing0 + closing) * max(0, age_ns) * 1e-9)
+    d_margin = max(D_MARGIN_MIN, v_lead * D_MARGIN_HEADWAY_S) + min(0.5 * closing * A_COMFORT / JERK_RAMP, JERK_LAG_MAX_M)
+    d_avail = max(0.0, dx - d_margin)
     v_safe = min(max(math.sqrt(v_lead * v_lead + 2.0 * A_COMFORT * d_avail), v_lead), v_cruise)
-    self._confirmed = True
-    if v_safe >= v_cruise:
-      self.active, self.reason, self.v_cap = False, "clear", v_cruise
-      return v_cruise
-    self.active, self.reason, self.v_cap = True, "active", v_safe
+    stopped_lead = v_lead < STOP_LEAD_SPEED
+    if stopped_lead and dx <= d_margin:
+      v_safe = 0.0  # held at the stop line: a stopped lead is 0, never the noisy 0.1 m/s reading
+    if cs.standstill and not stopped_lead:
+      return self._release("standstill", v_cruise)
+
+    if not self.active:
+      if v_safe >= v_cruise:
+        self.reason, self.v_cap, self._binding = "clear", v_cruise, False
+        return v_cruise
+      self.active, self._enter_dx, self._confirmed = True, lead_dx, True
+    elif v_safe >= v_cruise and lead_dx > max(MAX_LEAD_DX, self._enter_dx * FAR_DX_FACTOR):
+      return self._release("clear", v_cruise)
+    self.reason, self.v_cap, self._binding = "active", v_safe, v_safe < v_cruise
     return v_safe

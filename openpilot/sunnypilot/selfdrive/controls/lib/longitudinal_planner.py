@@ -76,6 +76,14 @@ class LongitudinalPlannerSP:
     self.output_v_target, self.output_a_target = targets[self.source]
     return self.output_v_target, self.output_a_target
 
+  def ch_safety_decel_limit(self, a_min: float) -> float:
+    """a_min lowered to the CH 0x5D9 envelope's decel while that envelope binds (used by every backend)."""
+    return a_min if self.tesla_ch_long_safety is None else self.tesla_ch_long_safety.decel_limit(a_min)
+
+  def cruise_decel_limit(self, a_min: float) -> float:
+    """Most negative cruise accel the planner may use: SCC curve control and the CH safety envelope only ever lower it."""
+    return self.ch_safety_decel_limit(self.scc.cruise_decel_limit(a_min))
+
   def update(self, sm: messaging.SubMaster) -> None:
     if self.accel_boost_sp.update_params():
       self.accel_boost = self.accel_boost_sp if self.accel_boost_sp.enabled and self.openpilot_longitudinal else AccelBoost()

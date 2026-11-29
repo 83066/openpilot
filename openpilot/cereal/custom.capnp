@@ -571,6 +571,7 @@ struct TeslaLaneGate {
 
   gpsPositionSeq @57 :UInt32;  # accepted 0x309 frames, including stationary repeats with identical coordinates
   gpsPositionMonoTime @58 :UInt64;  # can logMonoTime (CLOCK_BOOTTIME ns) of the last accepted 0x309 frame; 0 = none
+  carLogMux4MonoTime @59 :UInt64;  # can logMonoTime (CLOCK_BOOTTIME ns) of last 0x5D9 mux 4; 0 = none
 }
 
 struct TeslaRoadContext {

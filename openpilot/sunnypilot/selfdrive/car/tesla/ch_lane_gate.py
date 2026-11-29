@@ -419,6 +419,7 @@ class TeslaChLaneGate:
     gate.alcInternalState = ((lane or 0) >> 12) & 0xF
     gate.behaviorReport = ((lane or 0) >> 16) & 0x7F
     targets, gate.carLogMux4Fresh = self._diagnostic((CAR_LOG_ADDRESS, 4), now_ns, CAR_LOG_FRESH_NS)
+    gate.carLogMux4MonoTime = self.diagnostics.get((CAR_LOG_ADDRESS, 4), (None, 0))[1]  # can logMonoTime (CLOCK_BOOTTIME)
     targets = targets or 0
     gate.leftLaneTargetDx = ((targets >> 28) & 0xFFF) * 0.0625  # 0 = NO_TARGET
     gate.rightLaneTargetDx = ((targets >> 40) & 0xFFF) * 0.0625

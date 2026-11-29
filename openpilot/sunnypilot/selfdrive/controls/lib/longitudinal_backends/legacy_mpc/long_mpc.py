@@ -197,6 +197,7 @@ class LegacyCruiseLongitudinalMpc:
     self.solution_status = 0
     self.solve_time = 0.0
     self.x0 = np.zeros(3)
+    self.cruise_min_accel = CRUISE_MIN_ACCEL  # the planner lowers it while the CH 0x5D9 safety envelope binds
     self.set_weights()
 
   def _scale_legacy_jerk_cost(self, jerk_cost: float) -> float:
@@ -260,7 +261,7 @@ class LegacyCruiseLongitudinalMpc:
     lead_0_obstacle = lead_xv_0[:, 0] + lead_xv_0[:, 1] ** 2 / (2 * tuning.comfort_brake)
     lead_1_obstacle = lead_xv_1[:, 0] + lead_xv_1[:, 1] ** 2 / (2 * tuning.comfort_brake)
 
-    v_lower = v_ego + T_IDXS * CRUISE_MIN_ACCEL * 1.05
+    v_lower = v_ego + T_IDXS * self.cruise_min_accel * 1.05
     v_upper = v_ego + T_IDXS * self._legacy_cruise_accel_max(CRUISE_MAX_ACCEL) * 1.05
     v_cruise_clipped = np.clip(np.full(N + 1, v_cruise), v_lower, v_upper)
     cruise_obstacle = np.cumsum(T_DIFFS * v_cruise_clipped) + get_safe_obstacle_distance(

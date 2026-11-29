@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from openpilot.sunnypilot.common.clock import boottime_ns
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 
 BIG_OUTPUT_LEN = 2066
@@ -20,11 +21,7 @@ _PARSER = Parser()
 
 # timestamp_eof = 内核 SOF 时间戳（CLOCK_BOOTTIME）+ 传感器读出时间（camerad 推算）；与它比较的"现在"必须同钟，
 # time.monotonic 不含挂起时长，设备挂起过就整体偏移。macOS 无 BOOTTIME（同 common/timing.h）
-_CLOCK_BOOTTIME = getattr(time, 'CLOCK_BOOTTIME', time.CLOCK_MONOTONIC)
-
-
-def nanos_since_boot() -> int:
-  return time.clock_gettime_ns(_CLOCK_BOOTTIME)
+nanos_since_boot = boottime_ns
 
 
 def ms_since_eof(timestamp_eof: int) -> float:

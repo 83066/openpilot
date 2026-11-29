@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
+from openpilot.sunnypilot.common.clock import boottime_ns
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (TeslaChLaneGate, GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS,
                                                                    LANES_ADDRESS)
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import TurnSignalArbiter
@@ -38,10 +39,9 @@ CH_ADDRESSES = (CH_INTENT_ADDRESS, 0x238, 0x247, 0x399, 0x5D9, 0x389, GPS_POSITI
 DIRECTION_CODES = {"invalid": 0, "none": 0, "left": 1, "right": 2}
 
 
-def can_now_ns() -> int:
-  """Now on the can clock. pandad stamps can with nanos_since_boot() (CLOCK_BOOTTIME), which runs ahead of
-  CLOCK_MONOTONIC (time.monotonic_ns, SubMaster) after a suspend; frame ages must be measured on the same clock."""
-  return time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
+# Now on the can clock. pandad stamps can with nanos_since_boot() (CLOCK_BOOTTIME), which runs ahead of
+# CLOCK_MONOTONIC (time.monotonic_ns, SubMaster) after a suspend; frame ages must be measured on the same clock.
+can_now_ns = boottime_ns
 
 
 def longitudinal_context(sm, now: float) -> tuple[int, bool, bool, float, bool, bool, bool, float, bool, float, bool]:

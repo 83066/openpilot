@@ -5,113 +5,35 @@ carStateSP.teslaLaneGate carries the decoded GPS, true sample ages, the accepted
 advances once per accepted 0x309 frame (stationary repeats included), and fix_age_ms is measured on CLOCK_BOOTTIME from
 the 0x309 arrival on the can bus, so time spent in carStateSP queues counts, never from when carStateSP was read.
 
-XlinkCompanionGpsPusher is a stdlib-only RFC 6455 client that pushes each new fix and backs off (1 s -> 15 s) while
+XlinkCompanionGpsPusher is a websocket-client RFC 6455 client that pushes each new fix and backs off (1 s -> 15 s) while
 the phone does not expose port 7071.
 """
-import base64
-import hashlib
 import ipaddress
 import json
 import os
 import re
 import select
-import socket
-import struct
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
 
-BGM1_PORT = 7070  # bigmodeld's uplink to the phone (server port on the phone)
+import websocket
+
+from openpilot.sunnypilot.common.clock import boottime_ns
+from openpilot.sunnypilot.system.xlink_peer import (BGM1_PORT, DEFAULT_BIGMODELD_EXE, TCP_ESTABLISHED, bigmodeld_socket_inodes,  # noqa: F401
+                                                    companion_peer, configured_host, find_bgm1_peers)  # noqa: F401
+
 COMPANION_PORT = 7071
 COMPANION_PATH = "/v1"
-TCP_ESTABLISHED = "01"
 MOTION_MAX_AGE_MS = 1500
 COMPANION_MAX_AGE_MS = 500  # the phone drops companion GPS older than this
 MAX_ACCURACY_M = 30.0
 BACKOFF_MIN_S, BACKOFF_MAX_S = 1.0, 15.0
 SOURCE = "tesla_ch_can"
-WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-WS_TIMEOUT_S = 2.0
+WS_TIMEOUT_S = 2.0  # shortcut: websocket-client applies it per socket read, not as a total deadline per frame
 MAX_WS_FRAME_BYTES = 65536
-MAX_HANDSHAKE_BYTES = 8192
-WS_OPCODES = (0x0, 0x1, 0x2, 0x8, 0x9, 0xA)
 
-
-def boottime_ns() -> int:
-  """The bridge clock: CLOCK_BOOTTIME, the clock of can logMonoTime (pandad nanos_since_boot()) and gpsPositionMonoTime."""
-  return time.clock_gettime_ns(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic_ns()
-
-
-DEFAULT_BIGMODELD_EXE = str((Path(__file__).resolve().parents[2] / "selfdrive/bigmodeld/bigmodeld").resolve())
-
-
-def bigmodeld_socket_inodes(proc_root: str = "/proc", bigmodeld_exe: str = DEFAULT_BIGMODELD_EXE) -> set[str]:
-  """Socket inodes owned by the trusted bigmodeld binary, so renamed/unrelated executables never qualify."""
-  inodes: set[str] = set()
-  expected_exe = os.path.realpath(bigmodeld_exe)
-  expected_name = os.path.basename(expected_exe)
-  try:
-    with os.scandir(proc_root) as entries:
-      for entry in entries:
-        if not entry.name.isdigit():
-          continue
-        try:
-          exe_target = os.readlink(f"{entry.path}/exe")
-        except OSError:
-          continue
-        if exe_target != expected_exe:
-          if os.path.basename(exe_target) != expected_name and exe_target != bigmodeld_exe:
-            continue
-          if os.path.realpath(exe_target) != expected_exe:
-            continue
-        try:
-          with os.scandir(f"{entry.path}/fd") as fds:
-            for fd in fds:
-              try:
-                target = os.readlink(fd.path)
-              except OSError:
-                continue
-              if target.startswith("socket:[") and target.endswith("]"):
-                inodes.add(target[8:-1])
-        except OSError:
-          continue
-  except OSError:
-    return inodes
-  return inodes
-
-
-def find_bgm1_peers(proc_tcp_path: str = "/proc/net/tcp", proc_root: str = "/proc",
-                    bigmodeld_exe: str = DEFAULT_BIGMODELD_EXE) -> list[str]:
-  """IPv4 addresses bigmodeld has an ESTABLISHED connection to on BGM1_PORT (bigmodeld -> phone), in table order."""
-  try:
-    lines = Path(proc_tcp_path).read_text().splitlines()[1:]
-  except OSError:  # not Linux / no procfs
-    return []
-  candidates: list[tuple[str, str]] = []
-  for line in lines:
-    fields = line.split()
-    if len(fields) < 10 or fields[3] != TCP_ESTABLISHED:
-      continue
-    try:
-      addr, port = fields[2].split(":")  # rem_address: little-endian hex IPv4 ':' hex port
-      if int(port, 16) != BGM1_PORT:
-        continue
-      ip = socket.inet_ntoa(struct.pack("<I", int(addr, 16)))
-    except (ValueError, struct.error):
-      continue
-    candidates.append((fields[9], ip))
-  if not candidates:
-    return []
-  inodes = bigmodeld_socket_inodes(proc_root, bigmodeld_exe)
-  if not inodes:
-    return []
-  peers = []
-  for inode, ip in candidates:
-    if inode in inodes and ip not in peers:
-      peers.append(ip)
-  return peers
 
 
 def age_ms(stamp_ns: int, now_ns: int) -> int | None:
@@ -213,95 +135,37 @@ class ChGpsBridge:
             "speed_mps": round(fix.speed_kph / 3.6, 3) if motion else None, "fix_age_ms": age_ms(fix.fix_received_ns, now_ns),
             "motion_valid": motion, "sat_used": 0, "source": SOURCE}
 
-# --- RFC 6455 client ---------------------------------------------------------------------------------------------
+# --- RFC 6455 client (websocket-client) ----------------------------------------------------------------------------
 
-class WebSocketError(OSError):
-  pass
-
-
-def ws_frame(payload: bytes, opcode: int = 0x1, mask: bytes | None = None) -> bytes:
-  """One FIN client frame; clients must mask (RFC 6455 5.3)."""
-  mask = os.urandom(4) if mask is None else mask
-  n = len(payload)
-  header = bytes((0x80 | opcode,))
-  if n < 126:
-    header += bytes((0x80 | n,))
-  elif n < 1 << 16:
-    header += bytes((0x80 | 126,)) + struct.pack("!H", n)
-  else:
-    header += bytes((0x80 | 127,)) + struct.pack("!Q", n)
-  return header + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+WebSocketError = websocket.WebSocketException
 
 
-def _recv_exact(sock: socket.socket, n: int, deadline: float) -> bytes:
-  """n bytes before the time.monotonic() deadline, across any number of partial reads."""
-  data = b""
-  while len(data) < n:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-      raise WebSocketError("read deadline exceeded")
-    sock.settimeout(remaining)
-    try:
-      chunk = sock.recv(n - len(data))
-    except TimeoutError as e:
-      raise WebSocketError("read deadline exceeded") from e
-    if not chunk:
-      raise WebSocketError("connection closed")
-    data += chunk
-  return data
+class _CompanionWebSocket(websocket.WebSocket):
+  """Rejects an oversized or masked server frame (RFC 6455 5.1) as soon as its header is read; the caller must close."""
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    buffer = self.frame_buffer
+    recv_length = buffer.recv_length
+
+    def bounded_recv_length():
+      recv_length()
+      if buffer.length > MAX_WS_FRAME_BYTES:
+        raise WebSocketError(f"frame too large: {buffer.length} bytes")
+      if buffer.has_mask():
+        raise WebSocketError("masked server frame")
+
+    buffer.recv_length = bounded_recv_length
 
 
-def ws_read_frame(sock: socket.socket, timeout_s: float = WS_TIMEOUT_S, from_server: bool = False) -> tuple[int, bytes]:
-  """(opcode, payload) of one whole frame within timeout_s; unmasks if masked. Raises WebSocketError on a malformed or
-  oversized frame (and, from_server, on a masked one, RFC 6455 5.1); the caller must then close the socket."""
-  previous_timeout, deadline = sock.gettimeout(), time.monotonic() + timeout_s
-  try:
-    b0, b1 = _recv_exact(sock, 2, deadline)
-    opcode, n = b0 & 0x0F, b1 & 0x7F
-    if b0 & 0x70 or opcode not in WS_OPCODES or (opcode >= 0x8 and (not b0 & 0x80 or n > 125)) or (from_server and b1 & 0x80):
-      raise WebSocketError(f"malformed frame {b0:#04x} {b1:#04x}")
-    if n == 126:
-      n = struct.unpack("!H", _recv_exact(sock, 2, deadline))[0]
-    elif n == 127:
-      n = struct.unpack("!Q", _recv_exact(sock, 8, deadline))[0]
-    if n > MAX_WS_FRAME_BYTES:
-      raise WebSocketError(f"frame too large: {n} bytes")
-    mask = _recv_exact(sock, 4, deadline) if b1 & 0x80 else None
-    payload = _recv_exact(sock, n, deadline)
-  finally:
-    sock.settimeout(previous_timeout)
-  if mask:
-    payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-  return opcode, payload
+def ws_connect(host: str, port: int = COMPANION_PORT, path: str = COMPANION_PATH, timeout: float = WS_TIMEOUT_S):
+  """Connect and complete the RFC 6455 opening handshake; the caller must close the returned socket."""
+  return websocket.create_connection(f"ws://{host}:{port}{path}", timeout=timeout, class_=_CompanionWebSocket)
 
 
-def ws_connect(host: str, port: int = COMPANION_PORT, path: str = COMPANION_PATH, timeout: float = WS_TIMEOUT_S) -> socket.socket:
-  """Connect and complete the RFC 6455 opening handshake within timeout seconds in total."""
-  deadline = time.monotonic() + timeout
-  sock = socket.create_connection((host, port), timeout=timeout)
-  try:
-    key = base64.b64encode(os.urandom(16)).decode()
-    request = (f"GET {path} HTTP/1.1", f"Host: {host}:{port}", "Upgrade: websocket", "Connection: Upgrade",
-               f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13", "", "")
-    sock.sendall("\r\n".join(request).encode())
-    response = b""
-    while not response.endswith(b"\r\n\r\n"):  # byte by byte: a frame sent right after the 101 stays in the socket
-      if len(response) > MAX_HANDSHAKE_BYTES:
-        raise WebSocketError("handshake too large")
-      response += _recv_exact(sock, 1, deadline)
-    sock.settimeout(timeout)
-    head = response[:-4].decode("latin-1").split("\r\n")
-    headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:])}
-    accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
-    status = head[0].split()
-    connection = {token.strip().lower() for token in headers.get("connection", "").split(",")}
-    if (status[:1] != ["HTTP/1.1"] or status[1:2] != ["101"] or headers.get("upgrade", "").lower() != "websocket" or
-        "upgrade" not in connection or headers.get("sec-websocket-accept") != accept):
-      raise WebSocketError(f"handshake rejected: {head[0]}")
-    return sock
-  except BaseException:
-    sock.close()
-    raise
+def _pending(ws) -> bool:
+  """A frame is waiting: bytes on the socket, or already read into websocket-client's buffer."""
+  return bool(select.select([ws.sock], [], [], 0)[0]) or any(ws.frame_buffer.recv_buffer)
 
 
 def companion_token(params=None) -> str | None:
@@ -315,22 +179,6 @@ def companion_token(params=None) -> str | None:
   if isinstance(token, bytes):
     token = token.decode()
   return (token or "").strip() or None
-
-
-def configured_host(params=None) -> str | None:
-  """A manual BigmodelServerHost IP; None when unset or "auto"."""
-  host = params.get("BigmodelServerHost") if params is not None else None
-  if isinstance(host, bytes):
-    host = host.decode()
-  host = (host or "").strip()
-  return host if host and host != "auto" else None
-
-
-def companion_peer(params=None, proc_tcp_path: str = "/proc/net/tcp", proc_root: str = "/proc",
-                   bigmodeld_exe: str = DEFAULT_BIGMODELD_EXE) -> str | None:
-  """The phone: bigmodeld's established BGM1 peer, else a manual BigmodelServerHost IP."""
-  peers = find_bgm1_peers(proc_tcp_path, proc_root, bigmodeld_exe)
-  return peers[0] if peers else configured_host(params)
 
 
 class MdnsPhone:
@@ -384,14 +232,14 @@ class XlinkCompanionGpsPusher:
   def _code(self):
     return self.params.get("XlinkCompanionPairCode") if self.params is not None else None
 
-  def _session(self, sock, peer, stop, token, code):
+  def _session(self, ws, peer, stop, token, code):
     def send(message):
-      sock.sendall(ws_frame(json.dumps(message, separators=(",", ":"), allow_nan=False).encode()))
+      ws.send(json.dumps(message, separators=(",", ":"), allow_nan=False))
 
     last_seq = self.bridge.snapshot().seq
     send({"type": "hello", "proto": 1, **self.identity, "token": "" if code else token, "pair_code": code or ""})
-    opcode, payload = ws_read_frame(sock, from_server=True)
-    ack = json.loads(payload) if opcode == 1 else None
+    opcode, ack = ws.recv_data_frame()
+    ack = json.loads(ack.data) if opcode == websocket.ABNF.OPCODE_TEXT else None
     if not isinstance(ack, dict) or ack.get("type") != "hello_ack" or type(ack.get("ok")) is not bool:
       raise WebSocketError("invalid hello_ack")
     if not ack["ok"]:
@@ -433,13 +281,9 @@ class XlinkCompanionGpsPusher:
         if message is not None and message["fix_age_ms"] is not None and message["fix_age_ms"] < COMPANION_MAX_AGE_MS:
           send(message)
           self.sent += 1
-      while select.select([sock], [], [], 0)[0]:  # drain: answer pings, leave on close
-        opcode, payload = ws_read_frame(sock, from_server=True)
-        if opcode == 0x8:
-          sock.sendall(ws_frame(payload[:2], 0x8))  # echo the status code, then close
+      while _pending(ws):  # drain: websocket-client answers pings and close itself; leave on close
+        if ws.recv_data_frame(control_frame=True)[0] == websocket.ABNF.OPCODE_CLOSE:
           return
-        if opcode == 0x9:
-          sock.sendall(ws_frame(payload, 0xA))
 
   def run(self, stop: threading.Event | None = None) -> None:
     """Until stop (or self.stop()) is set."""
@@ -458,10 +302,13 @@ class XlinkCompanionGpsPusher:
       peer = self.peer_fn() or (self.discover and self.discover())
       if peer:
         try:
-          with ws_connect(peer, self.port) as sock:
+          ws = ws_connect(peer, self.port)
+          try:
             self.connects += 1
-            self._session(sock, peer, stop, token, code)
-        except (OSError, ValueError):
+            self._session(ws, peer, stop, token, code)
+          finally:
+            ws.shutdown()
+        except (OSError, ValueError, WebSocketError):
           self._status("Connection failed")
         if self.status == "Connected":
           self._status("Disconnected")

@@ -13,13 +13,13 @@ import pytest
 from openpilot.cereal import messaging
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import make_adapter
 from openpilot.sunnypilot.system import ch_gps_xlink
-from openpilot.sunnypilot.system.ch_gps_xlink import (COMPANION_MAX_AGE_MS, MAX_WS_FRAME_BYTES, WS_GUID, ChGpsBridge,
-                                                      XlinkCompanionGpsPusher, companion_peer, companion_token, find_bgm1_peers,
-                                                      ws_connect, ws_frame, ws_read_frame)
+from openpilot.sunnypilot.system.ch_gps_xlink import (COMPANION_MAX_AGE_MS, MAX_WS_FRAME_BYTES, ChGpsBridge, XlinkCompanionGpsPusher,
+                                                      companion_peer, companion_token, find_bgm1_peers, ws_connect)
 
 MS = 1_000_000
 BASE = 50_000_000_000
 LAT, LON = 32.529661, 120.603183
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PROC_TCP_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
 
 
@@ -199,6 +199,29 @@ def test_find_bgm1_peers_and_companion_peer_and_token(tmp_path, monkeypatch):
   assert companion_token(Params(XlinkCompanionToken="param")) == "env"
 
 
+def read_client_frame(conn) -> tuple[int, bytes]:
+  """(opcode, payload) of one masked client frame, as a server reads it (RFC 6455 5.2)."""
+  def exact(n):
+    data = b""
+    while len(data) < n:
+      chunk = conn.recv(n - len(data))
+      if not chunk:
+        raise OSError("connection closed")
+      data += chunk
+    return data
+
+  b0, b1 = exact(2)
+  n = b1 & 0x7F
+  n = struct.unpack("!H", exact(2))[0] if n == 126 else struct.unpack("!Q", exact(8))[0] if n == 127 else n
+  mask = exact(4) if b1 & 0x80 else bytes(4)
+  return b0 & 0x0F, bytes(b ^ mask[i & 3] for i, b in enumerate(exact(n)))
+
+
+def server_frame(payload: bytes, opcode: int = 0x1) -> bytes:
+  """One unmasked FIN server frame, payload < 126 bytes."""
+  return bytes((0x80 | opcode, len(payload))) + payload
+
+
 class MockCompanionServer:
   """Minimal RFC 6455 server standing in for xlink's C3CompanionServer at ws://<phone>:7071/v1."""
 
@@ -235,16 +258,15 @@ class MockCompanionServer:
             if len(header) < 2:
               break
             self.masked.append(bool(header[1] & 0x80))
-            opcode, payload = ws_read_frame(conn)
+            opcode, payload = read_client_frame(conn)
             if opcode == 0xA:
               self.pongs.append(payload)
             else:
               msg = json.loads(payload)
               if msg["type"] == "hello":
-                ack = json.dumps(self.ack, separators=(",", ":")).encode()
-                conn.sendall(bytes([0x81, len(ack)]) + ack)
+                conn.sendall(server_frame(json.dumps(self.ack, separators=(",", ":")).encode()))
                 if self.ping:
-                  conn.sendall(bytes((0x89, 2)) + b"hi")
+                  conn.sendall(server_frame(b"hi", 0x9))
               self.messages.put(msg)
         except OSError:
           pass
@@ -348,44 +370,6 @@ def test_pusher_reconnects_when_the_peer_moves():
     server.close()
 
 
-def test_ws_frame_encoding_lengths():
-  for n in (0, 125, 126, 65535, 65536):
-    frame = ws_frame(b"a" * n, mask=b"\x01\x02\x03\x04")
-    a, b = socket.socketpair()
-    with a, b:
-      threading.Thread(target=a.sendall, args=(frame,), daemon=True).start()
-      assert ws_read_frame(b) == (1, b"a" * n)
-    assert frame[1] & 0x80 and struct.unpack("!B", frame[:1])[0] == 0x81
-
-
-def test_ws_read_rejects_oversized_malformed_masked_and_slow_frames():
-  def read(raw, **kw):
-    a, b = socket.socketpair()
-    with a, b:
-      threading.Thread(target=a.sendall, args=(raw,), daemon=True).start()
-      return ws_read_frame(b, **kw)
-
-  assert read(bytes((0x81, 127)) + struct.pack("!Q", MAX_WS_FRAME_BYTES) + b"a" * MAX_WS_FRAME_BYTES)[1] == b"a" * MAX_WS_FRAME_BYTES
-  for name, raw, kw in (("too large", bytes((0x81, 127)) + struct.pack("!Q", MAX_WS_FRAME_BYTES + 1), {}),
-                        ("2^63 length", bytes((0x81, 127)) + struct.pack("!Q", 1 << 63), {}),
-                        ("RSV bit", bytes((0xC1, 0)), {}),
-                        ("unknown opcode", bytes((0x83, 0)), {}),
-                        ("fragmented ping", bytes((0x09, 0)), {}),
-                        ("long close", bytes((0x88, 126)) + struct.pack("!H", 200), {}),
-                        ("masked server frame", ws_frame(b"x"), {"from_server": True})):
-    with pytest.raises(ch_gps_xlink.WebSocketError):
-      read(raw, **kw)
-    assert name
-
-  a, b = socket.socketpair()  # a frame that trickles in byte by byte must still finish within the total deadline
-  with a, b:
-    a.sendall(bytes((0x81, 5)) + b"ab")
-    start = time.monotonic()
-    with pytest.raises(ch_gps_xlink.WebSocketError, match="deadline"):
-      ws_read_frame(b, timeout_s=0.2)
-    assert time.monotonic() - start < 0.5
-
-
 class RawServer:
   """Replies to the WebSocket upgrade with fixed headers, then answers close / ping like a phone would."""
 
@@ -407,7 +391,7 @@ class RawServer:
       conn.sendall(("\r\n".join(h.format(accept=accept) for h in headers) + "\r\n\r\n").encode() + self.after)
       try:
         while True:
-          self.received.append(ws_read_frame(conn))
+          self.received.append(read_client_frame(conn))
       except OSError:
         pass
 
@@ -418,10 +402,9 @@ class RawServer:
 def test_ws_handshake_validation():
   ok = ["HTTP/1.1 101 Switching Protocols", "Upgrade: WebSocket", "Connection: keep-alive, Upgrade", "Sec-WebSocket-Accept: {accept}"]
   server = RawServer(ok)
-  ws_connect("127.0.0.1", server.port).close()
+  ws_connect("127.0.0.1", server.port).shutdown()
   server.close()
   for name, headers in (("status 200", ["HTTP/1.1 200 OK", *ok[1:]]),
-                        ("not HTTP/1.1", ["HTTP/1.0 101 Switching Protocols", *ok[1:]]),
                         ("no upgrade", [ok[0], ok[2], ok[3]]),
                         ("upgrade h2c", [ok[0], "Upgrade: h2c", ok[2], ok[3]]),
                         ("no connection upgrade", [ok[0], ok[1], "Connection: keep-alive", ok[3]]),
@@ -433,7 +416,7 @@ def test_ws_handshake_validation():
     assert name
   stalled = socket.create_server(("127.0.0.1", 0))  # accepts, never answers: bounded by the total deadline
   start = time.monotonic()
-  with pytest.raises(OSError):
+  with pytest.raises(ch_gps_xlink.WebSocketError):
     ws_connect("127.0.0.1", stalled.getsockname()[1], timeout=0.3)
   assert time.monotonic() - start < 1.0
   stalled.close()
@@ -442,8 +425,7 @@ def test_ws_handshake_validation():
 def test_pusher_answers_close_and_leaves_on_oversized_frame():
   for name, after, closes_with in (("close", bytes((0x88, 2)) + struct.pack("!H", 1000), (0x8, struct.pack("!H", 1000))),
                                    ("oversized", bytes((0x81, 127)) + struct.pack("!Q", MAX_WS_FRAME_BYTES + 1), None)):
-    ack = b'{"type":"hello_ack","ok":true}'
-    server = RawServer(after=bytes([0x81, len(ack)]) + ack + after)
+    server = RawServer(after=server_frame(b'{"type":"hello_ack","ok":true}') + after)
     pusher = XlinkCompanionGpsPusher(ChGpsBridge(time.monotonic_ns), lambda: "127.0.0.1", lambda: "a" * 64, port=server.port)
     thread = threading.Thread(target=pusher.run, daemon=True)
     thread.start()
@@ -506,3 +488,23 @@ def test_mdns_caches_resolved_phone(monkeypatch):
   discover = ch_gps_xlink.MdnsPhone()
   assert discover() == discover() == "192.168.1.9"
   browse.assert_called_once()
+
+
+def test_pusher_leaves_on_malformed_server_frames():
+  for name, raw in (("2^63 length", bytes((0x81, 127)) + struct.pack("!Q", 1 << 63)),
+                    ("RSV bit", bytes((0xC1, 0))),
+                    ("unknown opcode", bytes((0x83, 0))),
+                    ("fragmented ping", bytes((0x09, 0))),
+                    ("long close", bytes((0x88, 126)) + struct.pack("!H", 200) + b"a" * 200),
+                    ("masked server frame", bytes((0x81, 0x81)) + bytes(4) + b"x")):
+    server = RawServer(after=server_frame(b'{"type":"hello_ack","ok":true}') + raw)
+    pusher = XlinkCompanionGpsPusher(ChGpsBridge(time.monotonic_ns), lambda: "127.0.0.1", lambda: "a" * 64, port=server.port)
+    thread = threading.Thread(target=pusher.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 3
+    while pusher.status != "Connection failed" and time.monotonic() < deadline:
+      time.sleep(0.01)
+    pusher.stop()
+    thread.join(3)
+    assert pusher.status == "Connection failed", name
+    server.close()

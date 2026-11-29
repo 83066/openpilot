@@ -32,7 +32,7 @@ from openpilot.sunnypilot import get_sanitize_int_param
 from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.cruise_helpers import CruiseHelper
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_confirmed, lane_change_block_category
+from openpilot.sunnypilot.selfdrive.car.tesla.lane_change_alert import pre_lane_change_verdict, set_block_category
 from openpilot.sunnypilot.selfdrive.car.tesla.control_runtime import TeslaControlRuntime
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
@@ -366,39 +366,21 @@ class SelfdriveD(CruiseHelper):
     # ******************************************************************************************
 
     # Handle lane change
-    self.sm._tesla_lane_change_block_category = None
+    set_block_category(None)
     if self.sm['modelV2'].meta.laneChangeState == LaneChangeState.preLaneChange:
       direction = self.sm['modelV2'].meta.laneChangeDirection
       mdv2sp = self.sm['modelDataV2SP']
-      is_left = direction == LaneChangeDirection.left
-      is_right = direction == LaneChangeDirection.right
-      side_name = 'Left' if is_left else 'Right' if is_right else None
-      cs_sp = self.car_state_sp
-      cs_sp_fresh = (self.CP.brand == 'tesla' and cs_sp is not None and
-                     0 <= self.car_state_mono_time - self.car_state_sp_mono_time <= 500_000_000)
-      ch_gate = getattr(cs_sp, 'teslaLaneGate', None) if cs_sp_fresh else None
-      ch_blocked = cs_sp_fresh and ((is_left and not cs_sp.laneChangeLeftAllowed) or
-                                    (is_right and not cs_sp.laneChangeRightAllowed))
-      edge_blocked = ((mdv2sp.leftLaneChangeEdgeBlock and is_left and
-                       not (cs_sp_fresh and ch_side_confirmed(ch_gate, 'Left') and cs_sp.laneChangeLeftAllowed)) or
-                      (mdv2sp.rightLaneChangeEdgeBlock and is_right and
-                       not (cs_sp_fresh and ch_side_confirmed(ch_gate, 'Right') and cs_sp.laneChangeRightAllowed)))
-
-      if (CS.leftBlindspot and is_left) or (CS.rightBlindspot and is_right):
+      verdict, category = pre_lane_change_verdict(
+        self.CP.brand, self.car_state_sp, self.car_state_mono_time, self.car_state_sp_mono_time,
+        direction == LaneChangeDirection.left, direction == LaneChangeDirection.right,
+        CS.leftBlindspot, CS.rightBlindspot, mdv2sp.leftLaneChangeEdgeBlock, mdv2sp.rightLaneChangeEdgeBlock)
+      set_block_category(category)
+      if verdict in ('blindspot', 'ch_blocked'):
         self.events.add(EventName.laneChangeBlocked)
-
-      elif ch_blocked and side_name is not None:
-        self.sm._tesla_lane_change_block_category = lane_change_block_category(ch_gate, side_name) or "permission"
-        self.events.add(EventName.laneChangeBlocked)
-
-      elif edge_blocked:
+      elif verdict == 'edge_blocked':
         self.events_sp.add(custom.OnroadEventSP.EventName.laneChangeRoadEdge)
-
       else:
-        if is_left:
-          self.events.add(EventName.preLaneChangeLeft)
-        else:
-          self.events.add(EventName.preLaneChangeRight)
+        self.events.add(EventName.preLaneChangeLeft if verdict == 'pre_left' else EventName.preLaneChangeRight)
     elif self.sm['modelV2'].meta.laneChangeState in (LaneChangeState.laneChangeStarting,
                                                     LaneChangeState.laneChangeFinishing):
       self.events.add(EventName.laneChange)

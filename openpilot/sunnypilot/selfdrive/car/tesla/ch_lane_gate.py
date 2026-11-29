@@ -12,6 +12,7 @@ from opendbc.car.tesla.teslacan import tesla_checksum
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, TURN_LEFT, TURN_RIGHT
 
 CH_FRESH_NS = 750_000_000
+SELFDRIVED_SP_FRESH_NS = 500_000_000  # selfdrived: max carState to carStateSP age for lane-change alerts
 CAR_LOG_FRESH_NS = 2_500_000_000  # 0x5D9 cycles 5 muxes at ~5 Hz, so each mux repeats at only ~1 Hz
 LANE_ADDRESS, AUTO_LANE_ADDRESS = 0x247, 0x399
 VISUAL_DEBUG_ADDRESS, CAR_LOG_ADDRESS, STATUS2_ADDRESS = 0x24A, 0x5D9, 0x389
@@ -211,6 +212,12 @@ def ch_side_confirmed(gate, side: str) -> bool:
     return False
   return bool((gate.laneStatusFresh and gate.laneStatus in SIDES[side][0]) or
               (gate.autoLaneStatusFresh and gate.autoLaneStatus in AUTO_LANE_ALLOWED[side]))
+
+
+def ch_side_open(cs_sp, side: str) -> bool:
+  """carStateSP confirms CH permission for 'Left'/'Right' and its published verdict allows the lane change."""
+  return (cs_sp is not None and ch_side_confirmed(getattr(cs_sp, 'teslaLaneGate', None), side) and
+          bool(cs_sp.laneChangeLeftAllowed if side == "Left" else cs_sp.laneChangeRightAllowed))
 
 
 def blindspot_clear(raw: int | None, cs_level: int | None) -> bool:

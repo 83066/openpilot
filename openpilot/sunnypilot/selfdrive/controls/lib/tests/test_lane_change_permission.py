@@ -158,6 +158,7 @@ class TestLanePermission(OpenpilotTestCase):
     from openpilot.selfdrive.selfdrived.events import lane_change_blocked_alert
     from openpilot.selfdrive.ui.onroad.alert_localizer import localize_alert_text
     from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import lane_change_block_category
+    from openpilot.sunnypilot.selfdrive.car.tesla.lane_change_alert import set_block_category
 
     adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
     adapter.ambient = Mock()
@@ -177,11 +178,12 @@ class TestLanePermission(OpenpilotTestCase):
       adapter.publish_state(state, STAMP + 10)
       cat = lane_change_block_category(state.teslaLaneGate, side)
       assert cat == expected_cat, (frames, cat)
-      sm = SimpleNamespace(_tesla_lane_change_block_category=cat)
-      alert = lane_change_blocked_alert(None, None, sm, True, 0, None)
+      set_block_category(cat)
+      alert = lane_change_blocked_alert(None, None, None, True, 0, None)
       zh_text1, _ = localize_alert_text('laneChangeBlocked/warning', alert.alert_text_1, alert.alert_text_2, 'zh-CHS')
       assert zh_text1 == expected_zh, (expected_cat, alert.alert_text_1, zh_text1)
 
     # Default (no CH block category) stays blindspot alert.
-    alert = lane_change_blocked_alert(None, None, SimpleNamespace(_tesla_lane_change_block_category=None), True, 0, None)
+    set_block_category(None)
+    alert = lane_change_blocked_alert(None, None, None, True, 0, None)
     assert localize_alert_text('laneChangeBlocked/warning', alert.alert_text_1, alert.alert_text_2, 'zh-CHS')[0] == '盲区检测到障碍'

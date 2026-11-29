@@ -11,6 +11,7 @@ from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.locationd.calibrationd import MIN_SPEED_FILTER
 from openpilot.common.hardware import HARDWARE
 
+from openpilot.sunnypilot.selfdrive.car.tesla.lane_change_alert import block_category
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase, Priority, ET, Alert, \
   NoEntryAlert, SoftDisableAlert, UserSoftDisableAlert, ImmediateDisableAlert, EngagementAlert, NormalPermanentAlert, \
   StartupAlert, AlertCallbackType, wrong_car_mode_alert
@@ -198,7 +199,7 @@ def personality_changed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging
 
 
 def lane_change_blocked_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
-  category = getattr(sm, '_tesla_lane_change_block_category', None)
+  category = block_category()
   text = {
     "solid_line": "Lane Change Blocked: Solid Line",
     "no_lane": "Lane Change Blocked: No Available Lane",

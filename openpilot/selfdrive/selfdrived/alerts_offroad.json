@@ -1,35 +1,35 @@
 {
   "Offroad_TemperatureTooHigh": {
-    "text": "Device overheated. The system is cooling down before starting. Current internal component temperature: %1.",
+    "text": "设备过热，启动前正在降温。内部元件当前温度：%1。",
     "severity": 0
   },
   "Offroad_ConnectivityNeededPrompt": {
-    "text": "Update check needed. Connect to the internet to check for updates. If you don't connect, sunnypilot won't engage in %1.",
+    "text": "需要检查更新。请连接网络以检查更新；若 %1 天内仍未连接，sunnypilot 将无法启用。",
     "severity": 0,
     "_comment": "Set extra field to number of days"
   },
   "Offroad_ConnectivityNeeded": {
-    "text": "Connect to the internet. sunnypilot won't automatically start until it connects to the internet to check for updates.",
+    "text": "请连接网络。sunnypilot 需联网检查更新后才会自动启动。",
     "severity": 1
   },
   "Offroad_UpdateFailed": {
-    "text": "Update failed. Ensure the software is correctly installed. Uninstall and re-install if this error persists, or reflash the device at flash.comma.ai.",
+    "text": "更新失败。请确认软件安装正确；若反复出现，请卸载重装，或前往 flash.comma.ai 重新刷写设备。",
     "severity": 1
   },
   "Offroad_ChestnutBranch": {
-    "text": "Chestnut detected! Switch to the %1 branch to use chestnut-class models.",
+    "text": "检测到 Chestnut！请在 设置-模型 页下载大模型后使用。",
     "severity": -1
   },
   "Offroad_ChestnutModelError": {
-    "text": "Chestnut model error. Restart the car to retry.",
+    "text": "Chestnut 模型错误，请切换到 行驶模式 重试。",
     "severity": 0
   },
   "Offroad_ChestnutNotDetected": {
-    "text": "Chestnut not detected. Check USB and 12V connections, then restart the car.",
+    "text": "未检测到 Chestnut。请检查 USB 与 12V 连接，然后重启车辆。",
     "severity": 0
   },
   "Offroad_ChestnutOverheated": {
-    "text": "Chestnut overheated. Ensure good airflow.",
+    "text": "Chestnut 过热，请确保散热通风良好。",
     "severity": 0
   },
   "Offroad_ChestnutPcieUnavailable": {
@@ -37,49 +37,49 @@
     "severity": 0
   },
   "Offroad_ChestnutUpdateFailed": {
-    "text": "Chestnut update failed. Check the USB cable.",
+    "text": "Chestnut 更新失败，请检查 USB 线。",
     "severity": 0
   },
   "Offroad_ChestnutUsbSlow": {
-    "text": "Chestnut USB link is slow. Check the USB cable. The current speed is %1.",
+    "text": "Chestnut USB 链路速率过低，请检查 USB 线。当前速率：%1。",
     "severity": 0
   },
   "Offroad_UnregisteredHardware": {
-    "text": "Device not registered. This device failed to register with comma.ai, so it won't connect or upload to comma.ai servers and receives no support. If you purchased it at comma.ai/shop, open a ticket at comma.ai/support.",
+    "text": "设备未注册。该设备未能向 comma.ai 完成注册，因此无法连接或上传至 comma.ai 服务器，也不享受支持服务。若购自 comma.ai/shop，请前往 comma.ai/support 提交工单。",
     "severity": 1
   },
   "Offroad_UploadsIgnored": {
-    "text": "Uploads ignored. Uploads are being ignored due to a potential safety policy violation. Contact comma.ai/support if you believe this was made in error.",
+    "text": "上传已被忽略。因疑似违反安全策略，行程数据暂不上传。如属误判，请联系 comma.ai/support。",
     "severity": 1
   },
   "Offroad_CarUnrecognized": {
-    "text": "Car not recognized. sunnypilot was unable to identify your car. It's either unsupported or its ECUs are not recognized. Please select your vehicle manually at https://www.sunnylink.ai/. Need help? Visit https://community.sunnypilot.ai/",
+    "text": "未识别车型。sunnypilot 无法识别当前车辆，可能不受支持或 ECU 未匹配。请在 https://www.sunnylink.ai/ 手动选择车型；需要帮助请访问 https://community.sunnypilot.ai/。",
     "severity": 0
   },
   "Offroad_Recalibration": {
-    "text": "Device mount changed. sunnypilot detected a change in the device's mounting position. Ensure the device is fully seated in the mount and the mount is firmly secured to the windshield.",
+    "text": "支架位置变更。sunnypilot 检测到设备安装位姿发生变化，请确认设备完全卡入支架，且支架牢固贴于挡风玻璃。",
     "severity": 0
   },
   "Offroad_OSMUpdateRequired": {
-    "text": "OpenStreetMap database is out of date. New maps must be downloaded if you wish to continue using OpenStreetMap data for Enhanced Speed Control and road name display.\n\n%1",
+    "text": "OpenStreetMap 数据库已过期。若需继续使用 OSM 数据提供增强车速控制与路名显示，请下载新地图。\n\n%1",
     "severity": 0
   },
   "Offroad_DriverMonitoringUncertain": {
-    "text": "Poor driver visibility. Ensure the device has a clear view of the driver, which can be checked in the device settings. Extreme lighting conditions or unconventional mounting positions may also trigger this alert.",
+    "text": "驾驶员视野不佳。请确保设备能清晰拍摄驾驶员（可在设备设置中预览）。极端光照或非标准安装角度也可能触发此提示。",
     "severity": 0
   },
   "Offroad_ExcessiveActuation": {
-    "text": "Excessive %1 actuation. This was detected on your last drive. Please visit https://community.sunnypilot.ai/ and share your device's Dongle ID for troubleshooting.",
+    "text": "%1 控制量过大。该问题在上次行程中检测到，请访问 https://community.sunnypilot.ai/ 并提供设备 Dongle ID 以便排查。",
     "severity": 1,
     "_comment": "Set extra field to lateral or longitudinal."
   },
   "Offroad_TiciSupport": {
-    "text": "<b>Unsupported branch detected</b> - The current version of <b><u>%1</u></b> branch is no longer supported on the comma three. Please go to <b>[Device > Software]</b> and install a supported branch with <b><u>-tici</u></b> in the branch name for the comma three.",
+    "text": "<b>检测到不支持的分支</b>——当前 <b><u>%1</u></b> 分支已不再支持 comma three。请进入 <b>[设备 > 软件]</b>，安装分支名含 <b><u>-tici</u></b> 的受支持版本。",
     "severity": 1,
     "_comment": "Set extra field to the current branch name."
   },
   "Offroad_Pairing": {
-    "text": "Finish setup. Pair your device with comma connect to view recent drives and bookmarked routes.",
+    "text": "完成初始化。请将设备与 comma connect 配对，以查看近期行程与收藏路线。",
     "severity": -2,
     "icon": "icons_mici/settings/device/green_settings.png"
   }

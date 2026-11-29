@@ -47,6 +47,7 @@ TRANSITION_REASON_CODES = {
   "dropout_reconfirmed": 19,
   "override_ended": 20,
   "next_control_point": 21,
+  "driver_pass": 22,
 }
 
 
@@ -77,15 +78,16 @@ class TrafficRadarSource:
     car_state = sm['carState']
     car_control = sm['carControl']
     # Tesla selects the signal for the vehicle's current lane before publishing
-    # 0x25D. Turn indicators and model manoeuvre intent therefore cannot veto
-    # the authoritative lane signal.
+    # 0x25D. The turn signal cannot veto it; the controller uses it only with
+    # gas to latch a driver pass for the current light.
     direction_unknown = False
+    turn_signal_active = bool(car_state.leftBlinker or car_state.rightBlinker)
     decision = self.controller.update(
       observation, now_ns, v_ego=float(car_state.vEgo), a_ego=float(car_state.aEgo),
       enabled=bool(vehicle_inputs_valid and car_control.enabled),
       long_active=bool(vehicle_inputs_valid and car_control.longActive), gas_pressed=bool(car_state.gasPressed),
       brake_pressed=bool(car_state.brakePressed),
-      turn_signal_active=direction_unknown,
+      turn_signal_active=turn_signal_active,
       stop_direction_unknown=direction_unknown,
     )
 

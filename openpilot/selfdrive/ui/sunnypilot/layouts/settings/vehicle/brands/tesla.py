@@ -107,7 +107,7 @@ class TeslaSettings(BrandSettings):
       value_change_step=5, label_callback=lambda value: f"{value} {self.speed_unit()}" if value else tr("Off"))
     c = self.control_profile
     self.sections = {
-      tr_noop("Longitudinal"): [c.traffic_control_mode, c.traffic_stop_reference, c.traffic_control_max_speed, c.planner_settings,
+      tr_noop("Longitudinal"): [c.traffic_control_mode, c.traffic_flashing_green_stop, c.traffic_stop_reference, c.traffic_control_max_speed, c.planner_settings,
                        self.speed_enabled, self.step, self.policy, self.offset_type, self.offset_value, self.offset_max,
                        self.ch_long_safety],
       tr_noop("Lateral/CAN"): self._can_items(),

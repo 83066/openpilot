@@ -74,6 +74,11 @@ class TeslaControlSettings:
       description=tr("When off, Traffic control is fully disabled; raw Tesla traffic-light data remains available for diagnostics. When on, confirmed red lights can stop the vehicle and confirmed green lights can start it when the path is clear."),  # noqa: E501
       param=TRAFFIC_SIGNAL_CONTROL_PARAM,
     )
+    self.traffic_flashing_green_stop = toggle_item_sp(
+      title=tr(TITLES["TeslaTrafficFlashingGreenStop"]),
+      description=tr("When on, a confirmed flashing green light is treated like an early yellow and stops the vehicle if it can stop comfortably. When off, flashing green is ignored. Tip: pressing the accelerator with a turn signal on within 60 m of a red or yellow light skips that light; without a turn signal, the accelerator only overrides while pressed."),  # noqa: E501
+      param="TeslaTrafficFlashingGreenStop",
+    )
     self.traffic_stop_reference = option_item_sp(
       title=tr(TITLES["TeslaTrafficStopReference"]),
       param="TeslaTrafficStopReference",
@@ -100,6 +105,7 @@ class TeslaControlSettings:
   def update_longitudinal(self):
     planner_stopped = not planner_session_is_active(ui_state.sm)
     self.traffic_control_mode.action_item.set_enabled(planner_stopped and ui_state.has_longitudinal_control)
+    self.traffic_flashing_green_stop.action_item.set_enabled(ui_state.has_longitudinal_control)
     self.traffic_stop_reference.action_item.set_enabled(ui_state.has_longitudinal_control)
     self.traffic_control_max_speed.action_item.set_enabled(ui_state.has_longitudinal_control)
 

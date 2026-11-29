@@ -37,6 +37,7 @@ class TrafficControlPhase(IntEnum):
   yellowPass = 11
   lateRed = 12
   passed = 13
+  driverPass = 14
 
 
 @dataclass
@@ -60,6 +61,9 @@ class TrafficControlConfig:
   flash_min_half_cycle_s: float = 0.15
   far_candidate_confirm_s: float = 0.5
   farther_replacement_confirm_s: float = 1.0
+  flashing_green_stop: bool = True
+  # Gas with a turn signal this close to the light dismisses that light (turns).
+  driver_pass_max_distance: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -360,10 +364,13 @@ class TeslaTrafficControlController:
         self.reset()
         self.last_update_ns = now_ns
       return
+    # A moving flash STOP expires like RED: if the planner rejected it and the
+    # car rolled through, the latch must not outlive the passed light.
     ordinary_stop = self.phase in (
       TrafficControlPhase.approachRed,
       TrafficControlPhase.braking,
       TrafficControlPhase.yellowStop,
+      TrafficControlPhase.flashingGreenStop,
     )
     if not ordinary_stop:
       self.stop_evidence_lost_since_ns = 0
@@ -396,7 +403,7 @@ class TeslaTrafficControlController:
       # Do not repeatedly confirm an owned flash STOP: doing so would bypass
       # its stable-GREEN exit timer on every later blink.
       return False
-    if self.phase in (TrafficControlPhase.bypass, TrafficControlPhase.yellowPass):
+    if self.phase in (TrafficControlPhase.bypass, TrafficControlPhase.yellowPass, TrafficControlPhase.driverPass):
       self._clear_flash_candidate()
       return False
     if frame_ns <= self.flash_last_frame_ns:
@@ -539,15 +546,22 @@ class TeslaTrafficControlController:
       self.override_reconfirm_required = True
       self.override_reconfirm_count = 0
     # Tesla 0x25D already represents the signal selected for the current lane.
-    # Turn indicators and model manoeuvre intent remain diagnostic inputs only;
-    # they must not veto an authoritative current-lane STOP or RELEASE.
-    del turn_signal_active, stop_direction_unknown
+    # A turn signal alone never vetoes STOP or RELEASE; only gas + turn signal
+    # near a RED/YELLOW light (driver turning where it does not apply) latches
+    # a pass for this light. Gas alone stays a temporary override.
+    del stop_direction_unknown
     self.direction_unknown = False
     self.stop_direction_unknown = False
     if gas_pressed:
-      self.phase = TrafficControlPhase.bypass
+      driver_pass = bool(
+        self.phase == TrafficControlPhase.driverPass
+        or (turn_signal_active and observation.available and observation.light_state in (1, 3)
+            and 0.0 <= observation.distance <= self.config.driver_pass_max_distance)
+      )
+      self.phase = TrafficControlPhase.driverPass if driver_pass else TrafficControlPhase.bypass
       self.stop_session_id = 0
-      self._mark_transition("driver_bypass")
+      self.flash_latched = self.flash_latched and not driver_pass
+      self._mark_transition("driver_pass" if driver_pass else "driver_bypass")
     self.raw_observation_fresh = observation.available
     if self.raw_observation_fresh:
       stale_gap = bool(
@@ -648,6 +662,10 @@ class TeslaTrafficControlController:
       if observation.distance >= 250.0 and self.phase == TrafficControlPhase.yellowPass:
         self.yellow_latched = None
         self.phase = TrafficControlPhase.passed
+      if (self.phase == TrafficControlPhase.driverPass and self.last_raw_distance is not None
+          and self.last_raw_distance - (self.ego_station - self.last_distance_ego_station) <= 0.0):
+        # The light often leaves view before the line; end only once ego is past it.
+        self.phase = TrafficControlPhase.passed
       if wrapped:
         self.phase = TrafficControlPhase.passed
         self.stop_session_id = 0
@@ -686,18 +704,18 @@ class TeslaTrafficControlController:
       self.candidate_first_ns = 0
       self._mark_transition("override_ended")
 
-    if self.phase == TrafficControlPhase.yellowPass:
+    if self.phase in (TrafficControlPhase.yellowPass, TrafficControlPhase.driverPass):
       predicted = (self.last_raw_distance - (self.ego_station - self.last_distance_ego_station)
                    if self.last_raw_distance is not None else observation.distance)
       if observation.distance <= max(predicted, 0.0) + max(20.0, v_ego):
-        # Yellow PASS is a one-time decision for this current-lane event. A
-        # later RED cannot reacquire Traffic ownership near the line.
+        # Yellow/driver PASS is a one-time decision for this current-lane
+        # event. A later RED cannot reacquire Traffic ownership near the line.
         self.last_raw_distance = observation.distance
         self.last_distance_ego_station = self.ego_station
         self.last_real_color = observation.light_state
         return self._decision()
       # Tesla moved to a farther point without a 255 frame: the passed light
-      # no longer owns the yellow PASS.
+      # no longer owns the PASS.
       self.yellow_latched = None
       self.phase = TrafficControlPhase.off
       self.candidate_count = 0
@@ -715,7 +733,7 @@ class TeslaTrafficControlController:
       self.last_real_color = observation.light_state
       return self._decision()
 
-    if flashing_pattern:
+    if flashing_pattern and self.config.flashing_green_stop:
       if self.stop_reconfirm_required and not self.stop_direction_unknown:
         self.stop_reconfirm_required = False
         self.stop_reconfirm_count = 0
@@ -761,7 +779,11 @@ class TeslaTrafficControlController:
           and self._hold_distance_consistent(evidence_lost=bool(self.stop_evidence_lost_since_ns))):
         self.phase = TrafficControlPhase.hold
         self._mark_transition("stationary_hold")
-      self._update_stop_evidence_loss(now_ns)
+      if self.phase == TrafficControlPhase.flashingGreenStop and observation.light_state == 4:
+        # Explicit OFF with live geometry is the dark half of the flash, not loss.
+        self.stop_evidence_lost_since_ns = 0
+      else:
+        self._update_stop_evidence_loss(now_ns)
       self.last_real_color = observation.light_state
       return self._decision()
 
@@ -777,11 +799,24 @@ class TeslaTrafficControlController:
         TrafficControlPhase.approachRed,
         TrafficControlPhase.braking,
         TrafficControlPhase.yellowStop,
+        TrafficControlPhase.flashingGreenStop,
       )
+      # A moving flash STOP that sees a confirmed GREEN on another track has
+      # passed its light (rolled through): release instead of latching forever.
+      flash_next_green = self.phase == TrafficControlPhase.flashingGreenStop and observation.light_state == 2
       replace = bool(
-        replaceable_phase and observation.light_state in (1, 3)
+        replaceable_phase and (observation.light_state in (1, 3) or flash_next_green)
         and self._pending_replacement_confirmed(observation, v_ego)
       )
+      if replace and flash_next_green:
+        self.flash_latched = False
+        self._clear_flash_candidate()
+        self.stop_station = None
+        self.last_raw_distance = observation.distance
+        self.last_distance_ego_station = self.ego_station
+        self.last_real_color = observation.light_state
+        self._set_release(now_ns, "next_control_point")
+        return self._decision()
       if not replace:
         if observation.light_state != 2:
           self.green_count = 0

@@ -31,6 +31,7 @@ def read_source_config(params: Params) -> tuple[TrafficControlConfig, TrafficRad
     mode=TrafficControlMode.stopGo if control_enabled else TrafficControlMode.off,
     default_stop_reference=reference,
     max_control_speed=max_control_speed,
+    flashing_green_stop=params.get_bool("TeslaTrafficFlashingGreenStop"),
   )
   go_policy = TrafficRadarGoPolicy.active if control_enabled else TrafficRadarGoPolicy.passive
   return config, go_policy

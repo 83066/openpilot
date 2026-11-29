@@ -10,6 +10,7 @@ LABELS = {
  'DynamicAutoStock': 'Dynamic Stock ACC', 'DynamicAutoStockBlinkerToSP': 'Turn Signal to SP Longitudinal',
  'DynamicAutoStockCurveToSP': 'Curve to SP Longitudinal',
  'TeslaTrafficSignalControlEnabled': 'Traffic Light Control',
+ 'TeslaTrafficFlashingGreenStop': 'Stop on Flashing Green',
  'TeslaBlindspotAmbientEnabled': 'Blindspot Ambient Lights', 'AccelPersonalityEnabled': 'TN Accel Personality',
  'TeslaMadsScreenButton': 'MADS Touch Gesture',
  'TeslaChLongSafety': '0x5D9 Long Safety (Trial)',
@@ -31,6 +32,7 @@ TITLES = {
   'DynamicAutoStockBlinkerToSP': tr_noop('Turn Signal → SP Longitudinal'), 'DynamicAutoStockCurveToSP': tr_noop('Curve → SP Longitudinal'),
   'DynamicAutoStockSpeedKph': tr_noop('Speed Threshold High'), 'DynamicAutoStockSpeedLowKph': tr_noop('Speed Threshold Low'),
   'TeslaTrafficSignalControlEnabled': tr_noop('Traffic Light Control (Experimental)'),
+  'TeslaTrafficFlashingGreenStop': tr_noop('Stop on Flashing Green'),
   'TeslaTrafficStopReference': tr_noop('Traffic Light Stop Reference'), 'TeslaTrafficControlMaxSpeed': tr_noop('Traffic Light Control Maximum Speed'),
   'TeslaBlindspotAmbientEnabled': tr_noop('Blind Spot Ambient Lights'), 'TeslaBlindspotAmbientDayBrightness': tr_noop('Blind Spot Light: Day Brightness'),
   'TeslaBlindspotAmbientBrightness': tr_noop('Blind Spot Light: Night Brightness'), 'AccelPersonality': tr_noop('TN Accel Profile'),
@@ -85,7 +87,7 @@ CAN_ROWS = (
 BOOL_KEYS = (
   'TeslaCoopSteering', 'TeslaTouchLongitudinalSwitch', 'TeslaApHybrid',
   'TeslaDynamicApLongitudinal', 'DynamicAutoStock', 'DynamicAutoStockBlinkerToSP',
-  'DynamicAutoStockCurveToSP', 'TeslaTrafficSignalControlEnabled',
+  'DynamicAutoStockCurveToSP', 'TeslaTrafficSignalControlEnabled', 'TeslaTrafficFlashingGreenStop',
   'TeslaBlindspotAmbientEnabled', 'AccelPersonalityEnabled', 'TeslaChLongSafety',
 )
 RANGES = {

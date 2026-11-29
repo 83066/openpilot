@@ -1157,3 +1157,156 @@ def test_driver_gas_temporarily_suppresses_control_and_disabled_longitudinal_res
   assert not override.apply_constraint
   reset = update(c, 20.0, observation(60, 1, 20.0), enabled=False)
   assert reset.phase == TrafficControlPhase.off
+
+
+def _flash_then_roll_through(c, *, v=10.0, start=1.0, distance=80.0):
+  t, d = start, distance
+  for i in range(8):
+    decision = update(c, t, observation(d, 2 if i % 2 == 0 else 4, t), v_ego=v)
+    t += 0.5
+    d -= v * 0.5
+  assert decision.phase == TrafficControlPhase.flashingGreenStop
+  # Planner rejected the late flash STOP, so the car keeps rolling.
+  while d > 15.0:
+    update(c, t, observation(d, 2 if int(t * 2) % 2 == 0 else 4, t), v_ego=v)
+    t += 0.5
+    d -= v * 0.5
+  return t
+
+
+def test_rolled_through_flash_stop_expires_and_next_red_stops():
+  c = controller()
+  t = _flash_then_roll_through(c)
+  for _ in range(6):
+    gap = update(c, t, observation(255.0, 0, t), v_ego=10.0)
+    t += 0.5
+  assert gap.phase != TrafficControlPhase.flashingGreenStop
+  d = 150.0
+  for _ in range(12):
+    decision = update(c, t, observation(d, 1, t), v_ego=10.0)
+    t += 0.5
+    d -= 5.0
+  assert decision.phase in (TrafficControlPhase.approachRed, TrafficControlPhase.braking)
+  assert decision.stop_session_id > 1
+
+
+def test_rolled_through_flash_stop_releases_on_next_green_control_point():
+  c = controller()
+  t = _flash_then_roll_through(c)
+  d = 150.0
+  for _ in range(4):
+    decision = update(c, t, observation(d, 2, t), v_ego=10.0)
+    t += 0.5
+    d -= 5.0
+  assert decision.phase == TrafficControlPhase.release
+  assert decision.stop_session_id == 1
+
+
+def test_flashing_green_stop_option_off_ignores_flash_but_red_still_stops():
+  c = controller(flashing_green_stop=False)
+  t, d = 1.0, 80.0
+  for i in range(8):
+    decision = update(c, t, observation(d, 2 if i % 2 == 0 else 4, t), v_ego=10.0)
+    assert decision.phase != TrafficControlPhase.flashingGreenStop
+    assert not decision.apply_constraint
+    t += 0.5
+    d -= 5.0
+  for _ in range(3):
+    decision = update(c, t, observation(d, 1, t), v_ego=10.0)
+    t += 0.5
+    d -= 5.0
+  assert decision.apply_constraint
+
+
+def _red_gas_release(c, *, distance, blinker, v=5.0):
+  t, d = 1.0, distance
+  establish_red(c, distance=d, speed=v, start=t)
+  t, d = 2.0, d - 2 * v * 0.5
+  for _ in range(3):
+    update(c, t, observation(d, 1, t), v_ego=v, gas=True, blinker=blinker)
+    t += 0.5
+    d -= v * 0.5
+  decisions = []
+  while d > 3.0:
+    decisions.append(update(c, t, observation(d, 1, t), v_ego=v))
+    t += 0.5
+    d -= v * 0.5
+  return decisions, t
+
+
+def test_gas_with_turn_signal_near_line_passes_current_light():
+  c = controller()
+  decisions, _ = _red_gas_release(c, distance=40.0, blinker=True)
+  assert all(d.phase == TrafficControlPhase.driverPass for d in decisions)
+  assert not any(d.apply_constraint for d in decisions)
+  assert all(d.stop_session_id == 0 for d in decisions)
+
+
+def test_gas_without_turn_signal_still_restops_current_light():
+  c = controller()
+  decisions, _ = _red_gas_release(c, distance=40.0, blinker=False)
+  assert decisions[-1].apply_constraint
+
+
+def test_gas_with_turn_signal_far_from_line_is_temporary():
+  c = controller()
+  decisions, _ = _red_gas_release(c, distance=120.0, blinker=True)
+  assert decisions[-1].phase != TrafficControlPhase.driverPass
+  assert decisions[-1].apply_constraint
+
+
+def test_driver_pass_survives_light_leaving_view_before_line():
+  c = controller()
+  establish_red(c, distance=30.0, speed=3.0)
+  update(c, 2.0, observation(27.0, 1, 2.0), v_ego=3.0, gas=True, blinker=True)
+  t = 2.5
+  for _ in range(4):  # Light out of view while still ~20 m before it.
+    decision = update(c, t, observation(255.0, 0, t), v_ego=1.0)
+    t += 0.5
+  assert decision.phase == TrafficControlPhase.driverPass
+  for _ in range(4):
+    decision = update(c, t, observation(22.0, 1, t), v_ego=0.0)
+    t += 0.5
+  assert decision.phase == TrafficControlPhase.driverPass
+  assert not decision.apply_constraint
+
+
+def test_driver_pass_ends_after_light_and_next_red_stops():
+  c = controller()
+  decisions, t = _red_gas_release(c, distance=40.0, blinker=True)
+  for _ in range(4):  # Ego passes the light, Tesla reports nothing.
+    update(c, t, observation(255.0, 0, t), v_ego=5.0)
+    t += 0.5
+  d = 120.0
+  for _ in range(4):
+    decision = update(c, t, observation(d, 1, t), v_ego=5.0)
+    t += 0.5
+    d -= 2.5
+  assert decision.apply_constraint
+  assert decision.stop_session_id > 0
+
+
+def test_driver_pass_ends_on_farther_control_point_without_gap():
+  c = controller()
+  decisions, t = _red_gas_release(c, distance=40.0, blinker=True)
+  d = 120.0
+  for _ in range(4):
+    decision = update(c, t, observation(d, 1, t), v_ego=5.0)
+    t += 0.5
+    d -= 2.5
+  assert decision.apply_constraint
+
+
+def test_gas_with_turn_signal_on_green_does_not_dismiss_later_red():
+  c = controller()
+  t, d = 1.0, 50.0
+  for _ in range(3):  # Lane change with gas while the light is still green.
+    decision = update(c, t, observation(d, 2, t), v_ego=8.0, gas=True, blinker=True)
+    t += 0.5
+    d -= 4.0
+  assert decision.phase != TrafficControlPhase.driverPass
+  for _ in range(4):
+    decision = update(c, t, observation(d, 1, t), v_ego=8.0)
+    t += 0.5
+    d -= 4.0
+  assert decision.apply_constraint

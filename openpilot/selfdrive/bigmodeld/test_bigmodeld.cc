@@ -1433,6 +1433,41 @@ static void test_meta_vehicle_phase() {
 
 // 04 号 C-2：modeld 上行元数据（modelDataV2SP）经 MetaProvider 进帧头——
 // action_t 直通 + desire 电平→pulse 边沿（MODEL_ABI §4.2）
+static void test_left_turn_restart() {
+  const float action_t[2] = {};
+  MetaProvider mp;
+  uint64_t eof = 1;
+  auto frame = [&](uint8_t desire, float speed) {
+    bgm1::FrameHeader h{};
+    mp.set_model_inputs(action_t, desire);
+    mp.set_vehicle(make_vehicle(speed, 0.f, 0.f, true, std::isfinite(speed), eof));
+    mp.fill(eof, &h);
+    eof += 50'000'000;
+    return h.desire[1];
+  };
+  auto stopped = [&](int frames) {
+    for (int i = 0; i < frames; ++i) CHECK(frame(1, 0.f) == 0.f);
+  };
+
+  CHECK(frame(1, 5.f) == 1.f);
+  stopped(212);  // 20:58: about 10.6 s.
+  CHECK(frame(1, .2f) == 0.f);
+  stopped(1070);  // 21:04: about 53.5 s.
+  CHECK(frame(1, .2f) == 1.f);
+  CHECK(frame(1, .4f) == 0.f);
+  stopped(450);
+  CHECK(frame(1, .2f) == 0.f);  // same turn already received its restart pulse
+
+  CHECK(frame(0, 0.f) == 0.f);
+  CHECK(frame(1, 0.f) == 1.f);
+  stopped(450);
+  CHECK(frame(1, NAN) == 0.f);
+  CHECK(frame(1, .2f) == 0.f);
+  stopped(450);
+  CHECK(frame(0, .2f) == 0.f);
+  CHECK(frame(1, .2f) == 1.f);  // ordinary desire edge
+}
+
 static void test_meta_provider_model_inputs() {
   MetaProvider mp;
   bgm1::FrameHeader h;
@@ -2021,6 +2056,7 @@ int main() {
   test_meta_provider();
   test_meta_camera_height_guard();
   test_meta_provider_model_inputs();
+  test_left_turn_restart();
   test_meta_vehicle_device_motion();
   test_device_motion_transform();
   test_yaw_sign_convention();

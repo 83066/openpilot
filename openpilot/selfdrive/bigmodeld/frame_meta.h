@@ -9,7 +9,7 @@
 //                       宿主 golden 对照 Python ≤1e-5（gen_warp_golden.py → test_bigmodeld.cc）
 //   traffic_convention = [1, 0]（lean modeld is_rhd=False 硬编码，modeld.py:321,336）
 //   desire[8] = modeld DesireHelper 电平（set_model_inputs 进）→ fill 转 pulse 边沿
-//     （MODEL_ABI §4.2：通道 0 恒 0、持续同 desire 只 pulse 一次）。
+//     （MODEL_ABI §4.2：通道 0 恒 0、左转长停后起步可再 pulse 一次）。
 //   action_t[2] = modeld chestnut 公式直通（权威在 modeld）。
 //
 // 纯逻辑（仅 std），宿主单测直接编译。
@@ -119,5 +119,8 @@ class MetaProvider {
   VehicleSample vehicle_;  // 最近一条 deviceMotion（车体系）；message_time_ns == 0 = 从未收到
   float action_t_[2] = {0.f, 0.f};
   uint8_t desire_class_ = 0;
+  mutable uint64_t left_stop_since_ = 0;
+  mutable uint64_t last_left_stop_frame_ = 0;
+  mutable bool left_restart_sent_ = false;
   mutable uint8_t prev_desire_class_ = 0;  // pulse 边沿 latch：每次 fill() 采样
 };

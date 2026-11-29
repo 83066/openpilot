@@ -225,6 +225,8 @@ void MetaProvider::set_model_inputs(const float action_t[2], uint8_t desire_clas
 void MetaProvider::reset_desire_latch() {
   std::lock_guard<std::mutex> lk(mtx_);
   prev_desire_class_ = 0;
+  left_stop_since_ = last_left_stop_frame_ = 0;
+  left_restart_sent_ = false;
 }
 
 void MetaProvider::set_vehicle(const VehicleSample& s) {
@@ -256,6 +258,26 @@ void MetaProvider::fill(uint64_t t_eof, bgm1::FrameHeader* out) const {
   for (int i = 0; i < 8; i++) out->desire[i] = 0.f;
   const uint8_t d = desire_class_;
   if (d != 0 && d != prev_desire_class_ && d < 8) out->desire[d] = 1.f;
+  constexpr uint8_t turn_left = 1;
+  constexpr uint64_t long_stop_ns = 20'000'000'000ULL;
+  const bool continuous_stop = left_stop_since_ && t_eof > last_left_stop_frame_ &&
+                               t_eof - last_left_stop_frame_ <= 100'000'000ULL;
+  if (d != turn_left) left_restart_sent_ = false;
+  if (d == turn_left && !left_restart_sent_ && out->vehicle.speed_valid() && !out->vehicle.reversing()) {
+    if (out->vehicle.standstill()) {
+      if (!continuous_stop) left_stop_since_ = t_eof;
+      last_left_stop_frame_ = t_eof;
+    } else {
+      if (continuous_stop && last_left_stop_frame_ - left_stop_since_ >= long_stop_ns &&
+          out->vehicle.speed_cm_per_s >= 10) {
+        out->desire[turn_left] = 1.f;
+        left_restart_sent_ = true;
+      }
+      left_stop_since_ = 0;
+    }
+  } else {
+    left_stop_since_ = 0;
+  }
   prev_desire_class_ = d;
   out->traffic_convention[0] = 1.f;                           // lean modeld is_rhd=False → [1, 0]
   out->traffic_convention[1] = 0.f;

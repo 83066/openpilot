@@ -11,7 +11,7 @@ from openpilot.selfdrive.ui.sunnypilot.layouts.settings.vehicle.brands.base impo
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.vehicle.brands.tesla_control import TeslaControlSettings
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import NEAR_SIDE_MIN_M, NEAR_SIDE_MAX_M
-from openpilot.selfdrive.ui.sunnypilot.tesla_settings import CAN_CHECK_KEYS, CAN_ROWS, CHOICES, TITLES, option_kwargs
+from openpilot.selfdrive.ui.sunnypilot.tesla_settings import CAN_CHECK_KEYS, CAN_ROWS, CH_LONG_SAFETY_DESC, CHOICES, TITLES, option_kwargs
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.multilang import tr, trf, tr_noop
 from openpilot.system.ui.widgets import Widget
@@ -86,6 +86,8 @@ class TeslaSettings(BrandSettings):
     self.near_side_distance = option_item_sp(
       title=lambda: tr("0x5D9 Front-Side Distance"), param="TeslaLaneNearSideDistance", min_value=NEAR_SIDE_MIN_M, max_value=NEAR_SIDE_MAX_M,
       label_callback=lambda value: f"{value} m")
+    self.ch_long_safety = toggle_item_sp(
+      title=lambda: tr(TITLES["TeslaChLongSafety"]), description=lambda: tr(CH_LONG_SAFETY_DESC), param="TeslaChLongSafety")
     self.speed_enabled = toggle_item_sp(tr("Automatic Set Speed"), param="TeslaSpeedLimitEnabled")
     self.speed_enabled.action_item.set_state(ui_state.params.get("TeslaSpeedLimitEnabled", return_default=True))
     self.step = option_item_sp(title=lambda: tr("Set Speed Step (Cluster Units)"), param="TeslaSpeedLimitStep", min_value=1, max_value=5,
@@ -106,7 +108,8 @@ class TeslaSettings(BrandSettings):
     c = self.control_profile
     self.sections = {
       tr_noop("Longitudinal"): [c.traffic_control_mode, c.traffic_stop_reference, c.traffic_control_max_speed, c.planner_settings,
-                       self.speed_enabled, self.step, self.policy, self.offset_type, self.offset_value, self.offset_max],
+                       self.speed_enabled, self.step, self.policy, self.offset_type, self.offset_value, self.offset_max,
+                       self.ch_long_safety],
       tr_noop("Lateral/CAN"): self._can_items(),
       tr_noop("Navigation"): [ListItemSP(title=lambda: tr("No Tesla-specific navigation settings"))],
       tr_noop("Other"): [self.nav_lane_change, self.coop_steering_toggle, self.mads_screen_button, self.blindspot_ambient_toggle,
@@ -147,6 +150,8 @@ class TeslaSettings(BrandSettings):
 
   def update_longitudinal(self):
     self.control_profile.update_longitudinal()
+    ch_enabled = ui_state.params.get_bool("TeslaChCan")
+    self.ch_long_safety.action_item.set_enabled(ch_enabled)
     speed_enabled = ui_state.params.get("TeslaSpeedLimitEnabled", return_default=True)
     for item in (self.step, self.policy, self.offset_type):
       item.set_visible(speed_enabled)

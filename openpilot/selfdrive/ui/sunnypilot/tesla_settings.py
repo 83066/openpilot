@@ -12,6 +12,7 @@ LABELS = {
  'TeslaTrafficSignalControlEnabled': 'Traffic Light Control',
  'TeslaBlindspotAmbientEnabled': 'Blindspot Ambient Lights', 'AccelPersonalityEnabled': 'TN Accel Personality',
  'TeslaMadsScreenButton': 'MADS Touch Gesture',
+ 'TeslaChLongSafety': '0x5D9 Long Safety (Trial)',
  'AccelPersonality': 'TN Accel Profile', 'DynamicAutoStockSpeedKph': 'Stock ACC Entry Speed',
  'DynamicAutoStockSpeedLowKph': 'Stock ACC Exit Speed', 'TeslaTrafficStopReference': 'Traffic Light Stop Distance',
  'TeslaTrafficControlMaxSpeed': 'Traffic Control Max Speed', 'TeslaAutoOvertakeMinSpeedKph': 'Auto Overtake Min Speed',
@@ -34,7 +35,13 @@ TITLES = {
   'TeslaBlindspotAmbientEnabled': tr_noop('Blind Spot Ambient Lights'), 'TeslaBlindspotAmbientDayBrightness': tr_noop('Blind Spot Light: Day Brightness'),
   'TeslaBlindspotAmbientBrightness': tr_noop('Blind Spot Light: Night Brightness'), 'AccelPersonality': tr_noop('TN Accel Profile'),
   'AccelPersonalityEnabled': tr_noop('TN Accel Personality'), 'TeslaAutoOvertakeMinSpeedKph': tr_noop('Auto Overtake Min Speed'),
+  'TeslaChLongSafety': tr_noop('0x5D9 Longitudinal Safety Assist (Trial)'),
 }
+
+CH_LONG_SAFETY_DESC = tr_noop(
+  "Conservative speed-cap backup using 1 Hz CH CAN 0x5D9 in-lane lead distance and relative speed when the vision model misses or " +
+  "significantly overestimates a slower or stopped vehicle ahead. Does not replace model lead detection; automatically yields " +
+  "during lane changes, overtakes, tight curves, or driver pedal input. Requires CH CAN Frames. Off by default.")
 
 CAN_CHECK_KEYS = ("TeslaLanePermissionCheck", "TeslaLaneRequestCheck", "TeslaLaneSideCheck", "TeslaLaneFrontCheck",
                   "TeslaLaneTtcCheck", "TeslaLaneNearSideCheck")
@@ -79,7 +86,7 @@ BOOL_KEYS = (
   'TeslaCoopSteering', 'TeslaTouchLongitudinalSwitch', 'TeslaApHybrid',
   'TeslaDynamicApLongitudinal', 'DynamicAutoStock', 'DynamicAutoStockBlinkerToSP',
   'DynamicAutoStockCurveToSP', 'TeslaTrafficSignalControlEnabled',
-  'TeslaBlindspotAmbientEnabled', 'AccelPersonalityEnabled',
+  'TeslaBlindspotAmbientEnabled', 'AccelPersonalityEnabled', 'TeslaChLongSafety',
 )
 RANGES = {
   'DynamicAutoStockSpeedKph': (40, 120, 5, 'km/h', 1),

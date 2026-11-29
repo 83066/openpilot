@@ -57,6 +57,7 @@ GPS HUD 从 bus 1 的 8 字节 `0x309` 读取经纬度和水平精度，从 `0x2
 - `TeslaAutoOvertake`（CH CAN 自动超车（试用），默认关，依赖 `TeslaChCan` 和 `TeslaChTurnSignal`）：见「自动超车」。
 - `TeslaAutoOvertakeMinSpeedKph`（自动超车最低车速，INT，默认 20 km/h，范围 20–100 km/h，步进 5）：仅在自动超车开启时可调。
   卡线程在下一次 CAN / 控制 / 发布入口应用参数快照，不与 params 线程竞争。只有本次驾驶的 `CarParamsSP` 带 `CH_TURN_SIGNAL` 时才真正启用。
+- `TeslaChLongSafety`（0x5D9 纵向辅助安全（试用），默认关，依赖 `TeslaChCan`，位于 Tesla 车辆 → 纵向）：见「0x5D9 纵向辅助安全」。
 - `XlinkCompanionToken`（字符串，默认空）：xlink 伴随服务的可选 token，见「CH GPS 转发到 xlink」。环境变量 `XLINK_COMPANION_TOKEN` 优先。
 - 高级控制中的 `TeslaLaneNearSideCheck`（0x5D9 车头侧方目标检查）默认关闭，依赖 `TeslaChCan`。
   `TeslaLaneNearSideDistance` 是纵向距离阈值，可按 1 米步进在 1–8 米间设置，默认 3 米。
@@ -166,6 +167,24 @@ CH GPS: 等待报文
 - 侧车道目标方块：近侧确认（`nearSideTarget*`）或该侧盲区有车时红色，Dx < 25 m 琥珀色，否则青色。该侧盲区有车时在自车旁画红色竖条。
 - `autoOvertakeState != 0` 时底部药丸显示 `超车：评估中` / `向左超车` / `向右超车` / `超车：受阻` / `超车：冷却中`。
 - `0x5D9` 过期时目标不再画（不会停在旧位置）。
+
+## 0x5D9 纵向辅助安全（`TeslaChLongSafety`）
+
+`openpilot/sunnypilot/selfdrive/controls/lib/tesla_ch_long_safety.py` 的 `TeslaChLongSafety` 只在视觉大模型漏检或明显高估慢车/静止车距离时，
+用 1 Hz 的 `0x5D9 mux 4` 本车道前车 `leadTargetDx` / `leadTargetVxRel` 给出保守限速包络；不替代大模型和雷达前车识别，也不直接刹车。
+它由 SP 层 `LongitudinalPlannerSP.update_targets` 作为巡航目标的候选限速并入（`v_target <= v_cruise`），不改动上游 `longitudinal_planner.py`，
+默认 MPC 与 legacy MPC 通用；退出时直接放回 `v_cruise`，由 `get_cruise_accel` 自行平滑加速。参数每约 1 s 刷新，需 `TeslaChLongSafety` 与 `TeslaChCan` 同时开启。
+
+- 输入：`carStateSP.teslaLaneGate` 的 `chEnabled`、`carLogMux4Fresh`、`leadTargetDx`、`leadTargetVxRel(Valid)`、`autoOvertakeState`；
+  帧龄 ≤ 1.8 s（`carLogMux4Ns` 存在时按其与 `boottime_ns()` 计算；消息暂无该字段时以读数变化为新帧），避免 2.5 s 窗口拖尾。
+- 视觉已看到则让行：`radarState.leadOne.present` 且 `dRel ≤ leadTargetDx + 12 m`；`radarState` 无效时也让行。
+- 立即让行并清零确认：未激活纵向/踩电门/静止/`vEgo < 3 m/s`；转向灯、`laneChangeState != off`、自动超车中；`|desiredCurvature| > 0.005` 或非有限；
+  VxRel 无效、`Dx ≤ 0` 或 `> 80 m`、接近速度 `< 0.5 m/s`、`v_lead ≥ vCruise − 1 m/s`。
+- 危险判定：`ttc = Dx / 接近速度 ≤ 6 s` 或 `Dx ≤ max(18, 1.8·vEgo)`；需连续两帧不同的 `0x5D9` 危险样本（间隔 ≤ 2 s），
+  `Dx ≤ 30 m` 且 `ttc ≤ 3 s` 时单帧即可激活；条件解除立即清除。
+- 包络：`d_margin = max(8, 1.5·v_lead)`，`d_avail = max(0, Dx − d_margin)`，`v_safe = sqrt(v_lead² + 2·2.0·d_avail)`，限制在 `[v_lead, vCruise]`，仅当 `v_safe < vCruise` 才输出。
+
+验证：`python openpilot/sunnypilot/selfdrive/controls/tests/tesla_ch_long_safety_e2e.py`（Params → 真实 `LongitudinalPlannerSP` → 设置页，离线）。
 
 ## 自动超车（需求 5，`TeslaAutoOvertake`）
 

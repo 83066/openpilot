@@ -1636,6 +1636,12 @@ msgstr "0x5D9 车头侧方目标检查（试验）"
 msgid "With CH CAN on, two recent same-side readings within the selected distance can delay a lane change. Off by default. Change while parked."
 msgstr "开启 CH CAN 后，同侧连续两帧报告选定距离内的目标，会暂缓开始变道。默认关闭。请停车后更改。"
 
+msgid "0x5D9 Longitudinal Safety Assist (Trial)"
+msgstr "0x5D9 纵向辅助安全（试用）"
+
+msgid "Conservative speed-cap backup using 1 Hz CH CAN 0x5D9 in-lane lead distance and relative speed when the vision model misses or significantly overestimates a slower or stopped vehicle ahead. Does not replace model lead detection; automatically yields during lane changes, overtakes, tight curves, or driver pedal input. Requires CH CAN Frames. Off by default."
+msgstr "当视觉大模型漏检或明显高估前方慢车/静止车距离时，利用 1 Hz 的 CH CAN 0x5D9 本车道前车距离与相对速度提供保守限速兜底。不替代大模型前车识别；变道、超车、急弯或驾驶员踩踏板时自动让行。需要开启 CH CAN 报文。默认关闭。"
+
 msgid "0x5D9 Front-Side Distance"
 msgstr "0x5D9 车头侧方距离阈值"
 

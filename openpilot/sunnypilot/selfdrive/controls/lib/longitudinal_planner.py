@@ -13,6 +13,7 @@ from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.sunnypilot.selfdrive.controls.lib.accel_boost import AccelBoostSP
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_long_safety import TeslaChLongSafety
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
@@ -28,6 +29,7 @@ class LongitudinalPlannerSP:
     self.scc = SmartCruiseControl()
     self.tesla_resolver = SpeedLimitResolver("Tesla") if CP.brand == "tesla" else None
     self.sla = SpeedLimitAssist(CP, CP_SP)
+    self.tesla_ch_long_safety = TeslaChLongSafety() if CP.brand == "tesla" else None
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
     self.source = LongitudinalPlanSource.cruise
     self.e2e_alerts_helper = E2EAlertsHelper()
@@ -58,8 +60,13 @@ class LongitudinalPlannerSP:
     self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)
 
+    # CH 0x5D9 safety envelope: a candidate cap on the cruise target, so the planner's own accel smoothing handles release.
+    v_cruise_cap = v_cruise
+    if self.tesla_ch_long_safety is not None:
+      v_cruise_cap = self.tesla_ch_long_safety.update(sm, long_enabled, long_override, v_cruise)
+
     targets = {
-      LongitudinalPlanSource.cruise: (v_cruise, a_ego),
+      LongitudinalPlanSource.cruise: (v_cruise_cap, a_ego),
       LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
@@ -72,6 +79,9 @@ class LongitudinalPlannerSP:
   def update(self, sm: messaging.SubMaster) -> None:
     if self.accel_boost_sp.update_params():
       self.accel_boost = self.accel_boost_sp if self.accel_boost_sp.enabled and self.openpilot_longitudinal else AccelBoost()
+
+    if self.tesla_ch_long_safety is not None:
+      self.tesla_ch_long_safety.refresh_params()
 
     self.events_sp.clear()
     self._update_backend(sm)

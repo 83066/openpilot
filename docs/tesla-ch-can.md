@@ -55,6 +55,7 @@ GPS HUD 从 bus 1 的 8 字节 `0x309` 读取经纬度和水平精度，从 `0x2
 - `TeslaChTurnSignal`（CH CAN 转向灯，默认关，依赖 `TeslaChCan`）：允许 `0x24A` 触发 `0x249` 拨杆脉冲。
   它在指纹识别时写入 `CarParamsSP.flags` 的 `CH_TURN_SIGNAL` 和 Panda `safetyParam` 的 `CH_TURN_SIGNAL = 4096`，下次驾驶生效。
 - `TeslaAutoOvertake`（CH CAN 自动超车（试用），默认关，依赖 `TeslaChCan` 和 `TeslaChTurnSignal`）：见「自动超车」。
+- `TeslaAutoOvertakeMinSpeedKph`（自动超车最低车速，INT，默认 20 km/h，范围 20–100 km/h，步进 5）：仅在自动超车开启时可调。
   卡线程在下一次 CAN / 控制 / 发布入口应用参数快照，不与 params 线程竞争。只有本次驾驶的 `CarParamsSP` 带 `CH_TURN_SIGNAL` 时才真正启用。
 - `XlinkCompanionToken`（字符串，默认空）：xlink 伴随服务的可选 token，见「CH GPS 转发到 xlink」。环境变量 `XLINK_COMPANION_TOKEN` 优先。
 - 高级控制中的 `TeslaLaneNearSideCheck`（0x5D9 车头侧方目标检查）默认关闭，依赖 `TeslaChCan`。
@@ -166,13 +167,23 @@ CH GPS: 等待报文
 ## 自动超车（需求 5，`TeslaAutoOvertake`）
 
 `openpilot/sunnypilot/selfdrive/controls/lib/tesla_ch_overtake.py` 的 `TeslaAutoOvertake` 只决定何时、往哪边超车；
-`TurnSignalArbiter` 拥有 `0x249`：封闭道路/高速或 `0x238` 缺失/未匹配时走 `0x24A` > 导航；确认普通道路（`0x238` 1.5 s 内新鲜且非受控通行）且开启自动超车时屏蔽 `0x24A`、由导航 > 自动超车控制。条件满足并持续达到**与相对接近速度负相关的动态确认时间（1.0–2.0 s）**（同一方向，评估间隔不超过 250 ms；仅 `0x239` 视距短时抖动允许 400 ms 暂停不复位，安全否决单帧立即清零）才发一次拨杆脉冲：
+`TurnSignalArbiter` 拥有 `0x249`：封闭道路/高速或 `0x238` 缺失/未匹配时走 `0x24A` > 导航；确认普通道路（`0x238` 1.5 s 内新鲜且非受控通行）且开启自动超车时屏蔽 `0x24A`、由导航 > 自动超车控制。条件满足并持续达到**与相对接近速度负相关的动态确认时间（0.6–1.5 s）**（同一方向，评估间隔不超过 250 ms；仅 `0x239` 视距短时抖动允许 400 ms 暂停不复位，安全否决单帧立即清零）才发一次拨杆脉冲：
 
 - 开关开、`chEnabled`、C3 enabled 且 latActive、`canValid`，没有转向/油门/刹车、没有转向灯，`modelV2.meta.laneChangeState == off`。
-- 新鲜（1.5 s 内）、校验通过的 0x238 表示道路匹配且非受控通行，`vEgo ≥ 25 km/h` 且 `0 < vCruise ≤ V_CRUISE_MAX`（无需先被迫减速到低于巡航 2.5 m/s 才开始评估）。
+- 新鲜（1.5 s 内）、校验通过的 0x238 表示道路匹配且非受控通行，`vEgo ≥ TeslaAutoOvertakeMinSpeedKph`（默认 20 km/h，评估中带 3 km/h 滞回）且 `0 < vCruise ≤ V_CRUISE_MAX`（无需先被迫减速到低于巡航 2.5 m/s 才开始评估）。
 - 慢前车：`0x5D9 mux 4` 新鲜，`0 < leadTargetDx ≤ 65 m`，VxRel 必须有效且 `≤ +1.5 m/s`（不超远离或速度未知的车），`v_lead = vEgo + VxRel > 0`，`vCruise - v_lead` 达到与前车车速负相关的激进门槛（激活 1.2–2.0 m/s，评估中带 0.4 m/s 滞回）。
 - 曲率 `|modelV2.action.desiredCurvature| < 0.0035`；没有导航变道请求 / 导航打灯 / 导航占用转向灯，没有新鲜的 `0x24A` 左右意图或待发请求。
 - 输入都是有限值，`modelV2` 有效且 200 ms 内新鲜，曲率有限。
+- 交通控制（Layer A）：Tesla 交通控制观测 `available` 且类型为停车标志/红绿灯/让行/人行横道/行人过街/全向停车（2、3、4、5、9、14）、
+  距离在 `0–200 m`（过滤 254/255 哨兵）内时，红/黄灯在整个 200 m 内、其余在 `clip(60 + 6·vEgo, 100, 160) m` 内否决（原因 11）并锁存距离；
+  信号短时消失或无效时按 `vEgo` 推算剩余距离继续否决，直到驶过路口 30 m 或锁存超过 30 s。更远的新鲜有效控制会清除锁存。
+- 前车停车（Layer B）：`modelV2.action.shouldStop` 否决（原因 11）；新鲜 `radarState.leadOne` 与 `0x5D9` 前车距离差 ≤ 5 m 时，
+  雷达前车速度（`vLeadK`，缺失时 `vLead` 或 `vEgo + vRel`）< 1 m/s 否决（原因 12），避免 1 Hz `0x5D9` 滞后时超已停的车。
+- 导航路口保护（`route_lane_policy.py` 的 `RouteLanePolicy`，只用 `navStateSP`，不改手机大模型 `navLaneChange`）：路口型机动
+  距离 ≤ `max(150, 10·vEgo) m` 时两侧都禁止（原因 13）；左转/右转类机动在 ≤ `clip(30·vEgo, 500, 1000) m` 的接近段禁止转弯反方向一侧
+  （该侧本可用时原因 13），并且前车（`0x5D9` 或雷达）< 11 km/h 或雷达 `aLeadK < -1 m/s²` 时两侧都禁止（原因 12）。导航短时过期或
+  重新规划时按 `vEgo` 推算最多 15 s，驶过路口 30 m 清除；直行/继续/无效机动立即清除。直行开阔道路（无红绿灯、无导航转弯）不因前车慢于
+  11 km/h 被一律禁止。
 - 新鲜的 `0x247` 或 `0x399` 至少有一个（两者都过期时无法判断实线和 CH 阻挡，不超车）。
 - 目标车道（两侧都有可比较的目标距离时选择较远侧，其余同等条件优先左侧）：`lanesFresh` 且 `virtualLaneViewRange` 达到车速自适应门槛（进入 `clip(int(vEgo * 1.1), 15, 22) m`，评估中带 4 m 滞回）；`0x239` 报告该侧车道存在、该侧线使用状态是
   1（AVAILABLE）或 2（FUSED，不接受 0 REJECTED_UNAVAILABLE 和 3 BLACKLISTED）且分叉不是 2；该侧盲区必须**明确无车**：新鲜 `0x399`
@@ -190,7 +201,8 @@ Panda 安全规则与 `0x24A` 脉冲完全相同。导航路口打灯在起步�
 拨杆脉冲只是打灯；之后的变道由 sunnypilot 的变道逻辑按现有设置完成。
 
 状态码（`autoOvertakeState`）：0 关、1 评估中、2 向左超车、3 向右超车、4 受阻、5 冷却。原因码（`autoOvertakeReason`）：0 无、1 未启用、
-2 车速、3 无慢前车、4 无超车道、5 车道受阻、6 目标车道有车、7 弯道、8 导航/0x24A 冲突、9 冷却、10 就绪。
+2 车速、3 无慢前车、4 无超车道、5 车道受阻、6 目标车道有车、7 弯道、8 导航/0x24A 冲突、9 冷却、10 就绪、
+11 交通控制、12 前车停车/路口前慢车、13 导航路口。
 无慢前车或车速不够时状态为 0，HUD 不显示药丸。
 
 ## CH GPS 转发到 xlink（需求 3）

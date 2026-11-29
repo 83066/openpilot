@@ -14,7 +14,7 @@ LABELS = {
  'TeslaMadsScreenButton': 'MADS Touch Gesture',
  'AccelPersonality': 'TN Accel Profile', 'DynamicAutoStockSpeedKph': 'Stock ACC Entry Speed',
  'DynamicAutoStockSpeedLowKph': 'Stock ACC Exit Speed', 'TeslaTrafficStopReference': 'Traffic Light Stop Distance',
- 'TeslaTrafficControlMaxSpeed': 'Traffic Control Max Speed',
+ 'TeslaTrafficControlMaxSpeed': 'Traffic Control Max Speed', 'TeslaAutoOvertakeMinSpeedKph': 'Auto Overtake Min Speed',
  'TeslaBlindspotAmbientDayBrightness': 'Blindspot Day Brightness', 'TeslaBlindspotAmbientBrightness': 'Blindspot Night Brightness',
  't_follow_relaxed': 'Relaxed Follow Time', 't_follow_standard': 'Standard Follow Time', 't_follow_aggressive': 'Aggressive Follow Time',
  'x_ego_obstacle_cost': 'Obstacle Cost', 'j_ego_cost': 'Jerk Cost', 'a_change_cost': 'Accel Change Cost',
@@ -33,7 +33,7 @@ TITLES = {
   'TeslaTrafficStopReference': tr_noop('Traffic Light Stop Reference'), 'TeslaTrafficControlMaxSpeed': tr_noop('Traffic Light Control Maximum Speed'),
   'TeslaBlindspotAmbientEnabled': tr_noop('Blind Spot Ambient Lights'), 'TeslaBlindspotAmbientDayBrightness': tr_noop('Blind Spot Light: Day Brightness'),
   'TeslaBlindspotAmbientBrightness': tr_noop('Blind Spot Light: Night Brightness'), 'AccelPersonality': tr_noop('TN Accel Profile'),
-  'AccelPersonalityEnabled': tr_noop('TN Accel Personality'),
+  'AccelPersonalityEnabled': tr_noop('TN Accel Personality'), 'TeslaAutoOvertakeMinSpeedKph': tr_noop('Auto Overtake Min Speed'),
 }
 
 CAN_CHECK_KEYS = ("TeslaLanePermissionCheck", "TeslaLaneRequestCheck", "TeslaLaneSideCheck", "TeslaLaneFrontCheck",
@@ -48,9 +48,10 @@ CAN_ROWS = (
    tr_noop("When 0x24A requests a lane change, send one turn-stalk pulse (0x249) while sunnypilot is engaged. " +
            "Requires CH CAN Frames. Takes effect on the next drive.")),
   ("TeslaAutoOvertake", tr_noop("CH CAN Auto Overtake (Trial)"),
-   tr_noop("On a confirmed non-controlled-access road, when a slower lead stays ahead for 3 seconds and 0x239 reports a clear passing lane, send one " +
-           "turn-stalk pulse to change lanes. Blind spots, CH blocks, solid lines, close targets, curves, " +
-           "navigation and driver input stop it; 15 s cooldown. Requires CH CAN Frames and CH CAN Turn Signals. Off by default.")),
+   tr_noop("On a confirmed non-controlled-access road, when a slower lead stays ahead for 0.6–1.5 s (shorter when closing fast) and 0x239 " +
+           "reports a clear passing lane, send one turn-stalk pulse to change lanes; 10 s cooldown. Only above the minimum speed. " +
+           "Blind spots, CH blocks, solid lines, close targets, curves, traffic lights and stop controls ahead, a stopping lead, " +
+           "an upcoming navigation turn, navigation and driver input stop it. Requires CH CAN Frames and CH CAN Turn Signals. Off by default.")),
   ("TeslaLanePermissionCheck", tr_noop("Stock Lane Change Availability"),
    tr_noop("Check fresh CH 0x247 and 0x399 before starting a lane change. 0x399 reports left/right availability and lane marking restrictions. " +
            "0x247 states 29 and 30 block only the reported side.")),
@@ -82,6 +83,7 @@ RANGES = {
   'DynamicAutoStockSpeedLowKph': (20, 115, 5, 'km/h', 1),
   'TeslaTrafficStopReference': (20, 120, 5, 'm', 10),
   'TeslaTrafficControlMaxSpeed': (20, 120, 5, 'km/h', 1),
+  'TeslaAutoOvertakeMinSpeedKph': (20, 100, 5, 'km/h', 1),
   'TeslaBlindspotAmbientDayBrightness': (0, 100, 1, '%', 1),
   'TeslaBlindspotAmbientBrightness': (0, 100, 1, '%', 1),
 }

@@ -79,6 +79,10 @@ class TeslaSettings(BrandSettings):
       key: toggle_item_sp(title=lambda t=title: tr(t), description=lambda d=description: tr(d), param=key)
       for key, title, description in CAN_ROWS
     }
+    self.auto_overtake_min_speed = option_item_sp(
+      param="TeslaAutoOvertakeMinSpeedKph", title=lambda: tr(TITLES["TeslaAutoOvertakeMinSpeedKph"]),
+      description=lambda: tr("Minimum vehicle speed required before CH CAN Auto Overtake can trigger."),
+      **option_kwargs("TeslaAutoOvertakeMinSpeedKph"), inline=True)
     self.near_side_distance = option_item_sp(
       title=lambda: tr("0x5D9 Front-Side Distance"), param="TeslaLaneNearSideDistance", min_value=NEAR_SIDE_MIN_M, max_value=NEAR_SIDE_MAX_M,
       label_callback=lambda value: f"{value} m")
@@ -103,7 +107,7 @@ class TeslaSettings(BrandSettings):
     self.sections = {
       tr_noop("Longitudinal"): [c.traffic_control_mode, c.traffic_stop_reference, c.traffic_control_max_speed, c.planner_settings,
                        self.speed_enabled, self.step, self.policy, self.offset_type, self.offset_value, self.offset_max],
-      tr_noop("CAN"): [*self.can_toggles.values(), self.near_side_distance],
+      tr_noop("CAN"): self._can_items(),
       tr_noop("Navigation"): [ListItemSP(title=lambda: tr("No Tesla-specific navigation settings"))],
       tr_noop("Other"): [self.nav_lane_change, self.coop_steering_toggle, self.mads_screen_button, self.blindspot_ambient_toggle,
                 self.blindspot_ambient_day_brightness, self.blindspot_ambient_brightness, c.touch_longitudinal_switch, c.ap_hybrid,
@@ -115,6 +119,11 @@ class TeslaSettings(BrandSettings):
                      callback=lambda n=name: gui_app.push_widget(TeslaSection(self.sections[n], refresh[n])))
       for name in self.sections
     ]
+
+  def _can_items(self):
+    items = list(self.can_toggles.values())
+    items.insert(items.index(self.can_toggles["TeslaAutoOvertake"]) + 1, self.auto_overtake_min_speed)
+    return [*items, self.near_side_distance]
 
   @staticmethod
   def speed_unit():
@@ -128,7 +137,9 @@ class TeslaSettings(BrandSettings):
     ch_enabled = ui_state.params.get_bool("TeslaChCan")
     for item in (self.can_toggles["TeslaChTurnSignal"], self.can_toggles["TeslaLaneNearSideCheck"], self.near_side_distance):
       item.action_item.set_enabled(ch_enabled)
-    self.can_toggles["TeslaAutoOvertake"].action_item.set_enabled(ch_enabled and ui_state.params.get_bool("TeslaChTurnSignal"))
+    overtake_allowed = ch_enabled and ui_state.params.get_bool("TeslaChTurnSignal")
+    self.can_toggles["TeslaAutoOvertake"].action_item.set_enabled(overtake_allowed)
+    self.auto_overtake_min_speed.action_item.set_enabled(overtake_allowed and ui_state.params.get_bool("TeslaAutoOvertake"))
 
   def update_settings(self):
     # The brand landing page contains only links; each open section refreshes its own controls.

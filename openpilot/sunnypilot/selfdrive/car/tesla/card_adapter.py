@@ -13,7 +13,8 @@ from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (TeslaChLaneGa
                                                                    LANES_ADDRESS)
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import TurnSignalArbiter
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, decode_intent
-from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import DIRECTION_CODES as OVERTAKE_DIRECTION_CODES
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (DIRECTION_CODES as OVERTAKE_DIRECTION_CODES,
+                                                                          MIN_SPEED_KPH_MAX, MIN_SPEED_KPH_MIN)
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ambient_lighting import AmbientLightingController
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import snapshot_as_dict
@@ -196,16 +197,18 @@ class TeslaCardAdapter:
     self.ambient.update_blindspot(left_level, right_level, self._night_mode(now_nanos), now_nanos)
     sends = self.ambient.take_can_sends(now_nanos)
     gate = self.lane_gate.snapshot(now_nanos, cs_levels)
+    traffic_control = self.traffic_control_observer.snapshot(now_nanos) if self.traffic_control_observer is not None else None
     return sends + self.turn_signals.update(car_state, car_control, now_nanos, self.lane_gate.ch_available, sm_now_ns, gate,
-                                            self.lane_gate.turn_available)
+                                            self.lane_gate.turn_available, traffic_control=traffic_control)
 
   def _apply_pending_config(self) -> None:
     """Card thread only: apply the newest params snapshot once."""
     config = self._pending_ch_config  # one atomic read; a newer snapshot is applied on the next call
     if config is None or config is self._applied_ch_config:
       return
-    nav_enabled, checks, near_side_raw, ch_enabled, turn_signal, auto_overtake = config
+    nav_enabled, checks, near_side_raw, ch_enabled, turn_signal, overtake_min_speed_kph, auto_overtake = config
     self.turn_signals.nav_enabled = nav_enabled
+    self.turn_signals.auto_overtake.set_min_speed_kph(overtake_min_speed_kph)
     self.lane_gate.apply_config(checks, near_side_raw)
     if self.enabled:
       self.configure_ch(ch_enabled, turn_signal, auto_overtake)
@@ -217,8 +220,11 @@ class TeslaCardAdapter:
       cp_sp = getattr(self.car_interface, "CP_SP", None)
       turn_signal = cp_sp is not None and bool(cp_sp.flags & TeslaFlagsSP.CH_TURN_SIGNAL)
       checks, near_side_raw = self.lane_gate.read_params(params)
+      min_speed_kph = int(params.get("TeslaAutoOvertakeMinSpeedKph", return_default=True) or MIN_SPEED_KPH_MIN)
+      min_speed_kph = max(MIN_SPEED_KPH_MIN, min(MIN_SPEED_KPH_MAX, min_speed_kph))
+      # auto_overtake stays last: callers read _applied_ch_config[-1]
       self._pending_ch_config = (params.get_bool("NavLaneChange"), checks, near_side_raw,
-                                 params.get_bool("TeslaChCan"), turn_signal, params.get_bool("TeslaAutoOvertake"))
+                                 params.get_bool("TeslaChCan"), turn_signal, min_speed_kph, params.get_bool("TeslaAutoOvertake"))
       self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
       update_config = getattr(getattr(self.car_interface, "CS", None), "update_config", None)

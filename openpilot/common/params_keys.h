@@ -157,6 +157,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"TeslaChCan", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TeslaChTurnSignal", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TeslaAutoOvertake", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"TeslaAutoOvertakeMinSpeedKph", {PERSISTENT | BACKUP, INT, "20"}},
     {"XlinkCompanionToken", {PERSISTENT | DONT_LOG, STRING}},
     {"LaneChangeRecheck", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"NavigationEnabled", {PERSISTENT, BOOL, "0"}},

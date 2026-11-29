@@ -1717,8 +1717,14 @@ msgstr "超車：冷卻中"
 msgid "CH CAN Auto Overtake (Trial)"
 msgstr "CH CAN 自動超車（試用）"
 
-msgid "On a confirmed non-controlled-access road, when a slower lead stays ahead for 3 seconds and 0x239 reports a clear passing lane, send one turn-stalk pulse to change lanes. Blind spots, CH blocks, solid lines, close targets, curves, navigation and driver input stop it; 15 s cooldown. Requires CH CAN Frames and CH CAN Turn Signals. Off by default."
-msgstr "在已確認的非封閉道路上，若較慢前車持續 3 秒且 0x239 報告有暢通的超車車道，則發送一次撥桿脈衝變道。盲區、CH 阻擋、實線、近距離目標、彎道、導航和駕駛員操作都會阻止超車；冷卻 15 秒。需要開啟 CH CAN 報文和 CH CAN 方向燈。預設關閉。"
+msgid "On a confirmed non-controlled-access road, when a slower lead stays ahead for 0.6–1.5 s (shorter when closing fast) and 0x239 reports a clear passing lane, send one turn-stalk pulse to change lanes; 10 s cooldown. Only above the minimum speed. Blind spots, CH blocks, solid lines, close targets, curves, traffic lights and stop controls ahead, a stopping lead, an upcoming navigation turn, navigation and driver input stop it. Requires CH CAN Frames and CH CAN Turn Signals. Off by default."
+msgstr "在已確認的非封閉道路上，若較慢前車持續 0.6–1.5 秒（接近越快越短）且 0x239 報告有暢通的超車車道，則發送一次撥桿脈衝變道；冷卻 10 秒。僅在高於最低車速時觸發。盲區、CH 阻擋、實線、近距離目標、彎道、前方紅綠燈和停車控制、前車正在停車、即將到來的導航轉彎、導航和駕駛員操作都會阻止超車。需要開啟 CH CAN 報文和 CH CAN 方向燈。預設關閉。"
+
+msgid "Auto Overtake Min Speed"
+msgstr "自動超車最低車速"
+
+msgid "Minimum vehicle speed required before CH CAN Auto Overtake can trigger."
+msgstr "CH CAN 自動超車觸發所需的最低車速。"
 
 msgid "Longitudinal"
 msgstr "縱向"

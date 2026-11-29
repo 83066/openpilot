@@ -50,7 +50,7 @@ class Car:
 def test_new_fix_only_on_new_0x309_and_true_age():
   car, bridge = Car(), ChGpsBridge()
   assert not bridge.ingest(car.gate(BASE), BASE)
-  assert bridge.http_payload(BASE, False, "c3")["fix_age_ms"] is None and bridge.companion_gps_message(BASE) is None
+  assert bridge.companion_gps_message(BASE) is None
   car.can(BASE, position_frame(), motion_frame())
   assert bridge.ingest(car.gate(BASE + 25 * MS), BASE + 25 * MS)
   fix = bridge.snapshot()
@@ -76,7 +76,7 @@ def test_delayed_consumption_counts_transit_time():
   assert gate.gpsPositionAgeMs == 0 and gate.gpsPositionMonoTime == BASE
   assert bridge.ingest(gate, BASE + 800 * MS)
   assert bridge.snapshot().fix_received_ns == BASE  # the CAN arrival, not the read time
-  assert bridge.http_payload(BASE + 800 * MS, True, "c3")["fix_age_ms"] >= 800
+  assert bridge.companion_gps_message(BASE + 800 * MS)["fix_age_ms"] >= 800
   message = bridge.companion_gps_message(BASE + 800 * MS)
   assert message["fix_age_ms"] >= 800 and not message["valid"] and message["fix_age_ms"] >= COMPANION_MAX_AGE_MS
 
@@ -101,38 +101,26 @@ def test_stale_or_invalid_motion_reports_no_heading_or_speed():
     for t, batch in frames:
       car.can(t, *batch)
     bridge.ingest(car.gate(BASE + 1_600 * MS), BASE + 1_600 * MS)
-    data = bridge.http_payload(BASE + 1_610 * MS, True, "c3")
-    assert data["valid"] and not data["motion_valid"], name
-    assert (data["bearing_deg"], data["speed_mps"], data["speed_kph"], data["hdop"]) == (None, None, None, None), (name, data)
     message = bridge.companion_gps_message(BASE + 1_610 * MS)
     assert not message["motion_valid"] and (message["bearing_deg"], message["speed_mps"]) == (None, None), name
   # Fresh motion that ages out after it was read also stops being reported.
   car, bridge = Car(), ChGpsBridge()
   car.can(BASE, position_frame(), motion_frame())
   bridge.ingest(car.gate(BASE), BASE)
-  assert bridge.http_payload(BASE + 1_500 * MS, True, "c3")["bearing_deg"] == 358.28125
-  assert bridge.http_payload(BASE + 1_501 * MS, True, "c3")["speed_mps"] is None
+  assert bridge.companion_gps_message(BASE + 1_500 * MS)["bearing_deg"] == 358.28125
+  assert bridge.companion_gps_message(BASE + 1_501 * MS)["speed_mps"] is None
 
 
 def test_payload_formats_and_validity():
   car, bridge = Car(), ChGpsBridge()
   car.can(BASE, position_frame(), motion_frame())
   bridge.ingest(car.gate(BASE + 5 * MS), BASE + 5 * MS)
-  data = bridge.http_payload(BASE + 25 * MS, True, "c3")
-  assert list(data) == ["schema", "device", "peer_match", "seq", "valid", "position_valid", "motion_valid", "lat", "lon", "alt",
-                        "acc_m", "bearing_deg", "speed_mps", "speed_kph", "hdop", "fix_age_ms", "motion_age_ms", "sat_used", "source"]
-  assert data == {"schema": "ch-gps-v1", "device": "c3", "peer_match": True, "seq": 1, "valid": True, "position_valid": True,
-                  "motion_valid": True, "lat": LAT, "lon": LON, "alt": 0.0, "acc_m": 1.8, "bearing_deg": 358.28125,
-                  "speed_mps": 0.586, "speed_kph": 2.11, "hdop": 0.6, "fix_age_ms": 25, "motion_age_ms": 25, "sat_used": 0,
-                  "source": "tesla_ch_can"}
   message = bridge.companion_gps_message(BASE + 25 * MS)
   assert message == {"type": "gps", "seq": 1, "valid": True, "lat": LAT, "lon": LON, "alt": 0.0, "acc_m": 1.8,
                      "bearing_deg": 358.28125, "speed_mps": 0.586, "fix_age_ms": 25, "motion_valid": True,
                      "sat_used": 0, "source": "tesla_ch_can"}
   assert list(message) == ["type", "seq", "valid", "lat", "lon", "alt", "acc_m", "bearing_deg", "speed_mps", "fix_age_ms",
                            "motion_valid", "sat_used", "source"]
-  assert bridge.http_payload(BASE + 1_500 * MS, True, "c3")["valid"]
-  assert not bridge.http_payload(BASE + 1_501 * MS, True, "c3")["valid"]  # HTTP: stale after 1.5 s
   assert bridge.companion_gps_message(BASE + 500 * MS)["valid"] and not bridge.companion_gps_message(BASE + 501 * MS)["valid"]
 
   for frame in (position_frame(acc_raw=127), position_frame(acc_raw=0), position_frame(lat=85.5),
@@ -140,7 +128,7 @@ def test_payload_formats_and_validity():
     car, bridge = Car(), ChGpsBridge()
     car.can(BASE, frame)
     bridge.ingest(car.gate(BASE), BASE)
-    assert not bridge.http_payload(BASE, True, "c3")["valid"], frame[1].hex()
+    assert not bridge.companion_gps_message(BASE)["valid"], frame[1].hex()
 
 
 def test_wait_for_update_wakes_within_20ms_and_times_out():

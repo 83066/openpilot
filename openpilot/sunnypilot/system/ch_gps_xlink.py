@@ -5,10 +5,6 @@ carStateSP.teslaLaneGate carries the decoded GPS, true sample ages, the accepted
 advances once per accepted 0x309 frame (stationary repeats included), and fix_age_ms is measured on CLOCK_BOOTTIME from
 the 0x309 arrival on the can bus, so time spent in carStateSP queues counts, never from when carStateSP was read.
 
-Two wire formats:
-  http_payload()          "ch-gps-v1", served by phonelinkd GET /gps and GET /gps/stream (SSE)
-  companion_gps_message() {"type": "gps", ...}, pushed to xlink's C3CompanionServer at ws://<phone>:7071/v1
-
 XlinkCompanionGpsPusher is a stdlib-only RFC 6455 client that pushes each new fix and backs off (1 s -> 15 s) while
 the phone does not expose port 7071.
 """
@@ -31,7 +27,7 @@ BGM1_PORT = 7070  # bigmodeld's uplink to the phone (server port on the phone)
 COMPANION_PORT = 7071
 COMPANION_PATH = "/v1"
 TCP_ESTABLISHED = "01"
-HTTP_MAX_AGE_MS = 1500
+MOTION_MAX_AGE_MS = 1500
 COMPANION_MAX_AGE_MS = 500  # the phone drops companion GPS older than this
 MAX_ACCURACY_M = 30.0
 BACKOFF_MIN_S, BACKOFF_MAX_S = 1.0, 15.0
@@ -145,7 +141,7 @@ class ChGpsFix:
   def motion_ok(self, now_ns: int) -> bool:
     """0x2F8 valid and still within its 1.5 s window: otherwise heading and speed are never reported."""
     age = age_ms(self.motion_received_ns, now_ns)
-    return self.motion_valid and age is not None and age <= HTTP_MAX_AGE_MS
+    return self.motion_valid and age is not None and age <= MOTION_MAX_AGE_MS
 
 
 NO_FIX = ChGpsFix(0, 0, 0, False, False, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -206,34 +202,16 @@ class ChGpsBridge:
       self._cond.wait_for(lambda: self._fix.seq != last_seq, timeout)
       return self._fix.seq
 
-  def _common(self, fix: ChGpsFix, now_ns: int, max_age_ms: int) -> dict:
-    motion = fix.motion_ok(now_ns)
-    return {"seq": fix.seq, "valid": fix.valid(now_ns, max_age_ms), "lat": round(fix.lat, 7), "lon": round(fix.lon, 7),
-            "alt": 0.0, "acc_m": round(fix.acc_m, 2), "bearing_deg": fix.bearing_deg if motion else None,
-            "speed_mps": round(fix.speed_kph / 3.6, 3) if motion else None, "fix_age_ms": age_ms(fix.fix_received_ns, now_ns)}
-
-  def http_payload(self, now_ns: int, peer_match: bool, device: str) -> dict:
-    """ch-gps-v1. fix_age_ms / motion_age_ms are None until the first frame; heading, speed and HDOP are None
-    unless 0x2F8 is valid and fresh."""
-    fix = self._fix
-    common = self._common(fix, now_ns, HTTP_MAX_AGE_MS)
-    motion = fix.motion_ok(now_ns)
-    return {"schema": "ch-gps-v1", "device": device, "peer_match": peer_match, "seq": fix.seq, "valid": common["valid"],
-            "position_valid": fix.position_valid, "motion_valid": motion,
-            "lat": common["lat"], "lon": common["lon"], "alt": 0.0, "acc_m": common["acc_m"],
-            "bearing_deg": common["bearing_deg"], "speed_mps": common["speed_mps"],
-            "speed_kph": round(fix.speed_kph, 2) if motion else None,
-            "hdop": round(fix.hdop, 2) if motion else None, "fix_age_ms": common["fix_age_ms"],
-            "motion_age_ms": age_ms(fix.motion_received_ns, now_ns), "sat_used": 0, "source": SOURCE}
-
   def companion_gps_message(self, now_ns: int) -> dict | None:
     """xlink C3CompanionServer "gps" message; None before the first 0x309."""
     fix = self._fix
     if not fix.seq:
       return None
-    return {"type": "gps", **self._common(fix, now_ns, COMPANION_MAX_AGE_MS),
-            "motion_valid": fix.motion_ok(now_ns), "sat_used": 0, "source": SOURCE}
-
+    motion = fix.motion_ok(now_ns)
+    return {"type": "gps", "seq": fix.seq, "valid": fix.valid(now_ns, COMPANION_MAX_AGE_MS), "lat": round(fix.lat, 7), "lon": round(fix.lon, 7),
+            "alt": 0.0, "acc_m": round(fix.acc_m, 2), "bearing_deg": fix.bearing_deg if motion else None,
+            "speed_mps": round(fix.speed_kph / 3.6, 3) if motion else None, "fix_age_ms": age_ms(fix.fix_received_ns, now_ns),
+            "motion_valid": motion, "sat_used": 0, "source": SOURCE}
 
 # --- RFC 6455 client ---------------------------------------------------------------------------------------------
 

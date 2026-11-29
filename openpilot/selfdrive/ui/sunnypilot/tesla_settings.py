@@ -52,6 +52,9 @@ CAN_ROWS = (
            "reports a clear passing lane, send one turn-stalk pulse to change lanes; 10 s cooldown. Only above the minimum speed. " +
            "Blind spots, CH blocks, solid lines, close targets, curves, traffic lights and stop controls ahead, a stopping lead, " +
            "an upcoming navigation turn, navigation and driver input stop it. Requires CH CAN Frames and CH CAN Turn Signals. Off by default.")),
+  ("LaneChangeRecheck", tr_noop("Recheck Obstacles During Lane Change"),
+   tr_noop("When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, " +
+           "check before starting only.")),
   ("TeslaLanePermissionCheck", tr_noop("Stock Lane Change Availability"),
    tr_noop("Check fresh CH 0x247 and 0x399 before starting a lane change. 0x399 reports left/right availability and lane marking restrictions. " +
            "0x247 states 29 and 30 block only the reported side.")),

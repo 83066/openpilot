@@ -107,13 +107,13 @@ class TeslaSettings(BrandSettings):
     self.sections = {
       tr_noop("Longitudinal"): [c.traffic_control_mode, c.traffic_stop_reference, c.traffic_control_max_speed, c.planner_settings,
                        self.speed_enabled, self.step, self.policy, self.offset_type, self.offset_value, self.offset_max],
-      tr_noop("CAN"): self._can_items(),
+      tr_noop("Lateral/CAN"): self._can_items(),
       tr_noop("Navigation"): [ListItemSP(title=lambda: tr("No Tesla-specific navigation settings"))],
       tr_noop("Other"): [self.nav_lane_change, self.coop_steering_toggle, self.mads_screen_button, self.blindspot_ambient_toggle,
                 self.blindspot_ambient_day_brightness, self.blindspot_ambient_brightness, c.touch_longitudinal_switch, c.ap_hybrid,
                 c.dynamic_ap_longitudinal, c.dynamic_auto_stock, c.blinker_to_sp, c.curve_to_sp, c.speed_high, c.speed_low],
     }
-    refresh = {"Longitudinal": self.update_longitudinal, "CAN": self.update_can, "Navigation": self.update_settings, "Other": self.update_other}
+    refresh = {"Longitudinal": self.update_longitudinal, "Lateral/CAN": self.update_can, "Navigation": self.update_settings, "Other": self.update_other}
     self.items = [
       button_item_sp(title=lambda n=name: tr(n), button_text=lambda: tr("Customize"),
                      callback=lambda n=name: gui_app.push_widget(TeslaSection(self.sections[n], refresh[n])))

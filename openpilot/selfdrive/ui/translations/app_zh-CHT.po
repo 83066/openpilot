@@ -1729,8 +1729,8 @@ msgstr "CH CAN 自動超車觸發所需的最低車速。"
 msgid "Longitudinal"
 msgstr "縱向"
 
-msgid "CAN"
-msgstr "CAN"
+msgid "Lateral/CAN"
+msgstr "橫向/CAN"
 
 msgid "Navigation"
 msgstr "導航"

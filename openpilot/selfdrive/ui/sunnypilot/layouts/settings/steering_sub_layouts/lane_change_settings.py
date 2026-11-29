@@ -57,13 +57,7 @@ class LaneChangeSettingsLayout(Widget):
       description=lambda: tr("Blocks the lane change if the model sees a road edge on your signaled side."),
     )
 
-    recheck = toggle_item_sp(
-      param="LaneChangeRecheck",
-      title=lambda: tr("Recheck Obstacles During Lane Change"),
-      description=lambda: tr("When on, cancel the lane-change intent if a blind spot or selected CH obstacle appears after the start. When off, " +
-                             "check before starting only."),
-    )
-    return [self._lane_change_timer, LineSeparatorSP(40), recheck, LineSeparatorSP(40), self._bsm_delay,
+    return [self._lane_change_timer, LineSeparatorSP(40), self._bsm_delay,
             LineSeparatorSP(40), self._road_edge_block]
 
   def _update_state(self):

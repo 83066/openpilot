@@ -1102,7 +1102,7 @@ msgstr ""
 msgid "Longitudinal"
 msgstr ""
 
-msgid "CAN"
+msgid "Lateral/CAN"
 msgstr ""
 
 msgid "Navigation"

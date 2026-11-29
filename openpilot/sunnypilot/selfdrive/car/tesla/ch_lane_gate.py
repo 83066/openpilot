@@ -72,6 +72,12 @@ SIDES = {"Left": ((8, 10, 27), (20, 7, 8, 10), (11, 13, 15, 22, 23), (14, 29, 36
 LANE_PERMISSION_BLOCKS = {"Left": (3, 9, 14, 16, 29, 36), "Right": (3, 8, 14, 16, 30, 36)}
 AUTO_LANE_ALLOWED = {"Left": (6, 8, 9), "Right": (7, 8, 10)}
 REQUEST_LINE_TYPE_BLOCKS = {"Left": 11, "Right": 16}
+# Alert categories: solid-line vs no-lane codes, per source (0x247 laneStatus "availability", 0x399 autoLaneStatus "auto").
+SOLID_LINE_AVAILABILITY, SOLID_LINE_AUTO = (16,), (21, 26, 27)
+NO_LANE_AVAILABILITY, NO_LANE_AUTO = (3, 8, 9), (1, 6, 7)
+# Auto-overtake never crosses NO_LANES (3), lane-marking type (16 / request line type), 0x399 1/21 or its side's 26/27.
+OVERTAKE_LANE_BLOCKS = (3, *SOLID_LINE_AVAILABILITY)
+OVERTAKE_AUTO_BLOCKS = {"Left": (1, 21, 26), "Right": (1, 21, 27)}
 FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data received",
                  "nav": "Navigation lane change: 0x247 has not confirmed availability"}
 
@@ -163,32 +169,24 @@ def lane_change_block_category(gate, side: str) -> str | None:
   blocks, _ = _side_codes(gate, side)
   if not blocks:
     return None
-  for code in blocks:
-    kind = code[0]
-    if kind in ("auto", "near_side"):
-      return "obstacle"
-    if kind == "request" and code[1] not in (20, 21):
-      return "obstacle"
-    if kind == "availability" and code[1] in SIDES[side][3]:
-      return "obstacle"
-  for code in blocks:
-    kind = code[0]
-    if kind == "request_line_type":
-      return "solid_line"
-    if kind == "availability" and code[1] == 16:
-      return "solid_line"
-    if kind == "auto_permission" and code[1] in (21, 26, 27):
-      return "solid_line"
-  for code in blocks:
-    kind = code[0]
-    if kind == "availability" and code[1] in (3, 8, 9):
-      return "no_lane"
-    if kind == "auto_permission" and code[1] in (1, 6, 7):
-      return "no_lane"
-  for code in blocks:
-    if code[0] == "request" and code[1] in (20, 21):
-      return "slow_target"
-  return "permission"
+  matchers = (
+    ("obstacle", lambda c: (c[0] in ("auto", "near_side") or (c[0] == "request" and c[1] not in (20, 21)) or
+                            (c[0] == "availability" and c[1] in SIDES[side][3]))),
+    ("solid_line", lambda c: (c[0] == "request_line_type" or (c[0] == "availability" and c[1] in SOLID_LINE_AVAILABILITY) or
+                              (c[0] == "auto_permission" and c[1] in SOLID_LINE_AUTO))),
+    ("no_lane", lambda c: ((c[0] == "availability" and c[1] in NO_LANE_AVAILABILITY) or
+                           (c[0] == "auto_permission" and c[1] in NO_LANE_AUTO))),
+    ("slow_target", lambda c: c[0] == "request" and c[1] in (20, 21)),
+  )
+  return next((category for category, match in matchers if any(match(code) for code in blocks)), "permission")
+
+
+def overtake_line_blocked(gate, side: str) -> bool:
+  """Fresh 0x247 / 0x399 lane-marking-type or NO_LANES states (Tesla steady-state signal when both sides are solid):
+  a self-initiated overtake never crosses them."""
+  return bool((gate.laneStatusFresh and (gate.laneStatus in OVERTAKE_LANE_BLOCKS or
+                                         gate.requestStatus == REQUEST_LINE_TYPE_BLOCKS[side])) or
+              (gate.autoLaneStatusFresh and gate.autoLaneStatus in OVERTAKE_AUTO_BLOCKS[side]))
 
 
 def describe_lane_gate(gate, side: str, *, tr_fn=None) -> tuple[list[str], list[str]]:

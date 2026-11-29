@@ -19,7 +19,7 @@ from enum import IntEnum
 
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import sm_fresh
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import overtake_line_blocked, sm_fresh
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
 from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import DistanceLatch
 
@@ -117,13 +117,6 @@ def min_view_range(v_ego: float, active: bool = False) -> int:
   """Speed-scaled 0x239 view-range floor with Schmitt-trigger hysteresis while evaluating."""
   enter = max(MIN_VIEW_ENTER_LO, min(MIN_VIEW_ENTER_HI, int(max(v_ego, 0.0) * 1.1)))
   return max(10, enter - VIEW_HYSTERESIS_M) if active else enter
-
-
-def solid_line(gate, left: bool) -> bool:
-  """Fresh 0x247 / 0x399 lane-marking-type or NO_LANES states (Tesla steady-state signal when both sides are solid):
-  a self-initiated overtake never crosses them."""
-  return ((gate.laneStatusFresh and (gate.laneStatus in (3, 16) or gate.requestStatus == (11 if left else 16))) or
-          (gate.autoLaneStatusFresh and gate.autoLaneStatus in (1, 21, 26 if left else 27)))
 
 
 class _SideTargetTracker:
@@ -326,7 +319,8 @@ class TeslaAutoOvertake:
       if direction == route_forbidden_dir:
         route_blocked = True  # an existing passing lane the navigation route needs us to stay away from
         continue
-      if blindspot or not clear or solid_line(gate, direction == LEFT) or not ch_available(direction, now_ns):
+      side = "Left" if direction == LEFT else "Right"
+      if blindspot or not clear or overtake_line_blocked(gate, side) or not ch_available(direction, now_ns):
         reasons.append(OvertakeReason.LANE_BLOCKED)
         continue
       if 0.0 < side_dx < clear_dx:  # 0 = NO_TARGET

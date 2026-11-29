@@ -56,10 +56,17 @@ class DesireHelper:
     self.lane_turn_direction = TurnDirection.none
 
   @property
+  def in_committed_lane_change(self) -> bool:
+    """laneChangeStarting past the point of no return: finishes even if speed dips into the turn band."""
+    return self.lane_change_state == LaneChangeState.laneChangeStarting and self.lane_change_timer >= LANE_CHANGE_RECHECK_TIME_MAX
+
+  @property
   def in_abortable_lane_change(self) -> bool:
-    """laneChangeStarting before the point of no return. modeld reads it before update(), which evaluates it before
-    advancing lane_change_timer, so both agree on the cutoff frame."""
-    return self.lane_change_state == LaneChangeState.laneChangeStarting and self.lane_change_timer < LANE_CHANGE_RECHECK_TIME_MAX
+    """laneChangeStarting with mid-maneuver recheck enabled and before the point of no return. modeld reads it before
+    update(), which evaluates it before advancing lane_change_timer, so both agree on the cutoff frame."""
+    return (self.lane_change_state == LaneChangeState.laneChangeStarting and
+            self.alc.lane_change_recheck and
+            self.lane_change_timer < LANE_CHANGE_RECHECK_TIME_MAX)
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -74,16 +81,20 @@ class DesireHelper:
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     below_lane_change_speed = v_ego < lane_change_speed_min
 
+    committed = (self.in_committed_lane_change and lateral_active and
+                 self.lane_change_timer <= LANE_CHANGE_TIME_MAX and
+                 self.alc.lane_change_set_timer != AutoLaneChangeMode.OFF)
+
     # Lane turn controller update
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego,
-                                               active=lateral_active, steering_pressed=carstate.steeringPressed,
+                                               active=lateral_active and not committed, steering_pressed=carstate.steeringPressed,
                                                left_blocked=left_turn_blocked, right_blocked=right_turn_blocked)
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 
     # A cancelled or vetoed junction turn must not fall through to a lane change (Tesla passes lane_change_speed_min=0).
     if (not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF or
-        self.lane_turn_controller.in_turn_band(v_ego)):
+        (self.lane_turn_controller.in_turn_band(v_ego) and not committed)):
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0

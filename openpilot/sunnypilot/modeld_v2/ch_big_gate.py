@@ -16,14 +16,16 @@ SIDES = ("Left", "Right")
 def ch_blocked_sides(sp_fresh: bool, sp_state, DH, v_ego: float, desire) -> tuple[tuple[bool, bool], object]:
   """modeld's ChBigGate.frame inputs from the DesireHelper state before this frame's update: ((left, right) blocked,
   teslaLaneGate to classify them or None for the strict turn-band / lane-change veto)."""
-  if DH.lane_turn_controller.in_turn_band(v_ego):
-    return (sp_fresh and sp_state.laneTurnLeftBlocked and desire != log.Desire.turnLeft,
-            sp_fresh and sp_state.laneTurnRightBlocked and desire != log.Desire.turnRight), None
-  if DH.lane_change_state == log.LaneChangeState.laneChangeStarting:
-    # Past the point of no return the active side is finished, never vetoed back to the local model; the other side stays guarded.
+  in_turn_band = DH.lane_turn_controller.in_turn_band(v_ego)
+  if DH.lane_change_state == log.LaneChangeState.laneChangeStarting and (DH.in_committed_lane_change or not in_turn_band):
+    # Past the point of no return (or with recheck off) the active side is finished, never vetoed back to the local model;
+    # the opposite side stays guarded. Committed lane changes also win if speed dips into the turn band mid-maneuver.
     committed = LaneChangeDirection.none if DH.in_abortable_lane_change else DH.lane_change_direction
     return (sp_fresh and sp_state.laneChangeLeftObstacle and committed != LaneChangeDirection.left,
             sp_fresh and sp_state.laneChangeRightObstacle and committed != LaneChangeDirection.right), None
+  if in_turn_band:
+    return (sp_fresh and sp_state.laneTurnLeftBlocked and desire != log.Desire.turnLeft,
+            sp_fresh and sp_state.laneTurnRightBlocked and desire != log.Desire.turnRight), None
   return (sp_fresh and not sp_state.laneChangeLeftAllowed, sp_fresh and not sp_state.laneChangeRightAllowed), \
     (sp_state.teslaLaneGate if sp_fresh else None)
 

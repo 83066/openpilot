@@ -680,3 +680,76 @@ def test_modeld_uses_ch_blocked_sides_source():
   src = (Path(__file__).parents[1] / "modeld.py").read_text()
   assert "ch_blocked_sides(sp_fresh, sp_state, DH, cs.vEgo, desire)" in src
   assert "elif in_lane_change:" not in src
+
+
+def test_committed_lane_change_survives_turn_band_dip(monkeypatch):
+  """Slowing into the junction-turn speed band after the 1.0 s cutoff must not reject the phone model or abort the lane change."""
+  from openpilot.selfdrive.controls.lib.desire_helper import LANE_CHANGE_TIME_MAX
+  right_obstacle = _ch_state(lane=30)
+  assert right_obstacle.laneChangeRightObstacle and right_obstacle.laneTurnRightBlocked
+  dh, cs = _started_lane_change(right=True)
+  dh.lane_turn_controller.enabled = True
+  dh.lane_turn_controller.lane_turn_value = 8.5
+  frames = _ChFrames(monkeypatch)
+  while dh.in_abortable_lane_change:
+    assert _modeld_lane_change_frame(frames, dh, cs, _ch_state(), _big_raw())[1] == 'big'
+  assert dh.in_committed_lane_change
+  # Dip below the turn speed threshold with a fresh right obstacle: the committed lane change finishes without a turn or source swap.
+  cs.vEgo = 5.0
+  for _ in range(5):
+    sides, source = _modeld_lane_change_frame(frames, dh, cs, right_obstacle, _big_raw())
+    assert sides == ((False, False), None)
+    assert source == 'big'
+    assert dh.lane_change_state == log.LaneChangeState.laneChangeStarting
+    assert dh.desire == log.Desire.laneChangeRight
+  # Normal completion (prob drops below 0.02) still exits laneChangeStarting cleanly.
+  dh.update(cs, True, 0.0, lane_change_speed_min=0.)
+  assert dh.lane_change_state != log.LaneChangeState.laneChangeStarting
+  # Disengagement and timeout still cancel a committed lane change even in the turn band.
+  for reason in ('disengage', 'timeout'):
+    dh, cs = _started_lane_change(right=True)
+    dh.lane_turn_controller.enabled = True
+    dh.lane_turn_controller.lane_turn_value = 8.5
+    while dh.in_abortable_lane_change:
+      dh.update(cs, True, 1., lane_change_speed_min=0.)
+    cs.vEgo = 5.0
+    if reason == 'timeout':
+      dh.lane_change_timer = LANE_CHANGE_TIME_MAX + 0.1
+      dh.update(cs, True, 1., lane_change_speed_min=0.)
+    else:
+      dh.update(cs, False, 1., lane_change_speed_min=0.)
+    assert dh.lane_change_state == log.LaneChangeState.off, reason
+  # Before the cutoff, dipping into the turn band still hands off to the turn band as before.
+  dh, cs = _started_lane_change(right=True)
+  dh.lane_turn_controller.enabled = True
+  dh.lane_turn_controller.lane_turn_value = 8.5
+  assert dh.in_abortable_lane_change and not dh.in_committed_lane_change
+  cs.vEgo = 5.0
+  sides, source = _modeld_lane_change_frame(frames, dh, cs, right_obstacle, _big_raw())
+  assert sides == ((False, True), None) and source == 'off'
+  assert dh.lane_change_state == log.LaneChangeState.off
+
+
+def test_recheck_off_disables_early_active_side_big_model_veto(monkeypatch):
+  """With LaneChangeRecheck off, an early same-side CH obstacle neither aborts DesireHelper nor vetoes the phone model."""
+  from openpilot.sunnypilot.modeld_v2.ch_big_gate import ch_blocked_sides
+  both_obstacle = _ch_state(lane=14)
+  for right in (True, False):
+    dh, cs = _started_lane_change(right=right)
+    dh.alc.lane_change_recheck = False
+    assert not dh.in_abortable_lane_change and not dh.in_committed_lane_change
+    # Active side is not vetoed; opposite side stays guarded.
+    assert ch_blocked_sides(True, both_obstacle, dh, cs.vEgo, dh.desire) == (((True, False) if right else (False, True)), None)
+    frames = _ChFrames(monkeypatch)
+    same_obstacle = _ch_state(lane=30 if right else 29)
+    sides, source = _modeld_lane_change_frame(frames, dh, cs, same_obstacle, _big_raw())
+    assert sides == ((False, False), None) and source == 'big'
+    assert dh.lane_change_state == log.LaneChangeState.laneChangeStarting
+    # With LaneChangeRecheck on, the same early obstacle aborts DesireHelper and vetoes the phone model on the same frame.
+    dh_on, cs_on = _started_lane_change(right=right)
+    dh_on.alc.lane_change_recheck = True
+    assert dh_on.in_abortable_lane_change
+    frames_on = _ChFrames(monkeypatch)
+    sides_on, source_on = _modeld_lane_change_frame(frames_on, dh_on, cs_on, same_obstacle, _big_raw())
+    assert sides_on[0][1 if right else 0] and source_on == 'off'
+    assert dh_on.lane_change_state == log.LaneChangeState.preLaneChange

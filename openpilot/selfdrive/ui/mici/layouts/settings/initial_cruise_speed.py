@@ -6,7 +6,7 @@ from openpilot.selfdrive.ui.layouts.settings.initial_cruise_speed import get_spe
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, LABEL_COLOR
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialogBase
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, FONT_SCALE
+from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, get_font_scale
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.scroll_panel2 import AUTO_SCROLL_TC, GuiScrollPanel2, ScrollState
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -51,9 +51,9 @@ class SpeedScroller(Widget):
     super().show_event()
     self._options, self._locked_idx = get_speed_options()
     self._center_widths = [measure_text_cached(self._center_font, str(option), CENTER_FONT_SIZE,
-                                               CENTER_LETTER_SPACING * CENTER_FONT_SIZE * FONT_SCALE).x for option in self._options]
+                                               CENTER_LETTER_SPACING * CENTER_FONT_SIZE * get_font_scale()).x for option in self._options]
     self._side_widths = [measure_text_cached(self._side_font, str(option), SIDE_FONT_SIZE,
-                                             SIDE_LETTER_SPACING * SIDE_FONT_SIZE * FONT_SCALE).x for option in self._options]
+                                             SIDE_LETTER_SPACING * SIDE_FONT_SIZE * get_font_scale()).x for option in self._options]
 
     self._scroll_panel.set_offset(-self._locked_idx * ITEM_DRAG_DISTANCE)
 
@@ -112,14 +112,14 @@ class SpeedScroller(Widget):
     for idx in range(max(0, closest_idx - VISIBLE_VALUES), min(len(self._options), closest_idx + VISIBLE_VALUES + 1)):
       t = blends[idx]
       font_size = lerp(CENTER_FONT_SIZE, SIDE_FONT_SIZE, t)
-      spacing = lerp(CENTER_LETTER_SPACING, SIDE_LETTER_SPACING, t) * font_size * FONT_SCALE
+      spacing = lerp(CENTER_LETTER_SPACING, SIDE_LETTER_SPACING, t) * font_size * get_font_scale()
       color = rl.Color(255, 255, 255, int(255 * lerp(0.9, 0.45, t)))
       # use the width of the font that draws the value. this keeps the value at its center when the font changes
       if idx == closest_idx:
         font, width = self._center_font, self._center_widths[idx] * font_size / CENTER_FONT_SIZE
       else:
         font, width = self._side_font, self._side_widths[idx] * font_size / SIDE_FONT_SIZE
-      position = rl.Vector2(centers[idx] + shift - width / 2, self._rect.y + VALUE_CENTER_Y - font_size * FONT_SCALE / 2)
+      position = rl.Vector2(centers[idx] + shift - width / 2, self._rect.y + VALUE_CENTER_Y - font_size * get_font_scale() / 2)
       rl.draw_text_ex(font, str(self._options[idx]), position, font_size, spacing, color)
 
     # gradient on left and right

@@ -8,7 +8,7 @@ from enum import IntEnum
 import raylib_nb as rl
 
 from openpilot.common.hardware import PC
-from openpilot.system.ui.lib.application import gui_app, FontWeight, FONT_SCALE
+from openpilot.system.ui.lib.application import gui_app, FontWeight, get_font_scale
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.button import Button, ButtonStyle
 from openpilot.system.ui.widgets.label import UnifiedLabel, gui_label
@@ -72,10 +72,10 @@ class Reset(Widget):
   def _render(self, _):
     content_rect = rl.Rectangle(45, 200, self._rect.width - 90, self._rect.height - 245)
 
-    label_rect = rl.Rectangle(content_rect.x + 140, content_rect.y, content_rect.width - 280, 100 * FONT_SCALE)
+    label_rect = rl.Rectangle(content_rect.x + 140, content_rect.y, content_rect.width - 280, 100 * get_font_scale())
     gui_label(label_rect, "System Reset", 100, font_weight=FontWeight.BOLD)
 
-    text_rect = rl.Rectangle(content_rect.x + 140, content_rect.y + 140, content_rect.width - 280, content_rect.height - 90 - 100 * FONT_SCALE)
+    text_rect = rl.Rectangle(content_rect.x + 140, content_rect.y + 140, content_rect.width - 280, content_rect.height - 90 - 100 * get_font_scale())
     self._body_label.render(text_rect)
 
     button_height = 160

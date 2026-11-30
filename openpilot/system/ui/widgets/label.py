@@ -4,7 +4,7 @@ from collections.abc import Callable
 from typing import Union
 import raylib_nb as rl
 
-from openpilot.system.ui.lib.application import gui_app, FontWeight, DEFAULT_TEXT_SIZE, DEFAULT_TEXT_COLOR, FONT_SCALE, TextAlignment, TextAlignmentVertical
+from openpilot.system.ui.lib.application import gui_app, FontWeight, DEFAULT_TEXT_SIZE, DEFAULT_TEXT_COLOR, get_font_scale, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.emoji import emoji_texture, replace_emoji
@@ -154,10 +154,10 @@ class Label(Widget):
 
     text_size = self._text_size[0] if self._text_size else rl.Vector2(0.0, 0.0)
     if self._text_alignment_vertical == TextAlignmentVertical.MIDDLE:
-      total_text_height = sum(ts.y for ts in self._text_size) or self._font_size * FONT_SCALE
+      total_text_height = sum(ts.y for ts in self._text_size) or self._font_size * get_font_scale()
       text_pos = rl.Vector2(self._rect.x, (self._rect.y + (self._rect.height - total_text_height) // 2))
     elif self._text_alignment_vertical == TextAlignmentVertical.BOTTOM:
-      total_text_height = sum(ts.y for ts in self._text_size) or self._font_size * FONT_SCALE
+      total_text_height = sum(ts.y for ts in self._text_size) or self._font_size * get_font_scale()
       text_pos = rl.Vector2(self._rect.x, self._rect.y + self._rect.height - total_text_height)
     else:
       text_pos = rl.Vector2(self._rect.x, self._rect.y)
@@ -188,7 +188,7 @@ class Label(Widget):
         line_pos.x += self._rect.width - text_size.x - self._text_padding
 
       rl.draw_text_ex(self._font, text, line_pos, self._font_size, 0, self._text_color)
-      text_pos.y += (text_size.y or self._font_size * FONT_SCALE) * self._line_scale
+      text_pos.y += (text_size.y or self._font_size * get_font_scale()) * self._line_scale
 
 
 class UnifiedLabel(Widget):
@@ -394,7 +394,7 @@ class UnifiedLabel(Widget):
     for line in self._cached_wrapped_lines:
       # Empty lines should still have height (use font size as line height)
       if not line:
-        size = rl.Vector2(0, self._font_size * FONT_SCALE)
+        size = rl.Vector2(0, self._font_size * get_font_scale())
       else:
         size = measure_text_cached(self._font, line, self._font_size, self._spacing_pixels)
 
@@ -661,7 +661,7 @@ class UnifiedLabel(Widget):
 
   def _render_line_emoji(self, line, line_x, current_y):
     # draw text runs, and each emoji centered over its two placeholders
-    line_height = self._font_size * FONT_SCALE
+    line_height = self._font_size * get_font_scale()
     i = 0
     while i < len(line):
       is_emoji = line[i] in self._emoji

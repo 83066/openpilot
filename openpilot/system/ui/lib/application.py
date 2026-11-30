@@ -66,17 +66,11 @@ DEFAULT_TEXT_COLOR = rl.Color(255, 255, 255, int(255 * 0.9))
 # Qt draws fonts accounting for ascent/descent differently, so compensate to match old styles
 # The real scales for the fonts below range from 1.212 to 1.266
 FONT_SCALE = 1.242 if BIG_UI else 1.16
+SIMPLIFIED_CHINESE_FONT_SCALE = 1.1
 
 ASSETS_DIR = files("openpilot.selfdrive").joinpath("assets")
 FONT_DIR = ASSETS_DIR.joinpath("fonts")
 EXTRA_FONT_CHARS = "–‑✓×°§•X⚙✕◀▶✔⌫⇧␣○●↳çêüñ–‑✓×°§•€£¥"
-NOTO_FONTS = {
-  "ja": "NotoSansCJKjp-Regular.otf",
-  "ko": "NotoSansCJKkr-Regular.otf",
-  "th": "NotoSansThai-Regular.ttf",
-  "zh-CHS": "NotoSansCJKsc-Regular.otf",
-  "zh-CHT": "NotoSansCJKtc-Regular.otf",
-}
 
 
 class FontWeight(StrEnum):
@@ -93,6 +87,16 @@ class FontWeight(StrEnum):
   DISPLAY = "Inter-Bold.ttf"
 
 
+OPFONT_FILES = {
+  "unifont.otf": "OpFont-Regular.otf",
+  "Inter-Regular.ttf": "OpFont-Regular.otf",
+  "Inter-Medium.ttf": "OpFont-Medium.otf",
+  "Inter-SemiBold.ttf": "OpFont-SemiBold.otf",
+  "Inter-Bold.ttf": "OpFont-Bold.otf",
+  "Audiowide-Regular.ttf": "OpFont-Regular.otf",
+}
+
+
 class TextAlignment(IntEnum):
   LEFT = 0
   CENTER = 1
@@ -105,11 +109,15 @@ class TextAlignmentVertical(IntEnum):
   BOTTOM = 2
 
 
-def font_fallback(font: rl.Font) -> rl.Font:
-  """Use a Noto fallback for languages not covered by Inter."""
-  if multilang.requires_font_fallback():
-    return gui_app.fallback_font()
-  return font
+def font_fallback(font: rl.Font, text: str | None = None) -> rl.Font:
+  """Remap stale language fonts and load any glyphs missing from the active atlas."""
+  return gui_app.fallback_font(font, text)
+
+
+def get_font_scale() -> float:
+  """Return the global font scale, with a small adjustment for simplified Chinese."""
+  language_scale = SIMPLIFIED_CHINESE_FONT_SCALE if multilang.language == "zh-CHS" else 1.0
+  return FONT_SCALE * language_scale
 
 
 class MousePos(NamedTuple):
@@ -196,8 +204,10 @@ class GuiApplication(GuiApplicationExt):
     self._set_log_callback()
 
     self._fonts: dict[FontWeight, rl.Font] = {}
-    self._fallback_fonts: dict[str, rl.Font] = {}
     self._font_chars: set[str] = set()
+    self._font_chars_by_weight: dict[FontWeight, set[str]] = {}
+    self._font_source_paths: dict[FontWeight, Path] = {}
+    self._font_remap: dict[int, FontWeight] = {}
     self._width = width if width is not None else GuiApplication._default_width()
     self._height = height if height is not None else GuiApplication._default_height()
 
@@ -558,9 +568,9 @@ class GuiApplication(GuiApplicationExt):
     for font in self._fonts.values():
       rl.unload_font(font)
     self._fonts = {}
-    for font in self._fallback_fonts.values():
-      rl.unload_font(font)
-    self._fallback_fonts = {}
+    self._font_chars_by_weight = {}
+    self._font_source_paths = {}
+    self._font_remap = {}
 
     if not PC:
       self._mouse.stop()
@@ -670,18 +680,41 @@ class GuiApplication(GuiApplicationExt):
   def font_chars(self) -> set[str]:
     return self._font_chars
 
-  def fallback_font(self) -> rl.Font:
-    language = multilang.language
-    if language not in self._fallback_fonts:
-      chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS)
-      chars.update(TRANSLATIONS_DIR.joinpath(f"app_{language}.po").read_text(encoding="utf-8"))
-      codepoints = sorted(map(ord, chars))
-      with as_file(FONT_DIR) as fspath:
-        font = rl.load_font_ex((fspath / NOTO_FONTS[language]).as_posix(), 48,
-                               codepoints, len(codepoints))
-      rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
-      self._fallback_fonts[language] = font
-    return self._fallback_fonts[language]
+  def fallback_font(self, font: rl.Font, text: str | None = None) -> rl.Font:
+    """Return the current font equivalent and extend its atlas for unseen text."""
+    weight = next((w for w, current in self._fonts.items() if current.texture.id == font.texture.id), None)
+    if weight is None:
+      weight = self._font_remap.get(font.texture.id)
+      if weight is None:
+        return font
+
+    current_font = self._fonts[weight]
+    if not multilang.requires_font_fallback() or not text or weight not in self._font_chars_by_weight:
+      return current_font
+
+    missing_chars = set(text) - self._font_chars_by_weight[weight]
+    if missing_chars:
+      current_font = self._load_additional_font_glyphs(weight, missing_chars)
+    return current_font
+
+  def _load_additional_font_glyphs(self, weight: FontWeight, extra_chars: set[str]) -> rl.Font:
+    source_path = self._font_source_paths.get(weight)
+    if source_path is None:
+      return self._fonts[weight]
+
+    chars = self._font_chars_by_weight[weight] | extra_chars
+    codepoints = sorted(map(ord, chars))
+    with as_file(FONT_DIR) as fspath:
+      font = rl.load_font_ex((fspath / source_path.name).as_posix(), 48, codepoints, len(codepoints))
+    rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+
+    old_font = self._fonts[weight]
+    self._font_remap[old_font.texture.id] = weight
+    self._fonts[weight] = font
+    self._font_chars_by_weight[weight] = chars
+    self._font_chars.update(extra_chars)
+    rl.unload_font(old_font)
+    return font
 
   @property
   def width(self):
@@ -694,31 +727,58 @@ class GuiApplication(GuiApplicationExt):
   def _load_fonts(self):
     base_chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS)
     unifont_chars = set(base_chars)
+    language_chars: dict[str, set[str]] = {}
     for language, code in multilang.languages.items():
       unifont_chars.update(language)
-      if code not in FONT_FALLBACK_LANGUAGES:
-        base_chars.update(TRANSLATIONS_DIR.joinpath(f"app_{code}.po").read_text(encoding="utf-8"))
+      po_chars = set(TRANSLATIONS_DIR.joinpath(f"app_{code}.po").read_text(encoding="utf-8"))
+      if code in FONT_FALLBACK_LANGUAGES:
+        language_chars[code] = base_chars | po_chars
+      else:
+        base_chars.update(po_chars)
 
-    self._font_chars = base_chars
+    active_chars = language_chars.get(multilang.language, base_chars)
+    self._font_chars = set(active_chars)
+    self._font_chars_by_weight = {}
+    self._font_source_paths = {}
     for font_weight_file in FontWeight:
       with as_file(FONT_DIR) as fspath:
         unifont = font_weight_file == FontWeight.UNIFONT
-        codepoints = sorted(map(ord, unifont_chars if unifont else base_chars))
-        font = rl.load_font_ex((fspath / font_weight_file).as_posix(), 16 if unifont else 200,
+        opfont_name = OPFONT_FILES.get(font_weight_file.value) if multilang.requires_font_fallback() else None
+        font_path = fspath / (opfont_name or font_weight_file.value)
+        glyph_chars = unifont_chars if unifont else (active_chars if opfont_name else base_chars)
+        codepoints = sorted(map(ord, glyph_chars))
+        font_size = 48 if opfont_name else (16 if unifont else 200)
+        font = rl.load_font_ex(font_path.as_posix(), font_size,
                                codepoints, len(codepoints))
         if font_weight_file != FontWeight.UNIFONT:
           rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
         self._fonts[font_weight_file] = font
-    if multilang.requires_font_fallback():
-      self.fallback_font()
+        if opfont_name:
+          self._font_chars_by_weight[font_weight_file] = set(glyph_chars)
+          self._font_source_paths[font_weight_file] = Path(opfont_name)
+
+  def on_language_changed(self, lang_code: str):
+    """Reload language-specific font atlases while preserving cached widget references."""
+    old_weight_by_texture = {font.texture.id: weight for weight, font in self._fonts.items()}
+    old_fonts = list(self._fonts.values())
+    self._fonts = {}
+    self._font_remap.update(old_weight_by_texture)
+    self._load_fonts()
+
+    for font in old_fonts:
+      rl.unload_font(font)
+
+    from openpilot.system.ui.lib import text_measure, wrap_text
+    text_measure._cache.clear()
+    wrap_text._cache.clear()
 
   def _patch_text_functions(self):
     # Wrap raylib text APIs to apply a global text size scale so our px sizes match Qt
     orig_draw_text_ex = vars(rl).setdefault("_orig_draw_text_ex", rl.draw_text_ex)
 
     def _draw_text_ex_scaled(font, text, position, font_size, spacing, tint):
-      font = font_fallback(font)
-      return orig_draw_text_ex(font, text, position, font_size * FONT_SCALE, spacing, tint)
+      font = font_fallback(font, text)
+      return orig_draw_text_ex(font, text, position, font_size * get_font_scale(), spacing, tint)
 
     vars(rl).update(draw_text_ex=_draw_text_ex_scaled)
 

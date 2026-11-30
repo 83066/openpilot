@@ -4,7 +4,7 @@ import raylib_nb as rl
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
-from openpilot.system.ui.lib.application import gui_app, FontWeight, FONT_SCALE
+from openpilot.system.ui.lib.application import gui_app, FontWeight, get_font_scale
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.scroll_panel import GuiScrollPanel
 from openpilot.system.ui.lib.wrap_text import wrap_text
@@ -197,9 +197,9 @@ class HtmlRenderer(Widget):
         wrapped_lines = wrap_text(font, element.content, element.font_size, int(content_width))
 
         for line in wrapped_lines:
-          # Use FONT_SCALE from wrapped raylib text functions to match what is drawn
-          if current_y < rect.y - element.font_size * FONT_SCALE:
-            current_y += element.font_size * FONT_SCALE * element.line_height
+          # Use the same dynamic font scale as wrapped raylib text functions.
+          if current_y < rect.y - element.font_size * get_font_scale():
+            current_y += element.font_size * get_font_scale() * element.line_height
             continue
 
           if current_y > rect.y + rect.height:
@@ -213,7 +213,7 @@ class HtmlRenderer(Widget):
 
           rl.draw_text_ex(font, line, rl.Vector2(text_x + padding, current_y), element.font_size, 0, self._text_color)
 
-          current_y += element.font_size * FONT_SCALE * element.line_height
+          current_y += element.font_size * get_font_scale() * element.line_height
 
       # Apply bottom margin
       current_y += element.margin_bottom
@@ -240,7 +240,7 @@ class HtmlRenderer(Widget):
         wrapped_lines = wrap_text(font, element.content, element.font_size, int(usable_width))
 
         for _ in wrapped_lines:
-          total_height += element.font_size * FONT_SCALE * element.line_height
+          total_height += element.font_size * get_font_scale() * element.line_height
 
       total_height += element.margin_bottom
 

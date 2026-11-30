@@ -16,7 +16,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.lib.api_helpers import get_token
 from openpilot.selfdrive.ui.ui_state import ui_state, device
 from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
-from openpilot.system.ui.lib.application import gui_app, FontWeight, FONT_SCALE
+from openpilot.system.ui.lib.application import gui_app, FontWeight, get_font_scale
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
@@ -84,11 +84,11 @@ class TripsLayout(Widget):
 
     # Title
     title_font = gui_app.font(FontWeight.BOLD)
-    rl.draw_text_ex(title_font, title, rl.Vector2(x + 60, y + 30), 50 * FONT_SCALE, 0, rl.Color(200, 200, 200, 255))
+    rl.draw_text_ex(title_font, title, rl.Vector2(x + 60, y + 30), 50 * get_font_scale(), 0, rl.Color(200, 200, 200, 255))
 
     # Internal content area
     # Center the content block (Icon + Value + Unit) vertically
-    content_y = y + (height / 2) - (140 * FONT_SCALE)
+    content_y = y + (height / 2) - (140 * get_font_scale())
     col_width = width / 3
 
     # Values
@@ -96,8 +96,8 @@ class TripsLayout(Widget):
     unit_font = gui_app.font(FontWeight.NORMAL)
     number_base_size = 92
     unit_base_size = 55
-    number_size = number_base_size * FONT_SCALE
-    unit_size = unit_base_size * FONT_SCALE
+    number_size = number_base_size * get_font_scale()
+    unit_size = unit_base_size * get_font_scale()
     color_unit = rl.Color(160, 160, 160, 255)
 
     routes = int(data.get("routes", 0))
@@ -118,11 +118,11 @@ class TripsLayout(Widget):
 
       # Value
       val_size = measure_text_cached(number_font, value, number_base_size)
-      rl.draw_text_ex(number_font, value, rl.Vector2(center_x - val_size.x / 1.65, content_y + 145 * FONT_SCALE), number_size, 0, rl.WHITE)
+      rl.draw_text_ex(number_font, value, rl.Vector2(center_x - val_size.x / 1.65, content_y + 145 * get_font_scale()), number_size, 0, rl.WHITE)
 
       # Unit
       unit_size_vec = measure_text_cached(unit_font, unit, unit_base_size)
-      rl.draw_text_ex(unit_font, unit, rl.Vector2(center_x - unit_size_vec.x / 1.65, content_y + 255 * FONT_SCALE), unit_size, 0, color_unit)
+      rl.draw_text_ex(unit_font, unit, rl.Vector2(center_x - unit_size_vec.x / 1.65, content_y + 255 * get_font_scale()), unit_size, 0, color_unit)
 
     draw_col(0, self._icon_drives, str(routes), tr("Drives"))
     draw_col(1, self._icon_distance, distance_str, dist_unit)

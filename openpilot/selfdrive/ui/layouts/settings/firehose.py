@@ -1,6 +1,6 @@
 import raylib_nb as rl
 
-from openpilot.system.ui.lib.application import gui_app, FontWeight, FONT_SCALE
+from openpilot.system.ui.lib.application import gui_app, FontWeight, get_font_scale
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.lib.scroll_panel import GuiScrollPanel
@@ -92,5 +92,5 @@ class FirehoseLayout(FirehoseLayoutBase):
     wrapped = wrap_text(font, text, font_size, width)
     for line in wrapped:
       rl.draw_text_ex(font, line, rl.Vector2(x, y), font_size, 0, color)
-      y += font_size * FONT_SCALE
+      y += font_size * get_font_scale()
     return round(y)

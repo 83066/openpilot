@@ -30,9 +30,11 @@ def observation(distance=80.0, light=1, now_s=1.0, *, available=True, bus=2,
 
 
 def update(controller, now_s, obs, *, v_ego=10.0,
-           brake=False, gas=False, blinker=False, enabled=True, long_active=True,
+           brake=False, gas=False, blinker=False, enabled=True, long_active=None,
            model_distance=None, model_candidate=False):
   del model_distance, model_candidate
+  if long_active is None:
+    long_active = not gas
   return controller.update(
     obs, int(now_s * 1e9), v_ego=v_ego, a_ego=0.0,
     enabled=enabled, long_active=long_active,
@@ -1015,13 +1017,22 @@ def test_route63_style_can_fusion_does_not_hold_ten_meters_early():
 
 def test_driver_gas_only_suppresses_control_while_overriding():
   c = controller()
-  update(c, 1.0, observation(40.0, 1, 1.0), v_ego=5.0, gas=True)
-  cooldown = update(c, 1.5, observation(37.5, 1, 1.5), v_ego=5.0)
-  assert cooldown.phase == TrafficControlPhase.bypass
-  assert not cooldown.apply_constraint
-  resumed = [update(c, t, observation(40.0 - 5.0 * (t - 1.0), 1, t), v_ego=5.0) for t in (2.0, 2.5, 3.0, 3.5)]
-  assert resumed[-1].phase != TrafficControlPhase.bypass
-  assert resumed[-1].apply_constraint
+  _, red = establish_red(c, distance=40.0, speed=5.0)
+  assert red.apply_constraint
+  for t, distance in ((2.0, 35.0), (2.5, 32.5)):
+    override = update(c, t, observation(distance, 1, t), v_ego=5.0, gas=True, long_active=False)
+    assert override.phase == TrafficControlPhase.off
+    assert not override.apply_constraint
+
+  released = update(c, 2.55, observation(32.5, 1, 2.5), v_ego=5.0, long_active=False)
+  assert released.phase == TrafficControlPhase.off
+  assert not released.apply_constraint
+  first = update(c, 3.0, observation(30.0, 1, 3.0), v_ego=5.0)
+  assert first.phase == TrafficControlPhase.redCandidate
+  assert not first.apply_constraint
+  second = update(c, 3.5, observation(27.5, 1, 3.5), v_ego=5.0)
+  assert second.phase in (TrafficControlPhase.approachRed, TrafficControlPhase.braking)
+  assert second.apply_constraint
 
 
 def test_speed_limit_bypass_ends_once_below_the_limit():
@@ -1151,12 +1162,18 @@ def test_flashing_green_latch_clears_after_passed_before_new_red():
 
 def test_driver_gas_temporarily_suppresses_control_and_disabled_longitudinal_resets():
   c = controller()
-  establish_red(c)
-  override = update(c, 2.0, observation(70, 1, 2.0), gas=True)
-  assert override.driver_override_active
+  _, red = establish_red(c)
+  assert red.apply_constraint
+  override = update(c, 2.0, observation(70, 1, 2.0), gas=True, long_active=False)
+  assert override.phase == TrafficControlPhase.off
   assert not override.apply_constraint
-  reset = update(c, 20.0, observation(60, 1, 20.0), enabled=False)
+  update(c, 2.05, observation(70, 1, 2.0), long_active=False)
+  _, resumed = establish_red(c, distance=65.0, start=2.5)
+  assert resumed.apply_constraint
+  reset = update(c, 3.05, observation(60, 1, 3.0), long_active=False)
   assert reset.phase == TrafficControlPhase.off
+  assert not reset.apply_constraint
+  assert reset.stop_session_id == 0
 
 
 def _flash_then_roll_through(c, *, v=10.0, start=1.0, distance=80.0):

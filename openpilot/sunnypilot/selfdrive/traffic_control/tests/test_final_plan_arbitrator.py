@@ -5,7 +5,7 @@ import pytest
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
-from openpilot.sunnypilot.selfdrive.traffic_control.controller import TrafficControlPhase
+from openpilot.sunnypilot.selfdrive.traffic_control.controller import TrafficControlConfig, TrafficControlMode, TrafficControlPhase
 from openpilot.sunnypilot.selfdrive.traffic_control.final_plan_arbitrator import (
   FinalPlanArbitrator,
   MOVING_GREEN_SPEED,
@@ -18,7 +18,9 @@ from openpilot.sunnypilot.selfdrive.traffic_control.final_plan_arbitrator import
   TrafficStartBlockReason,
   create_final_plan_arbitrator,
 )
+from openpilot.sunnypilot.selfdrive.traffic_control.radar_state import TrafficRadarSource
 from openpilot.sunnypilot.selfdrive.traffic_control.stop_profile import StopProfileGenerator
+from openpilot.sunnypilot.selfdrive.traffic_control.tests.test_radar_state import red_light_sm
 
 
 NOW_NS = 1_000_000_000
@@ -745,13 +747,22 @@ def test_driver_override_clears_hold_even_when_the_motion_sample_is_non_finite()
     allowed=True, event_id=226, session_id=226, distance=0.0, v_ego=0.0,
   )
   arbitrator.apply(base_plan(a_target=0.0), hold, NOW_NS)
+  assert arbitrator._hold_latched
 
-  hold["trafficRadarState"].phase = int(TrafficControlPhase.bypass)
-  hold["trafficRadarState"].targetPresent = False
-  hold["trafficRadarState"].stopControlAllowed = False
-  hold["carState"].aEgo = float("nan")
-  hold["carState"].gasPressed = True
-  hold["trafficRadarState"].publishMonoTime = NOW_NS + 50_000_000
+  radar_sm = red_light_sm()
+  car_state, car_control = hold["carState"], hold["carControl"]
+  radar_sm.messages.update(carState=car_state, carControl=car_control)
+  radar_sm["carStateSP"].teslaTrafficControl.frameMonoTime = NOW_NS
+  radar_sm["carStateSP"].teslaTrafficControl.distance = 5.0
+  source = TrafficRadarSource(TrafficControlConfig(mode=TrafficControlMode.stopGo))
+  car_state.leftBlinker = car_state.rightBlinker = False
+  car_state.aEgo = float("nan")
+  car_state.gasPressed = True
+  car_control.longActive = False
+  traffic = source.update(radar_sm, NOW_NS + 50_000_000).trafficRadarState
+  assert traffic.phase == TrafficControlPhase.off
+  assert not traffic.targetPresent
+  hold.values["trafficRadarState"] = traffic
   override = base_plan(a_target=0.8)
   original = plan_output(override)
   arbitrator.apply(override, hold, NOW_NS + 50_000_000)
@@ -759,12 +770,15 @@ def test_driver_override_clears_hold_even_when_the_motion_sample_is_non_finite()
   assert plan_output(override) == original
   assert not arbitrator._hold_latched
 
-  hold["carState"].aEgo = 0.0
-  hold["carState"].gasPressed = False
-  hold["trafficRadarState"].publishMonoTime = NOW_NS + 100_000_000
+  car_state.aEgo = 0.0
+  car_state.gasPressed = False
+  hold.values["trafficRadarState"] = source.update(radar_sm, NOW_NS + 100_000_000).trafficRadarState
+  arbitrator.apply(base_plan(a_target=0.8), hold, NOW_NS + 100_000_000)
+
+  car_control.longActive = True
   recovered = base_plan(a_target=0.8)
   original = plan_output(recovered)
-  arbitrator.apply(recovered, hold, NOW_NS + 100_000_000)
+  arbitrator.apply(recovered, hold, NOW_NS + 150_000_000)
 
   assert plan_output(recovered) == original
   assert arbitrator.diagnostics.action == TrafficPlanAction.none

@@ -45,9 +45,9 @@ class ReplaySubMaster:
       # The retained routes were recorded while disengaged. Replay forces the
       # agreed closed-course control gates so it exercises detection only; all
       # Tesla CAN, ego motion, model and real-lead observations remain recorded.
-      'carState': ns(vEgo=v_ego, aEgo=a_ego, gasPressed=False, brakePressed=brake),
-      'carControl': ns(enabled=True, longActive=True,
-                       leftBlinker=left_blinker, rightBlinker=right_blinker),
+      'carState': ns(vEgo=v_ego, aEgo=a_ego, gasPressed=False, brakePressed=brake,
+                     leftBlinker=left_blinker, rightBlinker=right_blinker),
+      'carControl': ns(enabled=True, longActive=True),
       'modelV2': ns(
         position=ns(x=[model_distance] * 33),
         velocity=ns(x=[model_terminal_speed] * 33),

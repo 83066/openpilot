@@ -41,8 +41,8 @@ def red_light_sm():
   )
   messages = {
     "carStateSP": ns(teslaTrafficControl=traffic),
-    "carState": ns(vEgo=10.0, aEgo=0.0, gasPressed=False, brakePressed=False),
-    "carControl": ns(enabled=True, longActive=True, leftBlinker=False, rightBlinker=False),
+    "carState": ns(vEgo=10.0, aEgo=0.0, gasPressed=False, brakePressed=False, leftBlinker=False, rightBlinker=False),
+    "carControl": ns(enabled=True, longActive=True),
     "radarState": ns(leadOne=ns(present=False, dRel=0.0), leadTwo=ns(present=False, dRel=0.0)),
     "modelV2": ns(position=ns(x=[74.0] * 33), velocity=ns(x=[0.0] * 33)),
     "modelDataV2SP": ns(laneTurnDirection=0),

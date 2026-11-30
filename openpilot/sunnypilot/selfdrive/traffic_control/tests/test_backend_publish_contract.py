@@ -68,6 +68,7 @@ def planner(request):
   # Skipping __init__ avoids opening Params or constructing an acados solver.
   result = object.__new__(provider)
   result.CP = ns(longitudinalActuatorDelay=0.2)
+  result.accel_boost = ns(total_boost=0.0)
   result.mpc = ns(solve_time=0.001, source=log.LongitudinalPlan.LongitudinalPlanSource.cruise)
   result.v_desired_trajectory = np.full(17, 8.0)
   result.a_desired_trajectory = np.full(17, 0.5)
@@ -88,8 +89,9 @@ def planner(request):
     speed_limit=0.0, speed_limit_last=0.0, speed_limit_final=0.0, speed_limit_final_last=0.0,
     speed_limit_valid=False, speed_limit_last_valid=False, speed_limit_offset=0.0, distance=0.0, source=0,
   )
+  result.tesla_resolver = None
   result.sla = ns(state=0, is_enabled=False, is_active=False, output_v_target=8.0, output_a_target=0.5)
-  result.e2e_alerts_helper = ns(green_light_alert=False, lead_depart_alert=False)
+  result.e2e_alerts_helper = ns(green_light_alert=False, lead_depart_alert=False, update=lambda sm, events_sp: None)
   if request.param.id == BackendId.TN_NO_DEC:
     result.accel_controller = ns(is_enabled=True, is_active=False, profile=0, state=0)
   elif request.param.id == BackendId.EXPERIMENTAL:

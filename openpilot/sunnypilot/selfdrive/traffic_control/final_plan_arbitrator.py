@@ -149,6 +149,7 @@ class FinalPlanArbitrator:
     self._hold_latched_should_stop = False
     self._armed_stop_session_id = 0
     self._rejected_stop_session_id = 0
+    self._rejected_yellow = False
     self._traffic_service_gap = False
     self.diagnostics = TrafficPlanDiagnostics()
 
@@ -175,6 +176,7 @@ class FinalPlanArbitrator:
     self._hold_latched_should_stop = False
     self._armed_stop_session_id = 0
     self._rejected_stop_session_id = 0
+    self._rejected_yellow = False
     self._profile.reset()
 
   @staticmethod
@@ -812,6 +814,11 @@ class FinalPlanArbitrator:
         self._armed_stop_session_id = 0
       if self._rejected_stop_session_id not in (0, session_id):
         self._rejected_stop_session_id = 0
+      if (self._rejected_stop_session_id == session_id and self._rejected_yellow
+          and int(traffic.lightState) == 1 and traffic.stopControlAllowed
+          and int(traffic.phase) in (TrafficControlPhase.approachRed, TrafficControlPhase.braking)):
+        self._rejected_stop_session_id = 0
+        self._rejected_yellow = False
       decision_pending = session_id not in (self._armed_stop_session_id, self._rejected_stop_session_id)
       if decision_pending:
         phase = TrafficControlPhase(int(traffic.phase))
@@ -827,10 +834,9 @@ class FinalPlanArbitrator:
           if feasible and traffic.stopControlAllowed:
             self._armed_stop_session_id = session_id
           elif not feasible:
-            # Make the ownership decision once. An initially impossible or
-            # uncomfortable yellow event cannot become a surprise terminal
-            # catch only because the base planner slowed the vehicle later.
+            # A confirmed red has a different braking envelope than yellow.
             self._rejected_stop_session_id = session_id
+            self._rejected_yellow = phase == TrafficControlPhase.yellowStop
     elif traffic is None or int(traffic.stopSessionId) != self._armed_stop_session_id:
       # Preserve an ownership decision across a transient target/phase/
       # confidence gap only while the publisher still proves the same stop

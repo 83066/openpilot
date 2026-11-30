@@ -587,7 +587,7 @@ def test_route08_initially_impossible_stop_cannot_rearm_as_terminal_catch_at_zer
   assert not arbitrator.diagnostics.terminal_catch_active
 
 
-def test_route11_marginal_yellow_uses_comfort_envelope_and_stays_rejected_after_red():
+def test_infeasible_red_after_rejected_yellow_remains_rejected():
   arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.2))
   yellow = fake_sm(
     phase=TrafficControlPhase.yellowStop, light_state=3, target=True,
@@ -852,7 +852,10 @@ def test_decided_stop_sessions_do_not_recompute_stop_ownership_envelopes(monkeyp
   yellow["trafficRadarState"].distanceToStopPoint = 15.0
   yellow["trafficRadarState"].publishMonoTime = NOW_NS + 50_000_000
   rejected.apply(base_plan(a_target=-1.0), yellow, NOW_NS + 50_000_000)
-  assert calls == calls_after_reject
+  assert calls > calls_after_reject
+  calls_after_red = calls
+  rejected.apply(base_plan(a_target=-1.0), yellow, NOW_NS + 100_000_000)
+  assert calls == calls_after_red
 
 
 def test_traffic_service_loss_prevents_reused_session_id_from_inheriting_stop_ownership():

@@ -10,7 +10,7 @@ from openpilot.cereal import log
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import DeveloperUiState
-from openpilot.system.ui.lib.application import gui_app, FontWeight, FONT_SCALE
+from openpilot.system.ui.lib.application import gui_app, FontWeight, get_font_scale
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
@@ -117,7 +117,7 @@ class CircularAlertsRenderer:
     bottom_y = (alert_rect.y + alert_rect.height) - (alert_rect.height / 7)
 
     # Draw lines upwards from bottom
-    current_y = bottom_y - (len(lines) * text_size * FONT_SCALE)
+    current_y = bottom_y - (len(lines) * text_size * get_font_scale())
 
     if self._e2e_alert_display_timer == 0 and ui_state.standstill_timer and self._is_standstill:
       # Standstill Timer Text
@@ -137,4 +137,4 @@ class CircularAlertsRenderer:
         measure = measure_text_cached(font, line, text_size, spacing)
         line_x = center.x - measure.x / 2
         rl.draw_text_ex(font, line, rl.Vector2(line_x, current_y), text_size, spacing, txt_color)
-        current_y += text_size * FONT_SCALE
+        current_y += text_size * get_font_scale()

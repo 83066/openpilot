@@ -616,6 +616,64 @@ def test_infeasible_red_after_rejected_yellow_remains_rejected():
   assert arbitrator.diagnostics.action == TrafficPlanAction.none
 
 
+@pytest.mark.parametrize(("red_distance", "red_accel", "personality", "arms"), [
+  (24.6, 0.0, log.LongitudinalPersonality.aggressive, False),
+  (26.0, -0.2, log.LongitudinalPersonality.aggressive, True),
+  (26.0, 0.0, log.LongitudinalPersonality.relaxed, False),
+])
+def test_red_after_rejected_yellow_requires_margin_and_executable_stop(red_distance, red_accel, personality, arms):
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.2))
+  sm = fake_sm(
+    phase=TrafficControlPhase.yellowStop, light_state=3, target=True, allowed=True,
+    session_id=212, distance=red_distance + 4.0, v_ego=8.0, personality=personality,
+  )
+  yellow = base_plan()
+  original = plan_output(yellow)
+  arbitrator.apply(yellow, sm, NOW_NS)
+  assert plan_output(yellow) == original
+  assert arbitrator._rejected_stop_session_id == 212
+
+  # At 8 m/s with no decel, the hard and aggressive envelopes need about
+  # 22.65 m and 24.43 m respectively. The 2.2 m margin rules out 24.6 m.
+  # The relaxed envelope needs over 33 m even before adding the margin.
+  traffic = sm["trafficRadarState"]
+  traffic.phase = int(TrafficControlPhase.braking)
+  traffic.lightState = 1
+  traffic.distanceToStopPoint = red_distance
+  traffic.publishMonoTime = NOW_NS + 500_000_000
+  sm["carState"].aEgo = red_accel
+  red = base_plan()
+  arbitrator.apply(red, sm, traffic.publishMonoTime)
+  if arms:
+    assert arbitrator._armed_stop_session_id == 212
+    assert arbitrator.diagnostics.action == TrafficPlanAction.stop
+    assert red.aTarget < 0.0
+  else:
+    assert arbitrator._rejected_stop_session_id == 212
+    assert arbitrator.diagnostics.action == TrafficPlanAction.none
+    assert plan_output(red) == original
+
+
+def test_driver_pass_clears_latched_hold_even_if_planner_missed_gas():
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.2))
+  hold = fake_sm(
+    phase=TrafficControlPhase.hold, light_state=1, target=True, allowed=True,
+    session_id=212, distance=0.0, v_ego=0.0,
+  )
+  arbitrator.apply(base_plan(), hold, NOW_NS)
+  assert arbitrator.diagnostics.action == TrafficPlanAction.hold
+
+  # The traffic producer saw the brief pedal press; the planner only sees
+  # the latched pass after longitudinal control becomes active again.
+  driver_pass = fake_sm(phase=TrafficControlPhase.driverPass, light_state=1, v_ego=0.0)
+  plan = base_plan()
+  original = plan_output(plan)
+  arbitrator.apply(plan, driver_pass, NOW_NS + 50_000_000)
+  assert arbitrator.diagnostics.phase == TrafficControlPhase.driverPass
+  assert arbitrator.diagnostics.action == TrafficPlanAction.none
+  assert plan_output(plan) == original
+
+
 @pytest.mark.parametrize(("field", "value"), [
   ("vEgo", float("nan")),
   ("aEgo", float("nan")),

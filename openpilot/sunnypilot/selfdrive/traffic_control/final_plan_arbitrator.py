@@ -150,6 +150,7 @@ class FinalPlanArbitrator:
     self._armed_stop_session_id = 0
     self._rejected_stop_session_id = 0
     self._rejected_yellow = False
+    self._red_reassess_session_id = 0
     self._traffic_service_gap = False
     self.diagnostics = TrafficPlanDiagnostics()
 
@@ -177,6 +178,7 @@ class FinalPlanArbitrator:
     self._armed_stop_session_id = 0
     self._rejected_stop_session_id = 0
     self._rejected_yellow = False
+    self._red_reassess_session_id = 0
     self._profile.reset()
 
   @staticmethod
@@ -353,28 +355,35 @@ class FinalPlanArbitrator:
     # reaches its nominal boundary.
     return float(np.clip(braking_distance + 26.0, 20.0, 200.0))
 
-  def _traffic_stop_feasible(self, sm, remaining_distance: float, phase: TrafficControlPhase) -> bool:
+  def _traffic_stop_feasible(self, sm, remaining_distance: float, phase: TrafficControlPhase,
+                             *, red_reassess: bool = False) -> bool:
     raw_v_ego = float(sm["carState"].vEgo)
     a_ego = float(sm["carState"].aEgo)
     if not all(math.isfinite(value) for value in (raw_v_ego, a_ego, remaining_distance)):
       return False
     v_ego = max(0.0, raw_v_ego)
-    if phase in (TrafficControlPhase.yellowStop, TrafficControlPhase.flashingGreenStop):
+    yellow_admission = phase in (TrafficControlPhase.yellowStop, TrafficControlPhase.flashingGreenStop)
+    if yellow_admission:
       # Yellow and flashing GREEN are advance warnings: STOP must fit the
       # comfortable envelope. Aggressive admission is capped at Standard so
       # a late warning cannot introduce a harsh stop.
       style = self._base_stop_style(sm, yellow_admission=True)
       max_brake = style.comfort_brake
       jerk_limit = style.jerk_limit * self._speed_jerk_scale(v_ego)
-      uncertainty_margin = float(np.clip(
-        YELLOW_MARGIN_BASE + YELLOW_MARGIN_TIME * v_ego,
-        YELLOW_MARGIN_MIN,
-        YELLOW_MARGIN_MAX,
-      ))
     else:
       max_brake = MAX_TRAFFIC_STOP_BRAKE
       jerk_limit = 1.1
-      uncertainty_margin = 0.0
+      if red_reassess:
+        # The selected driving style can brake or ramp more slowly than the hard envelope.
+        style = self._traffic_stop_style(sm, remaining_distance=remaining_distance, terminal=False)
+        max_brake = style.comfort_brake
+        jerk_limit = min(jerk_limit, style.jerk_limit)
+    # Keep the yellow distance margin when reassessing a rejected yellow as red.
+    uncertainty_margin = float(np.clip(
+      YELLOW_MARGIN_BASE + YELLOW_MARGIN_TIME * v_ego,
+      YELLOW_MARGIN_MIN,
+      YELLOW_MARGIN_MAX,
+    )) if yellow_admission or red_reassess else 0.0
     required_distance = StopProfileGenerator.required_stop_distance(
       v_ego=v_ego, a_ego=a_ego,
       actuator_delay=self._actuator_delay + TERMINAL_LOOKAHEAD_S,
@@ -762,7 +771,7 @@ class FinalPlanArbitrator:
       return
 
     event_passed = bool(
-      traffic is not None and int(traffic.phase) == int(TrafficControlPhase.passed)
+      traffic is not None and int(traffic.phase) in (TrafficControlPhase.passed, TrafficControlPhase.driverPass)
     )
     if event_passed:
       self._reset_control_state()
@@ -819,6 +828,7 @@ class FinalPlanArbitrator:
           and int(traffic.phase) in (TrafficControlPhase.approachRed, TrafficControlPhase.braking)):
         self._rejected_stop_session_id = 0
         self._rejected_yellow = False
+        self._red_reassess_session_id = session_id
       decision_pending = session_id not in (self._armed_stop_session_id, self._rejected_stop_session_id)
       if decision_pending:
         phase = TrafficControlPhase(int(traffic.phase))
@@ -830,7 +840,8 @@ class FinalPlanArbitrator:
           )
         )
         if inside_horizon:
-          feasible = self._traffic_stop_feasible(sm, remaining_distance, phase)
+          feasible = self._traffic_stop_feasible(sm, remaining_distance, phase,
+                                                 red_reassess=self._red_reassess_session_id == session_id)
           if feasible and traffic.stopControlAllowed:
             self._armed_stop_session_id = session_id
           elif not feasible:

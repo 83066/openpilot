@@ -64,6 +64,8 @@ class TrafficControlConfig:
   flashing_green_stop: bool = True
   # Gas with a turn signal this close to the light dismisses that light (turns).
   driver_pass_max_distance: float = 60.0
+  # Above this speed gas + turn signal is a lane change, not a turn: never dismiss the light.
+  driver_pass_max_speed: float = 8.0
 
 
 @dataclass(frozen=True)
@@ -552,12 +554,19 @@ class TeslaTrafficControlController:
     del stop_direction_unknown
     self.direction_unknown = False
     self.stop_direction_unknown = False
+    raw_frame = (observation.available and observation.frame_mono_time > 0
+                 and observation.source_bus == 2 and observation.dlc >= 6)
+    light_frame = raw_frame and observation.control_type == 3 and observation.light_state in (0, 1, 2, 3, 4)
     if gas_pressed:
       driver_pass = bool(
         self.phase == TrafficControlPhase.driverPass
-        or (turn_signal_active and observation.available and observation.light_state in (1, 3)
-            and 0.0 <= observation.distance <= self.config.driver_pass_max_distance)
+        or (turn_signal_active and light_frame and observation.light_state in (1, 3)
+            and 0.0 <= observation.distance <= self.config.driver_pass_max_distance
+            and v_ego <= self.config.driver_pass_max_speed)
       )
+      if driver_pass and self.phase != TrafficControlPhase.driverPass:
+        self.last_raw_distance = observation.distance
+        self.last_distance_ego_station = self.ego_station
       self.phase = TrafficControlPhase.driverPass if driver_pass else TrafficControlPhase.bypass
       self.stop_session_id = 0
       self.flash_latched = self.flash_latched and not driver_pass
@@ -596,21 +605,15 @@ class TeslaTrafficControlController:
       self.raw_stale_since_ns = None
     elif self.raw_stale_since_ns is None:
       self.raw_stale_since_ns = self.last_real_frame_ns if self.last_real_frame_ns > 0 else now_ns
-    if not enabled or (self.config.mode in (TrafficControlMode.stopOnly, TrafficControlMode.stopGo) and not long_active):
+    # carControl.longActive can recover a frame after gas is released.
+    driver_pass_override = self.driver_override_active and self.phase == TrafficControlPhase.driverPass
+    if not enabled or (self.config.mode in (TrafficControlMode.stopOnly, TrafficControlMode.stopGo)
+                       and not long_active and not driver_pass_override):
       self.reset()
       return self._decision()
-    new_frame = bool(observation.available and observation.frame_mono_time > 0 and
-                     observation.frame_mono_time != self.last_real_frame_ns and
-                     observation.source_bus == 2 and observation.dlc >= 6 and
-                     observation.control_type == 3 and observation.light_state in (0, 1, 2, 3, 4))
-    if not new_frame:
-      unsupported_raw_frame = bool(
-        observation.available and observation.frame_mono_time > 0
-        and observation.frame_mono_time != self.last_real_frame_ns
-        and observation.source_bus == 2 and observation.dlc >= 6
-        and (observation.control_type != 3 or observation.light_state not in (0, 1, 2, 3, 4))
-      )
-      if unsupported_raw_frame:
+    new_raw_frame = raw_frame and observation.frame_mono_time != self.last_real_frame_ns
+    if not (new_raw_frame and light_frame):
+      if new_raw_frame:
         # A fresh tuple with unsupported semantics is evidence loss, not a CAN
         # transport dropout and never valid geometry for an owned moving STOP.
         self._clear_pending_replacement()

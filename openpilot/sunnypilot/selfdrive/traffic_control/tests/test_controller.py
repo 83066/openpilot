@@ -1223,7 +1223,8 @@ def _red_gas_release(c, *, distance, blinker, v=5.0):
   establish_red(c, distance=d, speed=v, start=t)
   t, d = 2.0, d - 2 * v * 0.5
   for _ in range(3):
-    update(c, t, observation(d, 1, t), v_ego=v, gas=True, blinker=blinker)
+    # Device: gas raises gasPressedOverride, so carControl.longActive is False.
+    update(c, t, observation(d, 1, t), v_ego=v, gas=True, blinker=blinker, long_active=False)
     t += 0.5
     d -= v * 0.5
   decisions = []
@@ -1248,6 +1249,13 @@ def test_gas_without_turn_signal_still_restops_current_light():
   assert decisions[-1].apply_constraint
 
 
+def test_gas_with_turn_signal_at_lane_change_speed_is_temporary():
+  c = controller()
+  decisions, _ = _red_gas_release(c, distance=60.0, blinker=True, v=12.0)
+  assert all(d.phase != TrafficControlPhase.driverPass for d in decisions)
+  assert decisions[-1].apply_constraint
+
+
 def test_gas_with_turn_signal_far_from_line_is_temporary():
   c = controller()
   decisions, _ = _red_gas_release(c, distance=120.0, blinker=True)
@@ -1258,7 +1266,7 @@ def test_gas_with_turn_signal_far_from_line_is_temporary():
 def test_driver_pass_survives_light_leaving_view_before_line():
   c = controller()
   establish_red(c, distance=30.0, speed=3.0)
-  update(c, 2.0, observation(27.0, 1, 2.0), v_ego=3.0, gas=True, blinker=True)
+  update(c, 2.0, observation(27.0, 1, 2.0), v_ego=3.0, gas=True, blinker=True, long_active=False)
   t = 2.5
   for _ in range(4):  # Light out of view while still ~20 m before it.
     decision = update(c, t, observation(255.0, 0, t), v_ego=1.0)
@@ -1267,6 +1275,38 @@ def test_driver_pass_survives_light_leaving_view_before_line():
   for _ in range(4):
     decision = update(c, t, observation(22.0, 1, t), v_ego=0.0)
     t += 0.5
+  assert decision.phase == TrafficControlPhase.driverPass
+  assert not decision.apply_constraint
+
+
+def test_driver_pass_survives_gas_release_before_long_active_recovers():
+  c = controller()
+  establish_red(c, distance=30.0, speed=3.0)
+  update(c, 2.0, observation(27.0, 1, 2.0), v_ego=3.0, gas=True, blinker=True, long_active=False)
+  trailing_override = update(c, 2.05, observation(27.0, 1, 2.0), v_ego=3.0, long_active=False)
+  assert trailing_override.phase == TrafficControlPhase.driverPass
+  decision = update(c, 2.5, observation(25.5, 1, 2.5), v_ego=3.0)
+  assert decision.phase == TrafficControlPhase.driverPass
+  assert not decision.apply_constraint
+  disengaged = update(c, 2.55, observation(25.5, 1, 2.5), v_ego=3.0, enabled=False, long_active=False)
+  assert disengaged.phase == TrafficControlPhase.off
+
+
+def test_driver_pass_ignores_non_light_observation():
+  c = controller()
+  establish_red(c, distance=30.0, speed=3.0)
+  gas = update(c, 2.0, observation(27.0, 1, 2.0, control_type=1), v_ego=3.0, gas=True, blinker=True, long_active=False)
+  assert gas.phase != TrafficControlPhase.driverPass
+  establish_red(c, distance=25.5, speed=3.0, start=2.5)
+  assert c.phase in c.ACTIVE_PHASES
+
+
+def test_driver_pass_latches_to_the_light_seen_when_gas_is_pressed():
+  c = controller()
+  establish_red(c, distance=8.0, speed=3.0)
+  gas = update(c, 2.0, observation(40.0, 1, 2.0), v_ego=3.0, gas=True, blinker=True, long_active=False)
+  assert gas.phase == TrafficControlPhase.driverPass
+  decision = update(c, 2.5, observation(38.5, 1, 2.5), v_ego=3.0)
   assert decision.phase == TrafficControlPhase.driverPass
   assert not decision.apply_constraint
 
@@ -1301,7 +1341,7 @@ def test_gas_with_turn_signal_on_green_does_not_dismiss_later_red():
   c = controller()
   t, d = 1.0, 50.0
   for _ in range(3):  # Lane change with gas while the light is still green.
-    decision = update(c, t, observation(d, 2, t), v_ego=8.0, gas=True, blinker=True)
+    decision = update(c, t, observation(d, 2, t), v_ego=8.0, gas=True, blinker=True, long_active=False)
     t += 0.5
     d -= 4.0
   assert decision.phase != TrafficControlPhase.driverPass

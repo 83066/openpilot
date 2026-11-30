@@ -1836,3 +1836,9 @@ msgstr "TN 加速风格开关"
 
 msgid "Longitudinal Planner"
 msgstr "纵向规划器"
+
+msgid "Stop on Flashing Green"
+msgstr "绿灯闪烁时停车"
+
+msgid "When on, a confirmed flashing green light is treated like an early yellow and stops the vehicle if it can stop comfortably. When off, flashing green is ignored. Tip: pressing the accelerator with a turn signal on below 29 km/h within 60 m of a red or yellow light skips that light; without a turn signal, the accelerator only overrides while pressed."
+msgstr "开启时，确认的绿灯闪烁视同提前黄灯，能舒适停下时会停车。关闭时忽略绿灯闪烁。提示：车速低于 29 km/h、距红灯或黄灯 60 m 内打转向灯并踩油门，会跳过该灯；不打转向灯时，油门只在踩下期间临时接管。"

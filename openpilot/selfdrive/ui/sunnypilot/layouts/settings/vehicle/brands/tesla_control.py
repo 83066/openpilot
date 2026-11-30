@@ -76,7 +76,7 @@ class TeslaControlSettings:
     )
     self.traffic_flashing_green_stop = toggle_item_sp(
       title=tr(TITLES["TeslaTrafficFlashingGreenStop"]),
-      description=tr("When on, a confirmed flashing green light is treated like an early yellow and stops the vehicle if it can stop comfortably. When off, flashing green is ignored. Tip: pressing the accelerator with a turn signal on within 60 m of a red or yellow light skips that light; without a turn signal, the accelerator only overrides while pressed."),  # noqa: E501
+      description=tr("When on, a confirmed flashing green light is treated like an early yellow and stops the vehicle if it can stop comfortably. When off, flashing green is ignored. Tip: pressing the accelerator with a turn signal on below 29 km/h within 60 m of a red or yellow light skips that light; without a turn signal, the accelerator only overrides while pressed."),  # noqa: E501
       param="TeslaTrafficFlashingGreenStop",
     )
     self.traffic_stop_reference = option_item_sp(

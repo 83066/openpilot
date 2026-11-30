@@ -1209,3 +1209,9 @@ msgstr ""
 
 msgid "Conservative speed-cap backup using 1 Hz CH CAN 0x5D9 in-lane lead distance and relative speed when the vision model misses or significantly overestimates a slower or stopped vehicle ahead. Does not replace model lead detection; automatically yields during lane changes, overtakes, tight curves, or driver pedal input. Requires CH CAN Frames. Off by default."
 msgstr ""
+
+msgid "Stop on Flashing Green"
+msgstr ""
+
+msgid "When on, a confirmed flashing green light is treated like an early yellow and stops the vehicle if it can stop comfortably. When off, flashing green is ignored. Tip: pressing the accelerator with a turn signal on below 29 km/h within 60 m of a red or yellow light skips that light; without a turn signal, the accelerator only overrides while pressed."
+msgstr ""

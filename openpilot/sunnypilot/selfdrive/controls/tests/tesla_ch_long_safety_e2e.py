@@ -121,7 +121,7 @@ class Harness:
 
   def publish(self, lead_dx=None, vx_rel=None, advance_s=1.0, radar_dx=None, v_ego=V_EGO, a_ego=0.0, enabled=True, override=False,
               blinker=False, lane_change=log.LaneChangeState.off, curvature=0.0, overtake_state=0, standstill=False, new_frame=True,
-              advance_ns=None, v_cruise=V_CRUISE):
+              advance_ns=None, v_cruise=V_CRUISE, gas=False, mux4_stamp_ns=None):
     """Advance the fake clock and publish one cycle of every service. lead_dx/vx_rel None: no new mux 4 frame (the last one ages)."""
     self.clock[0] += int(advance_s * 1e9) if advance_ns is None else advance_ns
     now = self.clock[0]
@@ -130,11 +130,14 @@ class Harness:
       self.last_mux4 = now
     state = messaging.new_message('carStateSP', valid=True)
     self.adapter.publish_state(state.carStateSP, now, now)
+    if mux4_stamp_ns is not None:
+      state.carStateSP.teslaLaneGate.carLogMux4MonoTime = mux4_stamp_ns
     msgs = {s: messaging.new_message(s, valid=True) for s in SERVICES if s != 'carStateSP'}
     cs = msgs['carState'].carState
     msgs['carState'].logMonoTime = now
     cs.vEgo, cs.aEgo, cs.vCruise, cs.vCruiseCluster = v_ego, a_ego, v_cruise * 3.6, v_cruise * 3.6
     cs.leftBlinker, cs.standstill = blinker, standstill
+    cs.gasPressed = gas
     msgs['controlsState'].controlsState.longControlState = LongCtrlState.pid
     msgs['selfdriveState'].selfdriveState.enabled = True
     msgs['carControl'].carControl.enabled = enabled
@@ -495,24 +498,30 @@ def test_clock_and_stamp(params):
   check("age: active frame 2.2 s + 1 ns is stale", hh.released(v) and hh.safety.reason == "stale")
 
   # 5b. Codex regression: out-of-order regressed carLogMux4MonoTime must never loosen an active cap.
-  s_oob = safety_mod.TeslaChLongSafety(params=params)
-  s_oob.refresh_params(force=True)
-  class _OobSm(dict):
-    def __init__(self, dx, vx, stamp_ns, now_ns, v_ego=10.0):
-      gate = SimpleNamespace(chEnabled=True, carLogMux4Fresh=True, carLogMux4MonoTime=stamp_ns,
-                             leadTargetDx=dx, leadTargetVxRel=vx, leadTargetVxRelValid=True, autoOvertakeState=0)
-      super().__init__(
-        carState=SimpleNamespace(vEgo=v_ego, standstill=False, leftBlinker=False, rightBlinker=False),
-        carStateSP=SimpleNamespace(teslaLaneGate=gate),
-        modelV2=SimpleNamespace(action=SimpleNamespace(desiredCurvature=0.0), meta=SimpleNamespace(laneChangeState=log.LaneChangeState.off)),
-        radarState=SimpleNamespace(leadOne=SimpleNamespace(present=False, dRel=0.0)),
-      )
-      self.seen = {'carStateSP': True, 'modelV2': True, 'radarState': True}
-      self.valid = {'carStateSP': True, 'modelV2': True, 'radarState': True}
-      self.logMonoTime = {'carState': now_ns}
-  v_stop = s_oob.update(_OobSm(7.0, -10.0, 10_000_000_000, 10_000_000_000, v_ego=10.0), True, False, 25.0)
-  v_regressed = s_oob.update(_OobSm(50.0, -5.0, 9_900_000_000, 10_100_000_000, v_ego=10.0), True, False, 25.0)
-  check("stamp regression: older out-of-order stamp holds cap instead of loosening", v_stop == 0.0 and v_regressed == 0.0)
+  for reason, flags in (
+    ("driver", {"override": True}),
+    ("driver", {"enabled": False}),
+    ("blinker", {"blinker": True}),
+    ("overtake", {"overtake_state": safety_mod.AUTO_OVERTAKE_ACTIVE[0]}),
+    ("lane_change", {"lane_change": LANE_CHANGE_ACTIVE}),
+    ("curve", {"curvature": 2 * safety_mod.MAX_CURVATURE}),
+  ):
+    hh = Harness(params)
+    v_stop = hh.step(lead_dx=7.0, vx_rel=-10.0, v_ego=10.0)
+    older_stamp = hh.last_mux4 - 100_000_000
+    v_regressed = hh.step(lead_dx=50.0, vx_rel=-5.0, v_ego=10.0, advance_s=0.1, mux4_stamp_ns=older_stamp)
+    check(f"stamp regression: holds cap until {reason}", v_stop == 0.0 and v_regressed == 0.0)
+    v = hh.step(lead_dx=7.0, vx_rel=-10.0, v_ego=10.0, advance_s=0.1, mux4_stamp_ns=older_stamp, **flags)
+    check(f"stamp regression: yields to {reason}", hh.released(v) and hh.safety.reason == reason)
+    v = hh.step(v_ego=10.0, advance_s=0.1, mux4_stamp_ns=older_stamp)
+    check(f"stamp regression: stays released on the same old frame after {reason}", hh.released(v) and hh.safety.reason == "stale")
+
+  hh = Harness(params)
+  v = hh.step(lead_dx=25.0, vx_rel=-10.0)
+  check("stamp regression: established a positive cap", hh.safety.active and 5.0 < v < V_CRUISE)
+  hh.publish(advance_s=0.1, mux4_stamp_ns=hh.last_mux4 - 100_000_000)
+  v, _ = hh.planner.update_targets(hh.sm, V_EGO, 0.0, 5.0)
+  check("stamp regression: honors a lower cruise setpoint", hh.safety.active and v == 5.0 and hh.safety.decel_limit(-0.5) == -0.5)
 
   def entry_with_age(age_ns):
     hh = Harness(params)
@@ -564,6 +573,66 @@ def test_clock_and_stamp(params):
   check("legacy: held stop scene (identical readings) is not aged out of an active cap", legacy(advance_s=2.0)[1] == "active")
 
 
+def test_stopped_target_replacement_and_gas_cooldown(params):
+  def stopped():
+    h = Harness(params)
+    approach_cap = h.step(lead_dx=7.0, vx_rel=-10.0, v_ego=10.0)
+    hold_cap = h.step(lead_dx=7.0, vx_rel=0.0, v_ego=0.0, standstill=True)
+    check("stopped lead: cap holds at zero", h.safety.active and approach_cap == hold_cap == 0.0)
+    return h
+
+  h = stopped()
+  cap = h.step(lead_dx=10.0, vx_rel=0.0, v_ego=0.0, standstill=True)
+  check("stopped lead: small distance increase keeps the ratchet", h.safety.active and cap == 0.0)
+  cap = h.step(lead_dx=28.0, vx_rel=0.0, v_ego=0.0, standstill=True)
+  check("stopped lead: farther stopped target raises the cap", h.expect_envelope(cap, 28.0, 0.0, v_ego=0.0))
+
+  urgent = {"lead_dx": 7.0, "vx_rel": -10.0, "v_ego": 10.0}
+  for regressed in (False, True):
+    h = stopped()
+    stamp = h.last_mux4 - 100_000_000 if regressed else None
+    cap = h.step(v_ego=0.2, override=True, gas=True, mux4_stamp_ns=stamp, advance_s=0.1)
+    check(f"stop cooldown: gas releases the cap (regressed={regressed})", h.released(cap) and h.safety.reason == "driver")
+    for advance_s in (1.0, 8.9):
+      cap = h.step(advance_s=advance_s, **urgent)
+      check(f"stop cooldown: suppresses urgent re-entry after {advance_s=} (regressed={regressed})",
+            h.released(cap) and h.safety.reason == "overruled")
+    cap = h.step(advance_s=0.1, **urgent)
+    check(f"stop cooldown: expires at ten seconds (regressed={regressed})", h.safety.active and cap == 0.0)
+
+  h = stopped()
+  h.step(v_ego=0.0, standstill=True, enabled=False, advance_s=0.1)
+  cap = h.step(**urgent)
+  check("stop cooldown: disengagement without gas permits immediate re-entry", h.safety.active and cap == 0.0)
+
+  h = Harness(params)
+  cap = h.step(**urgent)
+  check("moving override: approaching a stopped lead can also produce a zero cap", h.safety.active and cap == 0.0)
+  h.step(v_ego=10.0, override=True, gas=True, advance_s=0.1)
+  cap = h.step(**urgent)
+  check("moving override: gas during approach permits immediate re-entry", h.safety.active and cap == 0.0)
+
+  h = stopped()
+  cap = h.step(v_ego=0.0, standstill=True, gas=True, advance_s=0.1)
+  check("stop cooldown: gas releases the cap before the carControl override arrives", h.released(cap))
+  cap = h.step(**urgent)
+  check("stop cooldown: gas before carControl override suppresses re-entry", h.released(cap) and h.safety.reason == "overruled")
+
+  h = stopped()
+  cap = h.step(v_ego=0.0, standstill=True, override=True, gas=True, advance_s=2.6)
+  check("stop cooldown: gas coinciding with stale CAN releases the cap", h.released(cap))
+  cap = h.step(**urgent)
+  check("stop cooldown: CAN recovery after gas still suppresses re-entry", h.released(cap) and h.safety.reason == "overruled")
+
+  h = stopped()
+  h.step(v_ego=0.0, standstill=True, override=True, gas=True, advance_s=0.1)
+  h.clock[0] = T0
+  h.adapter = adapter_for(h.clock)
+  h.step(lead_dx=0.0, vx_rel=0.0)
+  cap = h.step(advance_s=1.2, **urgent)
+  check("stop cooldown: a clock rewind clears the old deadline", h.safety.active and cap == 0.0)
+
+
 def main():
   with OpenpilotPrefix():
     params = Params()
@@ -571,6 +640,7 @@ def main():
     test_planner_chain(params)
     test_real_planner_envelope(params)
     test_clock_and_stamp(params)
+    test_stopped_target_replacement_and_gas_cooldown(params)
   failed = [name for name, ok in RESULTS if not ok]
   print(f"{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
   assert not failed, failed

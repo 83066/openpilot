@@ -43,6 +43,8 @@ A_DECEL_MAX = 3.0  # m/s^2: conservative cap below emergency AEB to bound 1 Hz f
 JERK_RAMP = 0.6  # m/s^3: min of J_CRUISE_VALS (0.6..1.6); conservative decel-ramp distance closing * A_COMFORT / JERK_RAMP / 2
 JERK_LAG_MAX_M = 45.0
 AUTO_OVERTAKE_ACTIVE = (2, 3)  # OvertakeState.OVERTAKING_LEFT / RIGHT
+RATCHET_DX_JUMP_M = 5.0  # a stopped-lead dx this far beyond the last dead-reckoned dx is a different target: re-evaluate the cap
+OVERRULED_COOLDOWN_NS = 10_000_000_000  # driver gas out of a full-stop hold: no new entry for this long
 
 
 class TeslaChLongSafety:
@@ -55,6 +57,7 @@ class TeslaChLongSafety:
     self.enabled = False
     self._params_checked = float('-inf')
     self.active = False
+    self._stopped_hold = False
     self.reason = "off"
     self.v_cap = math.inf
     self._binding = False
@@ -64,6 +67,8 @@ class TeslaChLongSafety:
     self._lead_v = 0.0
     self._closing0 = 0.0
     self._last_stamp_ns = 0
+    self._last_dx = math.inf
+    self._overruled_until_ns = 0
     self._reset_confirm()
     self._fb_key = None
     self._fb_seq = 0
@@ -87,9 +92,28 @@ class TeslaChLongSafety:
 
   def _release(self, reason: str, v_cruise: float) -> float:
     self.active, self.reason, self.v_cap, self._binding, self._a_limit = False, reason, v_cruise, False, -A_COMFORT
+    self._stopped_hold = False
     self._lead_id = None
     self._reset_confirm()
     return v_cruise
+
+  @staticmethod
+  def _yield_reason(sm, cs, gate, long_enabled: bool, long_override: bool) -> str | None:
+    """Hold-ending conditions that never depend on the 0x5D9 frame itself."""
+    if not long_enabled or long_override or cs.gasPressed:
+      return "driver"
+    if cs.leftBlinker or cs.rightBlinker:
+      return "blinker"
+    if gate.autoOvertakeState in AUTO_OVERTAKE_ACTIVE:
+      return "overtake"
+    if sm.seen['modelV2'] and sm.valid['modelV2']:
+      model = sm['modelV2']
+      curvature = float(model.action.desiredCurvature)
+      if model.meta.laneChangeState != LaneChangeState.off:
+        return "lane_change"
+      if not math.isfinite(curvature) or abs(curvature) > MAX_CURVATURE:
+        return "curve"
+    return None
 
   def _clock_ns(self, sm) -> int:
     """carState logMonoTime shares CLOCK_BOOTTIME with the gate stamp and is replayed with the log, so process_replay stays exact."""
@@ -122,6 +146,13 @@ class TeslaChLongSafety:
       self._last_stamp_ns = 0
       return self._release("invalid", v_cruise)
 
+    now_ns = self._clock_ns(sm)
+    if not 0 < self._overruled_until_ns - now_ns <= OVERRULED_COOLDOWN_NS:
+      self._overruled_until_ns = 0
+    if cs.gasPressed and self.active and self.v_cap == 0.0 and (self._stopped_hold or cs.standstill):
+      # Remember gas out of the hold even if the CAN frame is stale or out of order.
+      self._overruled_until_ns = now_ns + OVERRULED_COOLDOWN_NS
+
     if not (sm.seen['carStateSP'] and sm.valid['carStateSP']):
       self._fb_key, self._last_stamp_ns = None, 0
       return self._release("no_gate", v_cruise)
@@ -130,36 +161,24 @@ class TeslaChLongSafety:
       self._fb_key, self._last_stamp_ns = None, 0
       return self._release("stale", v_cruise)
     # Sample before any early return, so a frame that arrived during a blinker or curve is never aged as new afterwards.
-    now_ns = self._clock_ns(sm)
     if now_ns < self._last_stamp_ns:
       self._last_stamp_ns = 0
     frame_ns = int(getattr(gate, "carLogMux4MonoTime", 0) or 0)
+    yield_reason = self._yield_reason(sm, cs, gate, long_enabled, long_override)
     if 0 < frame_ns < self._last_stamp_ns:
-      # Out-of-order older timestamp: never accept stale dx/vx_rel to loosen an active cap.
-      if self.active and 0 <= now_ns - self._last_stamp_ns <= ACTIVE_MAX_AGE_NS:
-        return self.v_cap
-      self._last_stamp_ns = 0
-      return self._release("stale", v_cruise)
+      # Out-of-order older timestamp: never accept stale dx/vx_rel to loosen an active cap, but still yield to the driver.
+      if yield_reason is None and self.active and 0 <= now_ns - self._last_stamp_ns <= ACTIVE_MAX_AGE_NS:
+        self._binding = self.v_cap < v_cruise
+        return min(self.v_cap, v_cruise)
+      return self._release(yield_reason or "stale", v_cruise)
     if frame_ns > self._last_stamp_ns:
       self._last_stamp_ns = frame_ns
     frame_id, age_ns = self._sample(gate, now_ns)
 
-    if not long_enabled or long_override:
-      return self._release("driver", v_cruise)
+    if yield_reason is not None:
+      return self._release(yield_reason, v_cruise)
     if cs.standstill and not self.active:
       return self._release("standstill", v_cruise)
-    if cs.leftBlinker or cs.rightBlinker:
-      return self._release("blinker", v_cruise)
-    if gate.autoOvertakeState in AUTO_OVERTAKE_ACTIVE:
-      return self._release("overtake", v_cruise)
-
-    if sm.seen['modelV2'] and sm.valid['modelV2']:
-      model = sm['modelV2']
-      curvature = float(model.action.desiredCurvature)
-      if model.meta.laneChangeState != LaneChangeState.off:
-        return self._release("lane_change", v_cruise)
-      if not math.isfinite(curvature) or abs(curvature) > MAX_CURVATURE:
-        return self._release("curve", v_cruise)
 
     if not 0 <= age_ns <= (ACTIVE_MAX_AGE_NS if self.active else MAX_AGE_NS):
       return self._release("stale", v_cruise)
@@ -173,6 +192,8 @@ class TeslaChLongSafety:
       self._lead_id, self._lead_v, self._closing0 = frame_id, max(0.0, v_ego + vx_rel), max(0.0, -vx_rel)
     v_lead = self._lead_v
     if not self.active:
+      if self._overruled_until_ns:
+        return self._release("overruled", v_cruise)
       if v_ego < MIN_EGO_SPEED:
         return self._release("slow", v_cruise)
       if lead_dx > MAX_LEAD_DX or vx_rel > -MIN_CLOSING or v_lead >= v_cruise - CRUISE_MARGIN_MS:
@@ -207,8 +228,9 @@ class TeslaChLongSafety:
     stopped_lead = v_lead < STOP_LEAD_SPEED
     if stopped_lead and dx <= d_margin:
       v_safe = 0.0  # held at the stop line: a stopped lead is 0, never the noisy 0.1 m/s reading
-    if stopped_lead and self.active:
+    if stopped_lead and self.active and dx <= self._last_dx + RATCHET_DX_JUMP_M:
       # Never bounce v_safe upward as closing->0 shrinks the jerk-lag margin (prevents double-stop creep toward a stopped car).
+      # A dx jump beyond dead reckoning is a different, farther target and gets a fresh cap.
       v_safe = min(v_safe, self.v_cap)
 
     if not self.active:
@@ -220,5 +242,6 @@ class TeslaChLongSafety:
       return self._release("receding" if vx_rel > RECEDING_VX_REL else "clear", v_cruise)
     a_req = max(0.0, v_ego * v_ego - v_lead * v_lead) / (2.0 * max(dx - D_MARGIN_MIN, 1.0))
     self._a_limit = -min(max(a_req, A_COMFORT), A_DECEL_MAX)
-    self.reason, self.v_cap, self._binding = "active", v_safe, v_safe < v_cruise
+    self._stopped_hold = cs.standstill and v_safe == 0.0
+    self.reason, self.v_cap, self._binding, self._last_dx = "active", v_safe, v_safe < v_cruise, dx
     return v_safe

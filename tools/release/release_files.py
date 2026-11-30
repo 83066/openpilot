@@ -12,6 +12,9 @@ blacklist = [
   ".venv/",
   ".github/workflows/",
 
+  # AMD gfx1200 hardware verification archives are test fixtures, not runtime assets
+  r"^tinygrad_repo/test/mockgpu/amd/gfx1200_hw/",
+
   "matlab.*.md",
 
   # release scripts configure LFS for the big driving model and warps

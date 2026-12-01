@@ -462,7 +462,9 @@ def test_pair_once_and_restart_with_saved_token(tmp_path, ok):
     hello = server.messages.get(timeout=3)
     assert hello["pair_code"] == "012345" and hello["token"] == ""
     if ok:
-      assert server.messages.get(timeout=2) == {"type": "device_status", "onroad": False, "gear": "unknown",
+      status = server.messages.get(timeout=2)
+      assert status.pop("lane_shadow_req") > 0
+      assert status == {"type": "device_status", "onroad": False, "gear": "unknown",
                                                  "v_ego_mps": 0.0, "dongle_id": "c3", "branch": "dev-sp-npu"}
       assert params.get("XlinkCompanionToken") == token
       client.stop()

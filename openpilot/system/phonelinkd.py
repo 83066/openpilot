@@ -1,13 +1,24 @@
+import json
 import math
+from pathlib import Path
 import threading
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.params import Params
+from openpilot.common.utils import atomic_write
+from openpilot.common.hardware.hw import Paths
+from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.system.lane_fusion_shadow import LaneShadow
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_open
 from openpilot.sunnypilot.system.ch_gps_xlink import ChGpsBridge, MdnsPhone, XlinkCompanionGpsPusher, companion_peer, companion_token
 
 
 def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
-  sm = messaging.SubMaster(['deviceState', 'carState', 'carStateSP'])
+  sm = messaging.SubMaster(['deviceState', 'carState', 'carStateSP', 'modelV2'])
+  tracker = LaneShadow()
+  output = Path(Paths.shm_path()) / "xlink_lane_shadow.json"
+  previous = None
+  written = 0
   while True:
     sm.update(100)
     if sm.updated['deviceState'] or sm.updated['carState']:
@@ -21,6 +32,30 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
       pusher.vehicle = (onroad, gear, speed)
     if sm.updated['carStateSP'] and sm.valid['carStateSP']:  # an invalid carStateSP is never a fix
       ch_gps.ingest(sm['carStateSP'].teslaLaneGate, ch_gps.clock_ns())
+
+    if sm.updated["modelV2"]:
+      now = ch_gps.clock_ns()
+      result = None
+      report = pusher.lane_observation
+      if report and sm.all_checks(["deviceState","carState","carStateSP","modelV2"]) and sm["deviceState"].started:
+        car, state = sm["carState"], sm["carStateSP"]
+        g = state.teslaLaneGate
+        if g.chEnabled and car.canValid:
+          result = tracker.observe(report, now, g, car, sm["modelV2"],
+                                   ch_side_open(state,"Left") and g.blindSpotClearLeft and not (car.leftBlindspot or g.nearSideTargetLeft),
+                                   ch_side_open(state,"Right") and g.blindSpotClearRight and not (car.rightBlindspot or g.nearSideTargetRight))
+      if result is None:
+        if previous is not None:
+          tracker = LaneShadow()
+          output.unlink(missing_ok=True)
+          cloudlog.info("BYD lane shadow cleared")
+        previous = None
+      elif result != previous or now-written >= 1_000_000_000:
+        if result != previous:
+          cloudlog.info("BYD lane shadow %s",result)
+        with atomic_write(str(output), overwrite=True) as out:
+          json.dump(dict(result,stamp_ns=now), out)
+        previous,written = result,now
 
 
 def main():

@@ -17,7 +17,7 @@ def test_sample_loop_ingests_only_valid_car_state_gps(monkeypatch):
     gate = car.gate(GPS_NOW_NS - 10 * MS)
     sm = Mock()
     sm.update.side_effect = [None, StopIteration]
-    sm.updated = {"deviceState": False, "carState": False, "carStateSP": True}
+    sm.updated = {"modelV2": False, "deviceState": False, "carState": False, "carStateSP": True}
     sm.valid = {"modelDataV2SP": False, "carStateSP": valid}
     sm.__getitem__ = Mock(return_value=SimpleNamespace(teslaLaneGate=gate))
     created = {}
@@ -25,7 +25,7 @@ def test_sample_loop_ingests_only_valid_car_state_gps(monkeypatch):
                         lambda *args, created=created, sm=sm, **kwargs: created.update(args=args, kwargs=kwargs) or sm)
     with pytest.raises(StopIteration):
       phonelinkd.sample_loop(bridge, SimpleNamespace())
-    assert created["args"] == (["deviceState", "carState", "carStateSP"],)
+    assert created["args"] == (["deviceState", "carState", "carStateSP", "modelV2"],)
     assert created["kwargs"] == {}
     assert sm.update.call_args.args == (100,)
     if not valid:
@@ -43,7 +43,7 @@ def test_sample_loop_ingests_only_valid_car_state_gps(monkeypatch):
 def test_companion_vehicle_state(monkeypatch, started, gear, speed, expected):
   sm = Mock()
   sm.update.side_effect = [None, StopIteration]
-  sm.updated = {"carStateSP": False, "deviceState": True, "carState": True}
+  sm.updated = {"modelV2": False, "carStateSP": False, "deviceState": True, "carState": True}
   sm.valid = sm.alive = {"deviceState": True, "carState": True}
   states = {"deviceState": SimpleNamespace(started=started), "carState": SimpleNamespace(gearShifter=gear, vEgo=speed)}
   sm.__getitem__ = Mock(side_effect=states.__getitem__)

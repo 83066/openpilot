@@ -383,6 +383,9 @@ class TeslaChLaneGate:
     gate.nearSideTargetRight = self._near_side_target("Right", now_ns)
     left, _ = _side_codes(gate, "Left")
     right, _ = _side_codes(gate, "Right")
+    raw = self.auto_lane_value if gate.autoLaneStatusFresh else None
+    gate.blindSpotClearLeft = raw is not None and ((raw >> 4) & 3) == BLINDSPOT_CLEAR
+    gate.blindSpotClearRight = raw is not None and ((raw >> 6) & 3) == BLINDSPOT_CLEAR
     state_sp.laneChangeLeftAllowed = not left
     state_sp.laneChangeRightAllowed = not right
     state_sp.laneChangeLeftObstacle = any(_physical_obstacle(code, "Left") for code in left)

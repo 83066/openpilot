@@ -4,7 +4,11 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import json
 import time
+from pathlib import Path
+from openpilot.common.hardware.hw import Paths
+from openpilot.sunnypilot.common.clock import boottime_ns
 import pyray as rl
 
 from openpilot.common.constants import CV
@@ -55,6 +59,9 @@ class HudRendererSP(HudRenderer):
     self.traffic_control_renderer = TrafficControlRenderer()
     self.circular_alerts_renderer = CircularAlertsRenderer()
     self.speed_renderer = SpeedRenderer()
+    self.shadow_path = Path(Paths.shm_path()) / "xlink_lane_shadow.json"
+    self.shadow_check = 0
+    self.shadow_label = ""
     self.ch_lane_overlay = ChLaneOverlayRenderer()
     self._torque_bar = TorqueBar(scale=3.0, always=True)
     self._npu_icon = gui_app.texture('icons_mici/NPU.png', 144, 106)
@@ -169,9 +176,34 @@ class HudRendererSP(HudRenderer):
     self.circular_alerts_renderer.render(rect)
     self.traffic_control_renderer.render(rect)
     draw_lane_change_status(rect)
+    self._draw_lane_shadow(rect)
     self.ch_lane_overlay.render(rect)
     self.rocket_fuel.render(rect, ui_state.sm)
     self._draw_npu_icon(rect)
+
+  def _draw_lane_shadow(self, rect):
+    if not ui_state.started or ui_state.CP is None or ui_state.CP.brand != "tesla":
+      return
+    now = boottime_ns()
+    if now-self.shadow_check >= 250_000_000:
+      self.shadow_check = now
+      self.shadow_label = ""
+      try:
+        data = json.loads(self.shadow_path.read_bytes())
+        if 0 <= now-data["stamp_ns"] < 2_000_000_000:
+          move = {-1: "向左一条", 0: "保持", 1: "向右一条"}[data["move"]]
+          lanes = ",".join(map(str, data["lanes"])) or "?"
+          goals = ",".join(map(str, data["goals"])) or "?"
+          self.shadow_label = f"车道观察  {lanes} → {goals}  {move}"
+      except (OSError, ValueError, TypeError, KeyError):
+        pass
+    if self.shadow_label:
+      size = 36
+      pos = rl.Vector2(rect.x + 32, rect.y + rect.height * .72)
+      font = gui_app.font()
+      w = measure_text_cached(font, self.shadow_label, size).x
+      rl.draw_rectangle(int(pos.x)-8, int(pos.y)-4, int(w)+16, size+10, rl.Color(0,0,0,150))
+      rl.draw_text_ex(font, self.shadow_label, pos, size, 0, rl.WHITE)
 
   def _draw_npu_icon(self, rect: rl.Rectangle) -> None:
     # Phone NPU source: green = phone active (with short hysteresis across transient timeouts),

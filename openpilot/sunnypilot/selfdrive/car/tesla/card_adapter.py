@@ -273,6 +273,7 @@ class TeslaCardAdapter:
     now = can_now_ns() if now_ns is None else now_ns
     self.lane_gate.publish(state_sp, now, self.turn_signals.nav_owned, self.turn_signals.nav_turn_signal_pulse, sm_now_ns)
     ch, gate = self.turn_signals.ch, state_sp.teslaLaneGate
+    gate.navDriverPaused = getattr(self.turn_signals.nav_turn_signal, "driver_paused", False)
     gate.turnSignalEnabled = ch.enabled
     gate.turnIntent = DIRECTION_CODES[ch.direction]
     gate.turnIntentFresh = 0 < ch.received_ns <= now and now - ch.received_ns <= INTENT_FRESH_NS

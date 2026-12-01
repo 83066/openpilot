@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 import websocket
 
+from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.common.clock import boottime_ns
 from openpilot.sunnypilot.system.xlink_peer import (BGM1_PORT, DEFAULT_BIGMODELD_EXE, TCP_ESTABLISHED, bigmodeld_socket_inodes,  # noqa: F401
                                                     companion_peer, configured_host, find_bgm1_peers)
@@ -217,6 +218,7 @@ class XlinkCompanionGpsPusher:
     self.discover = discover
     self.vehicle = (False, "unknown", 0.0)
     self.status = None
+    self.lane_observation = None
     self.sent = 0
     self.connects = 0
     self._stop = threading.Event()
@@ -263,6 +265,7 @@ class XlinkCompanionGpsPusher:
         self.params.remove("XlinkCompanionPairCode")
     self._status("Connected")
     next_status = 0.0
+    lane_stream = None
     while not stop.is_set():
       now = time.monotonic()
       if now >= next_status:
@@ -272,9 +275,10 @@ class XlinkCompanionGpsPusher:
         if moved and moved != peer:
           return
         onroad, gear, speed = self.vehicle
-        send({"type": "device_status", **self.identity, "onroad": onroad, "gear": gear, "v_ego_mps": speed})
+        lane_req = self.bridge.clock_ns()
+        send({"type": "device_status", "lane_shadow_req": lane_req, **self.identity, "onroad": onroad, "gear": gear, "v_ego_mps": speed})
         next_status = now + 1
-      seq = self.bridge.wait_for_update(last_seq, max(0, next_status - time.monotonic()))
+      seq = self.bridge.wait_for_update(last_seq, min(0.1, max(0, next_status - time.monotonic())))
       if seq != last_seq:
         last_seq = seq
         message = self.bridge.companion_gps_message(self.bridge.clock_ns())
@@ -282,7 +286,19 @@ class XlinkCompanionGpsPusher:
           send(message)
           self.sent += 1
       while _pending(ws):  # drain: websocket-client answers pings and close itself; leave on close
-        if ws.recv_data_frame(control_frame=True)[0] == websocket.ABNF.OPCODE_CLOSE:
+        opcode, frame = ws.recv_data_frame(control_frame=True)
+        if opcode == websocket.ABNF.OPCODE_TEXT:
+          try:
+            msg = json.loads(frame.data)
+          except (ValueError, UnicodeError):
+            continue
+          if isinstance(msg, dict) and msg.get("type") == "lane_shadow" and type(msg.get("req")) is int and msg["req"] == lane_req:
+            self.lane_observation = (lane_req, msg)
+            available = "path" in msg
+            if available != lane_stream:
+              cloudlog.info("xlink lane shadow: paired reply, route lane evidence=%s", available)
+              lane_stream = available
+        if opcode == websocket.ABNF.OPCODE_CLOSE:
           return
 
   def run(self, stop: threading.Event | None = None) -> None:
@@ -307,6 +323,7 @@ class XlinkCompanionGpsPusher:
             self.connects += 1
             self._session(ws, peer, stop, token, code)
           finally:
+            self.lane_observation = None
             ws.shutdown()
         except (OSError, ValueError, WebSocketError):
           self._status("Connection failed")

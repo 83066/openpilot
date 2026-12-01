@@ -146,6 +146,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ChestnutRetry", {CLEAR_ON_MANAGER_START | CLEAR_ON_IGNITION_ON, BOOL}},
     {"InitialCruiseSpeedKph", {PERSISTENT, INT, "40"}},
     {"NavDestination", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, JSON}},
+    {"BydRouteLaneSignals", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"NavLaneChange", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TeslaLanePermissionCheck", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"TeslaLaneRequestCheck", {PERSISTENT | BACKUP, BOOL, "1"}},

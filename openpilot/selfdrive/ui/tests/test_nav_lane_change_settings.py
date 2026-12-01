@@ -34,15 +34,16 @@ def test_tesla_rows_visibility():
     params = Params()
     with patch.object(ui_state, "params", params):
       page = TeslaSettings()
-      assert tuple(page.sections) == ("Longitudinal", "CAN", "Navigation", "Other")
+      assert tuple(page.sections) == ("Longitudinal", "Lateral/CAN", "Navigation", "Other")
       assert page.nav_lane_change in page.sections["Other"]
       assert page.control_profile.planner_settings in page.sections["Longitudinal"]
-      assert page.sections["Navigation"]
+      assert page.byd_route_signals in page.sections["Navigation"]
+      assert not params.get_bool("BydRouteLaneSignals")
       for advanced in (False, True):
         params.put_bool("ShowAdvancedControls", advanced, block=True)
         page.update_can()
         for key, item in page.can_toggles.items():
-          assert item in page.sections["CAN"]
+          assert item in page.sections["Lateral/CAN"]
           assert item.is_visible == (advanced or key not in CAN_CHECK_KEYS)
 
 

@@ -98,6 +98,7 @@ class LaneShadow:
 
   def __init__(self):
     self.tracker = LaneTracker()
+    self.calibrated_edges = set()
     self.formats = {(base, reverse) for base in (0, 1) for reverse in (False, True)}
     self.edge = self.center = self.cross = None
     self.edge_since = self.last_ns = self.tesla_jump = self.cross_confirmed = 0
@@ -153,6 +154,10 @@ class LaneShadow:
         anchor = 1 if not edge[0] else n
         agree = {fmt for fmt in self.formats if decode(fmt) == anchor}
         # A conflict revokes the calibration. This edge still constrains the local estimate.
+        if agree:
+          self.calibrated_edges.add(edge)
+        else:
+          self.calibrated_edges.clear()
         self.formats = agree or {(b, r) for b in (0, 1) for r in (False, True)}
       lane_candidates = {decode(fmt) for fmt in self.formats if 1 <= decode(fmt) <= n}
 
@@ -228,12 +233,14 @@ class LaneShadow:
       result["map_optimal_raw"] = optimal
     return dict(
       result,
+      signal_qualified=bool(stable and aligned and has_group and len(self.calibrated_edges)==2 and len(self.formats)==1 and lane_candidates.intersection(result["lanes"])),
       scheme=sorted([list(v) for v in self.formats]),
       path=path,
       group=group,
       count=n,
       raw=raw,
       crossed=crossed,
+      crossing_ns=self.cross_confirmed,
       front=front if valid_front else [],
       left_open=left_open,
       right_open=right_open,

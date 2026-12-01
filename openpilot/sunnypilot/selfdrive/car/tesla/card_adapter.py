@@ -28,7 +28,7 @@ CONTEXT_STALE_S = 0.2
 LIGHTING_STALE_NS = 2_000_000_000
 LIGHTING_MESSAGE = "ID3F5VCFRONT_lighting"
 DISPLAY_MESSAGE = "UI_status2"
-CONTEXT_SERVICES = ("selfdriveStateSP", "radarState", "modelV2", "modelDataV2SP", "navStateSP")
+CONTEXT_SERVICES = ("selfdriveStateSP", "radarState", "modelV2", "modelDataV2SP", "navStateSP", "routeLaneAdvice")
 # Stock Chassis bus frames arrive over BLE (ch_can_bled -> bleTurnIntent), never from Panda: bus 1 is the Vehicle bus,
 # whose own 0x24A (1 byte) and 0x399 (3 bytes) must not be read as CH frames. Only 8-byte frames are CH frames.
 CH_BLE_SOURCE = 64  # pseudo can source; pandad sources are 0-3, +128 returned, +192 rejected
@@ -232,8 +232,9 @@ class TeslaCardAdapter:
     config = self._pending_ch_config  # one atomic read; a newer snapshot is applied on the next call
     if config is None or config is self._applied_ch_config:
       return
-    nav_enabled, checks, near_side_raw, ch_enabled, turn_signal, overtake_min_speed_kph, auto_overtake = config
+    nav_enabled, checks, near_side_raw, ch_enabled, turn_signal, overtake_min_speed_kph, advice_enabled, auto_overtake = config
     self.turn_signals.nav_enabled = nav_enabled
+    self.turn_signals.route_advice_enabled = advice_enabled
     self.turn_signals.auto_overtake.set_min_speed_kph(overtake_min_speed_kph)
     self.lane_gate.apply_config(checks, near_side_raw)
     if self.enabled:
@@ -250,7 +251,7 @@ class TeslaCardAdapter:
       min_speed_kph = max(MIN_SPEED_KPH_MIN, min(MIN_SPEED_KPH_MAX, min_speed_kph))
       # auto_overtake stays last: callers read _applied_ch_config[-1]
       self._pending_ch_config = (params.get_bool("NavLaneChange"), checks, near_side_raw,
-                                 params.get_bool("TeslaChCan"), turn_signal, min_speed_kph, params.get_bool("TeslaAutoOvertake"))
+                                 params.get_bool("TeslaChCan"), turn_signal, min_speed_kph, params.get_bool("BydRouteLaneSignals"), params.get_bool("TeslaAutoOvertake"))
       self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
       update_config = getattr(getattr(self.car_interface, "CS", None), "update_config", None)
@@ -273,7 +274,7 @@ class TeslaCardAdapter:
     now = can_now_ns() if now_ns is None else now_ns
     self.lane_gate.publish(state_sp, now, self.turn_signals.nav_owned, self.turn_signals.nav_turn_signal_pulse, sm_now_ns)
     ch, gate = self.turn_signals.ch, state_sp.teslaLaneGate
-    gate.navDriverPaused = getattr(self.turn_signals.nav_turn_signal, "driver_paused", False)
+    gate.navDriverPaused = self.turn_signals.nav_turn_signal.driver_paused or (self.turn_signals.route_advice_enabled and self.turn_signals.route_advice.paused is not None)
     gate.turnSignalEnabled = ch.enabled
     gate.turnIntent = DIRECTION_CODES[ch.direction]
     gate.turnIntentFresh = 0 < ch.received_ns <= now and now - ch.received_ns <= INTENT_FRESH_NS

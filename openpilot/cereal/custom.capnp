@@ -882,7 +882,15 @@ struct GpsLocationSP @0xb057204d7deadf3f {
   fused @8 :Bool;  # false while passing the raw fix through
 }
 
-struct CustomReserved15 @0xbd443b539493bc68 {
+struct RouteLaneAdvice @0xbd443b539493bc68 {
+  sampleMonoTime @0 :UInt64; # C3 boot time of the correlated companion request
+  direction @1 :Int8; # -1 left, 0 hold, 1 right
+  confirmedCrossing @2 :Int8;
+  crossingMonoTime @7 :UInt64;
+  pathId @3 :Int64;
+  groupId @4 :Int64;
+  segment @5 :Int32;
+  link @6 :Int32;
 }
 
 struct CustomReserved16 @0xfc6241ed8877b611 {

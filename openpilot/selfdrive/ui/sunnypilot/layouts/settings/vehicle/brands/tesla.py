@@ -17,7 +17,7 @@ from openpilot.system.ui.lib.multilang import tr, trf, tr_noop
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.network import NavButton
 from openpilot.system.ui.widgets.scroller_tici import Scroller
-from openpilot.system.ui.sunnypilot.widgets.list_view import ListItemSP, button_item_sp, multiple_button_item_sp, toggle_item_sp, option_item_sp
+from openpilot.system.ui.sunnypilot.widgets.list_view import button_item_sp, multiple_button_item_sp, toggle_item_sp, option_item_sp
 
 COOP_STEERING_MIN_KMH = 23
 OEM_STEERING_MIN_KMH = 48
@@ -75,6 +75,10 @@ class TeslaSettings(BrandSettings):
       description=lambda: tr("Signal automatically based on the navigation model, with no minimum speed. " +
                              "CH CAN checks and the lane-change delay determine whether to proceed."),
     )
+    self.byd_route_signals = toggle_item_sp(
+      param="BydRouteLaneSignals", title=lambda: tr("BYD Map Lane Recommendation Signals"),
+      description=lambda: tr("Requires Nav Model Turn Signals, a matched map lane and fresh Tesla side clearance."),
+    )
     self.can_toggles = {
       key: toggle_item_sp(title=lambda t=title: tr(t), description=lambda d=description: tr(d), param=key)
       for key, title, description in CAN_ROWS
@@ -111,12 +115,12 @@ class TeslaSettings(BrandSettings):
                        self.speed_enabled, self.step, self.policy, self.offset_type, self.offset_value, self.offset_max,
                        self.ch_long_safety],
       tr_noop("Lateral/CAN"): self._can_items(),
-      tr_noop("Navigation"): [ListItemSP(title=lambda: tr("No Tesla-specific navigation settings"))],
+      tr_noop("Navigation"): [self.byd_route_signals],
       tr_noop("Other"): [self.nav_lane_change, self.coop_steering_toggle, self.mads_screen_button, self.blindspot_ambient_toggle,
                 self.blindspot_ambient_day_brightness, self.blindspot_ambient_brightness, c.touch_longitudinal_switch, c.ap_hybrid,
                 c.dynamic_ap_longitudinal, c.dynamic_auto_stock, c.blinker_to_sp, c.curve_to_sp, c.speed_high, c.speed_low],
     }
-    refresh = {"Longitudinal": self.update_longitudinal, "Lateral/CAN": self.update_can, "Navigation": self.update_settings, "Other": self.update_other}
+    refresh = {"Longitudinal": self.update_longitudinal, "Lateral/CAN": self.update_can, "Navigation": self.update_navigation, "Other": self.update_other}
     self.items = [
       button_item_sp(title=lambda n=name: tr(n), button_text=lambda: tr("Customize"),
                      callback=lambda n=name: gui_app.push_widget(TeslaSection(self.sections[n], refresh[n])))
@@ -143,6 +147,9 @@ class TeslaSettings(BrandSettings):
     overtake_allowed = ch_enabled and ui_state.params.get_bool("TeslaChTurnSignal")
     self.can_toggles["TeslaAutoOvertake"].action_item.set_enabled(overtake_allowed)
     self.auto_overtake_min_speed.action_item.set_enabled(overtake_allowed and ui_state.params.get_bool("TeslaAutoOvertake"))
+
+  def update_navigation(self):
+    self.byd_route_signals.action_item.set_enabled(ui_state.is_offroad() and ui_state.params.get_bool("NavLaneChange"))
 
   def update_settings(self):
     # The brand landing page contains only links; each open section refreshes its own controls.

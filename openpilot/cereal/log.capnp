@@ -2653,7 +2653,7 @@ struct Event {
     bleTurnIntent @138 :Custom.BleTurnIntent;
     navStateSP @139 :Custom.NavStateSP;
     gpsLocationSP @140 :Custom.GpsLocationSP;
-    customReserved15 @141 :Custom.CustomReserved15;
+    routeLaneAdvice @141 :Custom.RouteLaneAdvice;
     customReserved16 @142 :Custom.CustomReserved16;
     customReserved17 @143 :Custom.CustomReserved17;
     customReserved18 @144 :Custom.CustomReserved18;

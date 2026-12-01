@@ -96,6 +96,7 @@ _services: dict[str, tuple] = {
   "liveMapDataSP": (True, 1., 1),
   "modelDataV2SP": (True, 20., 10, QueueSize.BIG),
   "trafficRadarState": (True, 20., 5, QueueSize.SMALL),
+  "routeLaneAdvice": (True, 20., 10),
   "navStateSP": (True, 20., 10),
   "bigModelReply": (False, 0., None, QueueSize.BIG),
   "bleTurnIntent": (True, 0., 1),  # one CH CAN frame per message from ch_can_bled (ESP32 over BLE)

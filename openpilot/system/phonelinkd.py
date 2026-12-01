@@ -15,6 +15,7 @@ from openpilot.sunnypilot.system.ch_gps_xlink import ChGpsBridge, MdnsPhone, Xli
 
 def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
   sm = messaging.SubMaster(['deviceState', 'carState', 'carStateSP', 'modelV2'])
+  pm = messaging.PubMaster(["routeLaneAdvice"])
   tracker = LaneShadow()
   output = Path(Paths.shm_path()) / "xlink_lane_shadow.json"
   previous = None
@@ -44,6 +45,19 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
           result = tracker.observe(report, now, g, car, sm["modelV2"],
                                    ch_side_open(state,"Left") and g.blindSpotClearLeft and not (car.leftBlindspot or g.nearSideTargetLeft),
                                    ch_side_open(state,"Right") and g.blindSpotClearRight and not (car.rightBlindspot or g.nearSideTargetRight))
+      msg = messaging.new_message("routeLaneAdvice", valid=result is not None)
+      if result is not None:
+        sample, raw = report
+        advice = msg.routeLaneAdvice
+        advice.pathId, advice.groupId = result["path"], result["group"]
+        advice.segment, advice.link = raw["segment"], raw["link"]
+        advice.sampleMonoTime = sample
+        advice.confirmedCrossing = result["crossed"]
+        advice.crossingMonoTime = result["crossing_ns"]
+        # Do not promote a visual estimate or an uncalibrated map recommendation into a stalk request.
+        if result["signal_qualified"] and result["source"] in ("map", "tesla"):
+          advice.direction = result["move"]
+      pm.send("routeLaneAdvice", msg)
       if result is None:
         if previous is not None:
           tracker = LaneShadow()

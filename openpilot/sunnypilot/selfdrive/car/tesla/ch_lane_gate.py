@@ -414,6 +414,8 @@ class TeslaChLaneGate:
                            blindSpotWarnLeft=(raw_left in (1, 2) or cs_blindspot_levels[0] in (1, 2)),
                            blindSpotWarnRight=(raw_right in (1, 2) or cs_blindspot_levels[1] in (1, 2)))
     self._publish_diagnostics(gate, now_ns)
+    gate.nearSideTargetLeft = self._near_side_target("Left", now_ns)
+    gate.nearSideTargetRight = self._near_side_target("Right", now_ns)
     return gate
 
   def _publish_diagnostics(self, gate, now_ns: int) -> None:

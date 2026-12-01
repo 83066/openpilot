@@ -9,6 +9,7 @@ MIN_SPEED = 30 / 3.6  # model lane-change requests only from 30 km/h (xpilot nav
 TURN_MAX_SPEED = 20 * 0.44704 - 3 / 3.6  # below SP's 20 mph lane-change floor with margin: the blinker only signals the turn
 TURN_MIN_SPEED = 1 / 3.6  # stopped (vEgo filter noise included): never signal
 TURN_DISTANCE_M = 80  # ponytail: fixed xpilot default (XpNavTurnSignalDistance); add a param if it needs tuning
+TURN_POSITION_MARGIN_M = 15  # tolerate navigation distance jitter around the estimated junction
 TURN_MAX_STARTS = 2  # one retry per approach, so a failed tap can never keep the shared 0x249 start gap busy
 
 LEFT_DESIRES, RIGHT_DESIRES = [1, 3, 5], [2, 4, 6]  # log.Desire turnLeft/laneChangeLeft/keepLeft and the right ones
@@ -58,30 +59,59 @@ class Decider:
 
 
 class TurnSignal:
-  """Navigation turn signal (xpilot nav_lane_change TurnSignal): one stalk tap when the route's next maneuver is a turn
-  within TURN_DISTANCE_M and the car is below TURN_MAX_SPEED. Once per approach: re-arms after the condition is false;
-  rearm() allows one retry when a tap never reached the car."""
+  """A tap and its retry budget belong to one physical approach, including time stopped or without navigation."""
 
   def __init__(self):
     self.fired = False
-    self.starts = 0  # taps started this approach
+    self.starts = 0
+    self.direction = 0
+    self.remaining_m = self.closest_m = 0.
+    self.last_ns = None
+    self.driver_paused = False
+    self.next_candidate = None
+
+  def advance(self, now_ns, speed):
+    if self.last_ns is not None and self.direction and speed >= TURN_MIN_SPEED:
+      self.remaining_m -= speed * min(1., max(0., (now_ns - self.last_ns) / 1e9))
+    self.last_ns = now_ns
+
+  def observe(self, nav, physical_stalk=False):
+    if not (nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState):
+      return 0
+    distance = nav.navState.distanceToManeuverM
+    maneuver = nav.navState.maneuverType
+    want = LEFT if maneuver in TURN_LEFT else RIGHT if maneuver in TURN_RIGHT else 0
+    if not want or distance == 0xFFFFFFFF:
+      return 0
+    # Nav has no junction ID. After passing the old point, require the new target to persist over actual travel.
+    if self.direction and self.remaining_m <= 0 and distance > self.closest_m + TURN_POSITION_MARGIN_M:
+      if self.next_candidate is None or self.next_candidate[0] != want or abs(distance - self.next_candidate[1]) > TURN_POSITION_MARGIN_M:
+        self.next_candidate = (want, distance, self.remaining_m)
+      elif self.next_candidate[2] - self.remaining_m >= 2.:
+        self.direction = self.starts = 0
+        self.fired = self.driver_paused = False
+        self.next_candidate = None
+    else:
+      self.next_candidate = None
+    if distance > TURN_DISTANCE_M:
+      return 0
+    if self.direction == want and abs(self.remaining_m - distance) <= TURN_POSITION_MARGIN_M:
+      self.closest_m = min(self.closest_m, distance)
+    if physical_stalk and distance > 0:
+      if not self.direction:
+        self.direction, self.remaining_m, self.closest_m = want, distance, distance
+      self.driver_paused = True
+    return want if distance > 0 else 0
 
   def update(self, nav, v_ego, blinker_on, blocked=0, start_allowed=None):
-    """nav: navStateSP. blocked: direction held back (a BLE request for the other side); it is not spent.
-    start_allowed(direction) -> bool: False holds the tap (obstruction, no 0x249 template) without spending it."""
-    want = 0
-    if (nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and
-        0 < nav.navState.distanceToManeuverM <= TURN_DISTANCE_M and v_ego < TURN_MAX_SPEED):
-      maneuver = nav.navState.maneuverType
-      want = LEFT if maneuver in TURN_LEFT else RIGHT if maneuver in TURN_RIGHT else 0
-    if not want:
-      self.fired = False
-      self.starts = 0
-      return 0
-    if self.fired or blinker_on or want == blocked or v_ego < TURN_MIN_SPEED:  # stopped: held, not spent or re-armed
+    want = self.observe(nav)
+    distance = nav.navState.distanceToManeuverM
+    if (not want or self.fired or self.driver_paused or blinker_on or want == blocked or not TURN_MIN_SPEED <= v_ego < TURN_MAX_SPEED or
+        (self.direction and (self.direction != want or abs(self.remaining_m - distance) > TURN_POSITION_MARGIN_M))):
       return 0
     if start_allowed is not None and not start_allowed(want):
       return 0
+    self.direction, self.remaining_m, self.closest_m = want, distance, distance
     self.fired = True
     self.starts += 1
     return want

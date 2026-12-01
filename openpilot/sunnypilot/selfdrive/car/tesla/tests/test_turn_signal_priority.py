@@ -432,3 +432,62 @@ class TestTurnSignalPriority(TestCase):
             starts.add(self.arbiter.nav_pulse_ns)
         # Unseen: one retry 1.0 s after the first start, never a third. Seen, driver input or a conflict: no retry.
         self.assertEqual(sorted(starts), [BASE, BASE + 1_000_000_000] if case == "unseen" else [BASE])
+
+  def junction_tick(self, k, *, speed=5., left=False, right=False, stalk=0, bits=0, distance=50, maneuver=15, reroute=False, valid=True):
+    now = BASE + k * 100_000_000
+    self.nav_turn_left(now, now / 1e9, maneuver)
+    nav = self.sm["navStateSP"]
+    self.sm.valid["navStateSP"] = valid
+    nav.navState.distanceToManeuverM, nav.rerouting = distance, reroute
+    self.cs.vEgo, self.cs.leftBlinker, self.cs.rightBlinker = speed, left, right
+    self.adapter.observe_can([(now, [(0x249, stock(k & 15, stalk), 1), (0x311, warning(bits), 0)])])
+    return self.turns(now)
+
+  def test_driver_cancel_lasts_to_next_junction(self):
+    for next_turn, expected in ((15, 6), (10, 2)):
+      with self.subTest(next_turn=next_turn):
+        self.setUp()
+        self.assertEqual(self.junction_tick(0, distance=12), [6])
+        self.assertEqual(self.junction_tick(1, left=True, bits=1, stalk=6, distance=12), [])
+        for k in range(2, 25):
+          self.assertEqual(self.junction_tick(k, speed=0., distance=(0xFFFFFFFF, 12, 81)[k % 3],
+                                              maneuver=(10, 15)[k % 2], reroute=k % 4 == 0, valid=k % 5 != 0), [])
+        for k in range(25, 51):
+          self.assertEqual(self.junction_tick(k, distance=max(0, 12 - (k - 25) // 2)), [])
+        for k in range(51, 55):
+          self.assertEqual(self.junction_tick(k, distance=48, maneuver=next_turn), [])
+        self.assertEqual(self.junction_tick(55, distance=46, maneuver=next_turn), [expected])
+
+  def test_owned_stop_cancel_and_restart(self):
+    self.assertEqual(self.junction_tick(0), [6])
+    # Panda reports our TX on returned bus 0x81. The physical stalk then reports neutral.
+    self.adapter.observe_can([(BASE, [(0x249, stock(1, 6), 0x81)])])
+    for k in range(1, 6):
+      self.junction_tick(k, left=True, bits=1)
+    self.cs.brakePressed = True
+    self.cc.latActive = False
+    self.cs.standstill = True
+    self.assertEqual(self.junction_tick(6, speed=0.5, left=True, bits=1), [6])
+    self.assertEqual(self.junction_tick(7, speed=0.), [])
+    self.cs.brakePressed = self.cs.standstill = False
+    self.assertEqual(self.junction_tick(8, reroute=True), [])
+    self.assertEqual(self.junction_tick(9, maneuver=10), [])
+    self.assertEqual(self.junction_tick(10, valid=False), [])
+    self.assertEqual(self.junction_tick(11), [6])
+
+  def test_stop_leaves_manual_and_hazards_alone(self):
+    for bits, left, right in ((1, True, False), (4, False, True), (5, True, True)):
+      self.setUp()
+      self.assertEqual(self.junction_tick(0, left=left, right=right, bits=bits), [])
+      self.assertEqual(self.junction_tick(1, speed=0., left=left, right=right, bits=bits), [])
+
+  def test_manual_takeover_of_same_side_before_stop(self):
+    for automatic in (False, True):
+      with self.subTest(automatic=automatic):
+        self.setUp()
+        if automatic:
+          self.assertEqual(self.junction_tick(0), [6])
+        self.assertEqual(self.junction_tick(1, left=True, bits=1, stalk=6), [])
+        self.assertEqual(self.junction_tick(2, speed=0., left=True, bits=1), [])
+        self.assertEqual(self.junction_tick(3, reroute=True), [])
+        self.assertEqual(self.junction_tick(4), [])

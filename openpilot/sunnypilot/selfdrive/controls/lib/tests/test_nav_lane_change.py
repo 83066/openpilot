@@ -146,7 +146,9 @@ def test_turn_signal():
   assert t.update(nav_state(distance=81), 5., False) == 0
   assert t.update(nav_state(), 5., False) == LEFT
   assert t.update(nav_state(), 5., False) == 0  # once per approach
-  assert t.update(nav_state(distance=0xFFFFFFFF), 5., False) == 0  # re-arms
+  assert t.update(nav_state(distance=0xFFFFFFFF), 5., False) == 0  # missing distance preserves the approach
+  assert t.update(nav_state(maneuver=10), 5., False) == 0  # opposite direction at the same junction
+  t = TurnSignal()
   assert t.update(nav_state(maneuver=10), 5., True) == 0  # blinker already on
   assert t.update(nav_state(maneuver=10), 0., False) == 0  # stopped: never signal
   assert t.update(nav_state(maneuver=10), 0.1, False) == 0  # standstill noise
@@ -184,7 +186,13 @@ def test_turn_signal_rearm_is_capped_per_approach():
   assert t.update(nav_state(), 5., False) == LEFT
   assert not t.rearm()  # at most 2 starts per approach
   assert t.update(nav_state(), 5., False) == 0
-  assert t.update(nav_state(distance=0xFFFFFFFF), 5., False) == 0  # leaving the zone resets the budget
+  assert t.update(nav_state(distance=0xFFFFFFFF), 5., False) == 0  # missing distance preserves the budget
+  assert t.update(nav_state(), 5., False) == 0
+  for second in range(11):
+    t.advance(second * 10**9, 5.)
+    assert t.update(nav_state(distance=50 - second * 5), 5., False) == 0
+  assert t.update(nav_state(), 5., False) == 0
+  t.advance(11 * 10**9, 5.)
   assert t.update(nav_state(), 5., False) == LEFT
   assert t.rearm()
   assert t.update(nav_state(), 5., False, start_allowed=lambda d: False) == 0  # a held retry is not spent either
@@ -232,7 +240,7 @@ def test_tesla_turn_signal_pulse():
   a.observe_can([(now + 900_000_000, [(0x249, next(idles), 1)])])
   assert a.control_sends(cs, cc, now + 900_000_000) == []
   sm['navStateSP'] = nav_state(distance=0xFFFFFFFF)
-  assert a.control_sends(cs, cc, now + 950_000_000) == []  # re-arms
+  assert a.control_sends(cs, cc, now + 950_000_000) == []  # missing distance preserves the approach
   cc.enabled = False
   sm['navStateSP'] = nav_state()
   a.observe_can([(now + 1_000_000_000, [(0x249, next(idles), 1)])])

@@ -12,7 +12,7 @@ from openpilot.cereal import log
 from openpilot.common.parameterized import parameterized
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.display import OnroadBrightness
-from openpilot.selfdrive.ui.sunnypilot.ui_state import DeviceSP
+from openpilot.selfdrive.ui.sunnypilot.ui_state import AUTO_DARK_MAX_BRIGHTNESS, DeviceSP
 
 BACKLIGHT_MIN = 30
 MICI_FLOOR, TIZI_FLOOR = BACKLIGHT_MIN * 0.6, BACKLIGHT_MIN  # upstream's BRIGHTNESS_MIN per device
@@ -55,4 +55,21 @@ class TestOnroadBrightness(OpenpilotTestCase):
   def test_settings_apply_once_the_timer_runs_out(self):
     assert DeviceSP.set_onroad_brightness(state(manual(20), timer=5), True, 70.0, MICI_FLOOR, BACKLIGHT_MIN) == 70.0
     assert DeviceSP.set_onroad_brightness(state(manual(20)), True, 70.0, MICI_FLOOR, BACKLIGHT_MIN) == 20.0
-    assert DeviceSP.set_onroad_brightness(state(OnroadBrightness.AUTO_DARK, timer=5), True, 10.0, MICI_FLOOR, BACKLIGHT_MIN) == BACKLIGHT_MIN
+    assert DeviceSP.set_onroad_brightness(state(OnroadBrightness.AUTO_DARK, timer=5), True, 10.0, MICI_FLOOR, BACKLIGHT_MIN) == 10.0
+
+  @parameterized.expand([
+    (10.0, 0, 10.0),
+    (30.0, 0, 30.0),
+    (70.0, 0, 30.0),
+    (10.0, 5, 10.0),
+    (70.0, 5, 30.0),
+  ])
+  def test_auto_dark_clamps_automatic_brightness(self, sensor_brightness, timer, expected):
+    brightness = DeviceSP.set_onroad_brightness(
+      state(OnroadBrightness.AUTO_DARK, timer=timer), True, sensor_brightness, MICI_FLOOR, BACKLIGHT_MIN
+    )
+    assert brightness == expected
+
+  def test_auto_dark_sensor_range_starts_at_five(self):
+    assert DeviceSP.set_min_onroad_brightness(state(OnroadBrightness.AUTO_DARK), MICI_FLOOR) == 5
+    assert AUTO_DARK_MAX_BRIGHTNESS == 30

@@ -87,9 +87,11 @@ def format_gps_diag(event: str, message: dict, peer: str, sent: int, dropped_sta
     datum_str = "if_wgs_gcj=none if_gcj_wgs=none"
   brg = f"{message['bearing_deg']:.1f}" if isinstance(message.get("bearing_deg"), (int, float)) else "none"
   spd = f"{message['speed_mps']:.2f}" if isinstance(message.get("speed_mps"), (int, float)) else "none"
-  return (f"{event} peer={peer} seq={message.get('seq')} valid={message.get('valid')} "
-          f"raw={raw_str} {datum_str} acc={message.get('acc_m')}m age={message.get('fix_age_ms')}ms "
-          f"motion={message.get('motion_valid')} brg={brg} spd={spd} sent={sent} stale={dropped_stale}")
+  return " ".join((
+    f"{event} peer={peer} seq={message.get('seq')} valid={message.get('valid')}",
+    f"raw={raw_str} {datum_str} acc={message.get('acc_m')}m age={message.get('fix_age_ms')}ms",
+    f"motion={message.get('motion_valid')} brg={brg} spd={spd} sent={sent} stale={dropped_stale}",
+  ))
 
 
 

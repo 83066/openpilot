@@ -78,9 +78,11 @@ def test_lane_shadow_dropout_keeps_drive_calibration(monkeypatch, tmp_path):
     states["deviceState"].started = steps[sm.step][0]
 
   sm.update.side_effect = update
-  sm.updated = {"modelV2": True, "deviceState": False, "carState": False, "carStateSP": False}
+  sm.updated = {"modelV2": True, "deviceState": True, "carState": False, "carStateSP": False}
+  sm.valid = sm.alive = {"deviceState": True, "carState": True}
   sm.all_checks.return_value = True
-  states = {"deviceState": SimpleNamespace(started=True), "carState": SimpleNamespace(canValid=True, leftBlindspot=False, rightBlindspot=False),
+  states = {"deviceState": SimpleNamespace(started=True),
+            "carState": SimpleNamespace(canValid=True, leftBlindspot=False, rightBlindspot=False, gearShifter="drive", vEgo=10.0),
             "carStateSP": SimpleNamespace(teslaLaneGate=SimpleNamespace(chEnabled=True, blindSpotClearLeft=True, blindSpotClearRight=True,
                                                                           nearSideTargetLeft=False, nearSideTargetRight=False)),
             "modelV2": None}
@@ -98,3 +100,29 @@ def test_lane_shadow_dropout_keeps_drive_calibration(monkeypatch, tmp_path):
   assert (advice[0].segment, advice[0].link, advice[0].direction) == (-1, -1, -1)  # qualified SP edges
   assert advice[2].direction == -1 and advice[3].direction == 0  # tracked qualifies; unqualified map never does
   assert len(trackers) == 2  # onroad dropout kept the tracker; offroad started a new drive
+
+
+def test_lane_shadow_resets_on_offroad_without_model_frames(monkeypatch):
+  # modeld stops offroad: the deviceState transition alone must start the next drive with a new tracker.
+  started = [True, True, False, False, True]
+  trackers = []
+  sm = Mock()
+  sm.step = -1
+
+  def update(_):
+    sm.step += 1
+    if sm.step == len(started):
+      raise StopIteration
+    states["deviceState"].started = started[sm.step]
+
+  sm.update.side_effect = update
+  sm.updated = {"modelV2": False, "deviceState": True, "carState": False, "carStateSP": False}
+  sm.valid = sm.alive = {"deviceState": True, "carState": True}
+  states = {"deviceState": SimpleNamespace(started=True), "carState": SimpleNamespace(gearShifter="drive", vEgo=0.0)}
+  sm.__getitem__ = Mock(side_effect=states.__getitem__)
+  monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: sm)
+  monkeypatch.setattr(phonelinkd.messaging, "PubMaster", lambda *_: None)
+  monkeypatch.setattr(phonelinkd, "LaneShadow", lambda: trackers.append(object()) or trackers[-1])
+  with pytest.raises(StopIteration):
+    phonelinkd.sample_loop(ChGpsBridge(), SimpleNamespace())
+  assert len(trackers) == 2  # the drive's tracker, then one fresh tracker per offroad transition

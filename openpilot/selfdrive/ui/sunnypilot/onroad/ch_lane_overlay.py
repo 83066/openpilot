@@ -45,7 +45,8 @@ ROUTE_REASON_LABELS = {"different link or lane count, or guide unavailable": tr_
                        "driver cancelled": tr_noop("Driver paused"), "geometry uncertain or crossing in progress": tr_noop("Lane uncertain"),
                        "insufficient lane evidence": tr_noop("Lane unknown"), "candidates disagree": tr_noop("Candidates disagree"),
                        "already recommended": tr_noop("Already in lane"), "side not confirmed clear": tr_noop("Side blocked")}
-ROUTE_SOURCE_LABELS = {"map": tr_noop("Map"), "tesla": tr_noop("Tesla"), "tracked": tr_noop("Tracked"), "edges": tr_noop("Road edges")}
+ROUTE_SOURCE_LABELS = {"map": tr_noop("Map"), "tesla": tr_noop("Tesla"), "tracked": tr_noop("Tracked"), "edges": tr_noop("Road edges"),
+                       "unanchored": tr_noop("Unanchored")}
 TURN_LABELS = {**dict.fromkeys((TURN_LEFT[1], TURN_LEFT[2]), tr_noop("Left turn")),
                **dict.fromkeys((TURN_RIGHT[0], TURN_RIGHT[1]), tr_noop("Right turn")),
                **dict.fromkeys((TURN_LEFT[0], TURN_RIGHT[2]), tr_noop("U-turn"))}

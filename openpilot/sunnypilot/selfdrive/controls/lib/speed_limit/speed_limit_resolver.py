@@ -136,23 +136,30 @@ class SpeedLimitResolver:
       return False
     # 0 is unknown, 254 is no limit.
     speed_limit = road.speedLimitKph * CV.KPH_TO_MS if 1 <= road.speedLimitKph <= 250 else 0.
-    ahead_valid = 1 <= road.speedLimitAheadKph <= 250 and road.speedLimitAheadDistanceM < 0xFFFF
+    # The ahead limit is along the phone route.
+    ahead_valid = nav.routeOk and 1 <= road.speedLimitAheadKph <= 250 and road.speedLimitAheadDistanceM < 0xFFFF
     next_speed_limit = road.speedLimitAheadKph * CV.KPH_TO_MS if ahead_valid else 0.
     if not speed_limit and not next_speed_limit:
       return False
+    if not speed_limit:
+      speed_limit = self._map_data_speed_limit(sm)  # the phone only knows the next limit: keep the current one
     distance = road.speedLimitAheadDistanceM - self.v_ego * (road.ageMs * 1e-3 + elapsed)
     self._set_map_limits(speed_limit, next_speed_limit, max(0., distance))
     return True
 
-  def _process_map_data(self, sm: messaging.SubMaster) -> None:
-    gps_data = sm[self._gps_location_service]
-    map_data = sm['liveMapDataSP']
+  def _map_data_fresh(self, sm: messaging.SubMaster) -> bool:
+    return time.monotonic() - sm[self._gps_location_service].unixTimestampMillis * 1e-3 <= LIMIT_MAX_MAP_DATA_AGE
 
-    gps_fix_age = time.monotonic() - gps_data.unixTimestampMillis * 1e-3
-    if gps_fix_age > LIMIT_MAX_MAP_DATA_AGE:
+  def _map_data_speed_limit(self, sm: messaging.SubMaster) -> float:
+    map_data = sm['liveMapDataSP']
+    return map_data.speedLimit if map_data.speedLimitValid and self._map_data_fresh(sm) else 0.
+
+  def _process_map_data(self, sm: messaging.SubMaster) -> None:
+    map_data = sm['liveMapDataSP']
+    if not self._map_data_fresh(sm):
       return
 
-    speed_limit = map_data.speedLimit if map_data.speedLimitValid else 0.
+    speed_limit = self._map_data_speed_limit(sm)
     next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
 
     self._calculate_map_data_limits(sm, speed_limit, next_speed_limit)

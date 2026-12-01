@@ -411,6 +411,7 @@ def test_unified_card_bounds_with_route_and_overtake():
 
 
 def test_new_labels_translated():
+  assert set(overlay.ROUTE_SOURCE_LABELS) == {"map", "tesla", "tracked", "edges", "unanchored"}  # every LaneTracker source
   keys = ['Lead', 'Lane present', 'No lane', 'Lane width', *overlay.OVERTAKE_LABELS.values(),
           *overlay.OVERTAKE_REASON_LABELS.values(), *overlay.ROUTE_TITLES.values(), *overlay.ROUTE_REASON_LABELS.values(),
           *overlay.ROUTE_SOURCE_LABELS.values(), *overlay.TURN_LABELS.values()]

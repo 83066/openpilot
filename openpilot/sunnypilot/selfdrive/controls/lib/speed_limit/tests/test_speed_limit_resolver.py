@@ -199,7 +199,7 @@ class NavSM(dict):
     from types import SimpleNamespace
     super().__init__()
     road = SimpleNamespace(speedLimitKph=kph, speedLimitAheadKph=ahead_kph, speedLimitAheadDistanceM=ahead_m, ageMs=age_ms)
-    self["navStateSP"] = SimpleNamespace(phoneLocationOk=True, hasRoadAttributes=True, roadAttributes=road)
+    self["navStateSP"] = SimpleNamespace(phoneLocationOk=True, routeOk=True, hasRoadAttributes=True, roadAttributes=road)
     for k, v in flags.items():
       setattr(self["navStateSP"], k, v)
     self["liveMapDataSP"] = SimpleNamespace(speedLimit=80 / 3.6, speedLimitValid=True, speedLimitAhead=0., speedLimitAheadValid=False,
@@ -245,3 +245,15 @@ def test_nav_state_limit_ahead_dead_reckoned():
   assert resolver.distance == pytest.approx(44., abs=0.5)
   # Far ahead: keep the current limit.
   assert map_limit(NavSM(60, ahead_kph=40, ahead_m=1000)).speed_limit == pytest.approx(60 * CV.KPH_TO_MS)
+
+
+def test_nav_state_ahead_only_keeps_live_map_current_limit():
+  # The phone knows only the next limit: the current one still comes from liveMapDataSP.
+  assert map_limit(NavSM(0, ahead_kph=40, ahead_m=1000)).speed_limit == pytest.approx(80 / 3.6)
+  resolver = map_limit(NavSM(0, ahead_kph=40, ahead_m=50))
+  assert resolver.speed_limit == pytest.approx(40 * CV.KPH_TO_MS) and resolver.distance == pytest.approx(44., abs=0.5)
+
+
+def test_nav_state_limit_ahead_needs_a_route():
+  assert map_limit(NavSM(60, ahead_kph=40, ahead_m=50, routeOk=False)).speed_limit == pytest.approx(60 * CV.KPH_TO_MS)
+  assert map_limit(NavSM(0, ahead_kph=40, ahead_m=50, routeOk=False)).speed_limit == pytest.approx(80 / 3.6)

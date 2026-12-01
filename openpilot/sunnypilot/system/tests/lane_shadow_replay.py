@@ -96,7 +96,20 @@ def urban():
   assert r["lanes"] == [2] and r["source"] == "tesla" and r["move"] == -1 and r["signal_qualified"], r
   packet["link_lanes"] = 4  # the lane list does not describe this link
   assert not sample()["signal_qualified"]
+  for missing in (None, 0):  # without a link lane count the list may be an unopened turn pocket on the next link
+    packet["link_lanes"] = missing
+    assert not sample()["signal_qualified"]
   packet["link_lanes"] = 3
+  ch.navDriverPaused = True  # the driver cancels at this junction
+  assert sample()["cancelled"]
+  ch.navDriverPaused = False
+  packet.update(link=20, rec_link=21)  # a later junction with the same lane count
+  for _ in range(10):
+    r = sample()
+  assert not r["cancelled"] and r["move"] == -1 and r["signal_qualified"], r
+  packet.update(link=10, rec_link=11)
+  for _ in range(10):
+    r = sample()
   packet["rec_link"] = 13  # not the next link
   assert sample() is None
   packet["rec_link"], packet["rec_age_ms"] = 10, 61_000  # lane info older than a minute
@@ -118,7 +131,8 @@ def sp_edges():
   edges = [S(y=[-5.25]), S(y=[8.75])]
   model = S(laneLineProbs=[0.4, 0.72, 0.75, 0.4], laneLines=[S(y=[y]) for y in (-5.25, -1.75, 1.75, 5.25)], roadEdges=edges,
             roadEdgeStds=[0.95, 1.05], meta=S(laneChangeState="off"))
-  packet = {"path": 4, "group": -1, "rec_age_ms": 0, "front": [0, 255, 255, 255], "segment": 2, "link": 7, "rec_segment": 2, "rec_link": 7}
+  packet = {"path": 4, "group": -1, "rec_age_ms": 0, "front": [0, 255, 255, 255], "segment": 2, "link": 7, "rec_segment": 2, "rec_link": 7,
+            "link_lanes": 4}
 
   def sample():
     nonlocal ns

@@ -75,10 +75,18 @@ def scenario(direction, veto=None):
   own = "leftBlinker" if direction < 0 else "rightBlinker"
   setattr(t.cs, own, True)
   assert tick(second + 60000000, second, direction, 1 if direction < 0 else 4) and a.advice_pulse and a.nav_turn == direction
+  # DesireHelper reacts to that blinker on the next model frame: its own-side lane change must not cancel the pulse.
+  meta = s['modelV2'].meta
+  meta.laneChangeDirection = "left" if direction < 0 else "right"
+  for k, lc_state in enumerate(("preLaneChange", "laneChangeStarting")):
+    meta.laneChangeState = lc_state
+    tick(second + 80000000 + k * 20000000, second, direction, 1 if direction < 0 else 4)
+    assert a.advice_pulse and a.nav_turn == direction, lc_state
   setattr(g, "blindSpotClearLeft" if direction < 0 else "blindSpotClearRight", False)
   assert not tick(second + 120000000, second, direction) and not a.nav_turn
   assert not a.advice_pulse  # a cancelled advice pulse never leaks into a later model lane change
   setattr(t.cs, own, False)
+  meta.laneChangeState, meta.laneChangeDirection = "off", "none"
   setattr(g, "blindSpotClearLeft" if direction < 0 else "blindSpotClearRight", True)
   assert not tick(second + 10000000000, second + 10000000000, direction)
 

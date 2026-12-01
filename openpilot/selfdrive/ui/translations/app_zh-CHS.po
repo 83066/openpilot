@@ -1929,6 +1929,9 @@ msgstr "跟踪"
 msgid "Road edges"
 msgstr "路沿"
 
+msgid "Unanchored"
+msgstr "未锚定"
+
 msgid "Left turn"
 msgstr "左转"
 

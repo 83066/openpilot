@@ -34,6 +34,7 @@ JUNCTION_MAX_M = 180  # start the turn slowdown no farther out than this
 JUNCTION_HOLD_NS = 3_000_000_000  # dead-reckon a latched junction through a nav dropout this long
 JUNCTION_PAST_M = -15.0  # ... or until this far past it
 TARGET_MATCH_M = 20.0  # a coordinate-less (curvature / junction) target is the same point within this distance
+MOTORWAY = 0  # navStateSP roadAttributes.roadClass (Valhalla): 0 motorway ... 7 service_other, 255 invalid
 
 
 def calculate_accel(t, target_jerk, a_ego):
@@ -54,6 +55,13 @@ def _is_number(value) -> bool:
 
 def _valid_coordinate(lat, lon) -> bool:
   return -90 <= lat <= 90 and -180 <= lon <= 180 and not (lat == 0 and lon == 0)
+
+
+def _smooth_curvatures(raw, window=3):
+  """Centered median, zero-padded: drops single-sample polyline artifacts, keeps peaks spanning >= window // 2 + 1 samples."""
+  h = window // 2
+  padded = [0.0] * h + list(raw) + [0.0] * h
+  return [sorted(padded[i:i + window])[h] for i in range(len(raw))]
 
 
 class SmartCruiseControlMap:
@@ -78,8 +86,8 @@ class SmartCruiseControlMap:
     self.target_lon = 0.0
     self.target_d = None  # dead-reckoned distance to a held coordinate-less target
     self.junction = None  # [remaining_m, v_turn, last_sample_ns]
+    self.junction_key = None  # (distanceToManeuverM, maneuverType) of the latched phone distance
     self.nav_sample = None
-    self.nav_sample_ns = 0
     self.frame = -1
     self.clock = clock or (time.monotonic_ns if platform.system() == "Darwin" else
                            lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME))
@@ -152,7 +160,7 @@ class SmartCruiseControlMap:
             spacing != 10 or not _is_number(offset) or abs(offset) > 1200):
           raise ValueError("invalid curvature profile")
         points = [{"distance_m": offset + i * spacing, "velocity": math.sqrt(2.0 / abs(k)),
-                   "latitude": 0.0, "longitude": 0.0} for i, k in enumerate(raw)
+                   "latitude": 0.0, "longitude": 0.0} for i, k in enumerate(_smooth_curvatures(raw))
                   if offset + i * spacing >= 0 and abs(k) > 1e-6]
         return {**snapshot, "points": points}
       points = snapshot["points"]
@@ -250,12 +258,22 @@ class SmartCruiseControlMap:
     if nav is not None:
       sample = (self.sm.logMonoTime.get("navStateSP", 0), nav.frameIndex)
       new = sample != self.nav_sample  # only a new sample re-latches; a repeated one would undo the dead reckoning
-      if new:
-        self.nav_sample, self.nav_sample_ns = sample, now_ns
-      state = nav.navState
-      if (new and nav.phoneLocationOk and nav.routeOk and not nav.rerouting and
+      self.nav_sample = sample
+      state, road = nav.navState, nav.roadAttributes
+      # A motorway mainline "turn" is a lane split or interchange, never an urban junction; its exit ramp still slows.
+      motorway = nav.hasRoadAttributes and road.roadClass == MOTORWAY and not road.ramp
+      if (new and nav.phoneLocationOk and nav.routeOk and not nav.rerouting and not motorway and
           nav.hasNavState and state.onRoute and state.maneuverType in JUNCTION_SPEEDS and 0 < state.distanceToManeuverM <= JUNCTION_MAX_M):
-        self.junction = [float(state.distanceToManeuverM), JUNCTION_SPEEDS[state.maneuverType], self.nav_sample_ns]
+        key = (state.distanceToManeuverM, state.maneuverType)
+        if key != self.junction_key:
+          # The phone updates the distance at ~1 Hz; navStateSP repeats it at 20 Hz. Only a new distance re-latches.
+          age_s = state.ageMs / 1000.0 if state.ageMs < 0xFFFF else 0.0
+          remaining = max(0.0, state.distanceToManeuverM - max(self.v_ego, 0.0) * age_s)
+          self.junction_key, self.junction = key, [remaining, JUNCTION_SPEEDS[state.maneuverType], now_ns]
+        elif self.junction is not None:
+          self.junction[2] = now_ns  # a fresh repeat keeps the latch alive without undoing the dead reckoning
+      elif new:
+        self.junction_key = None
     if self.junction is not None and (now_ns - self.junction[2] > JUNCTION_HOLD_NS or self.junction[0] <= JUNCTION_PAST_M):
       self.junction = None
     return [] if self.junction is None else [(max(0.0, self.junction[0]), self.junction[1], 0.0, 0.0)]
@@ -267,7 +285,7 @@ class SmartCruiseControlMap:
     if (not self.motion_valid or not math.isfinite(self.v_ego) or self.v_ego < 0 or
         not math.isfinite(self.a_ego) or (previous_ns is not None and now_ns < previous_ns)):
       self.clear_targets()
-      self.junction = None
+      self.junction = self.junction_key = None
       return
     travelled_m = 0.0 if previous_ns is None else self.v_ego * (now_ns - previous_ns) / 1e9
     if self.target_d is not None:

@@ -557,6 +557,14 @@ def test_gps_diag_format_and_rate_limited_logging(monkeypatch):
     while pusher.dropped_stale < 1 and time.monotonic() < deadline:
       time.sleep(0.01)
     assert pusher.sent == 2 and pusher.dropped_stale == 1
+    # Rapid valid/invalid flapping (0 m accuracy is never valid) is sent every time but not logged every flip.
+    for k in range(6):
+      now[0] += 100 * MS
+      car.can(now[0], position_frame(lat=LAT + (k + 4) * 1e-5, acc_raw=0 if k % 2 == 0 else 9), motion_frame())
+      bridge.ingest(car.gate(now[0]), now[0])
+      while (message := server.messages.get(timeout=2))["type"] != "gps":
+        pass
+      assert message["valid"] == (k % 2 == 1)
   finally:
     pusher.stop()
     thread.join(3)

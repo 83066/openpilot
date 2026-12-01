@@ -332,6 +332,11 @@ class TurnSignalArbiter:
       # Mid-pulse our own blinker lights up as intended: only the opposite side (or hazards) cancels here; a 0x311
       # opposite/hazard status releases the pulse below.
       left = d == LEFT
+      meta = self.sm['modelV2'].meta
+      lane_change = str(meta.laneChangeState)
+      # Mid-pulse DesireHelper answers our own blinker with a same-side lane change on the next model frame.
+      lane_change_ok = lane_change == 'off' or (mid_pulse and lane_change in ('preLaneChange', 'laneChangeStarting') and
+                                                str(meta.laneChangeDirection) == ('left' if left else 'right'))
       blinkers = (cs.rightBlinker if left else cs.leftBlinker) if mid_pulse else (cs.leftBlinker or cs.rightBlinker or self.stalk.blinkers)
       if not (self.route_advice_enabled and safe and car_control.enabled and fresh_nav and nav.routeOk and nav.phoneLocationOk and
               nav.hasNavState and nav.navState.onRoute and not nav.navState.navigationFed and not nav.rerouting and TURN_DISTANCE_M < nav.navState.distanceToManeuverM < 0xffffffff and
@@ -341,8 +346,7 @@ class TurnSignalArbiter:
         return False
       return (ch_side_confirmed(gate, 'Left' if left else 'Right') and ch_available(d, now_ns) and
               (gate.blindSpotClearLeft if left else gate.blindSpotClearRight) and not (gate.nearSideTargetLeft if left else gate.nearSideTargetRight) and
-              not (cs.leftBlindspot if left else cs.rightBlindspot) and
-              str(self.sm['modelV2'].meta.laneChangeState) == 'off')
+              not (cs.leftBlindspot if left else cs.rightBlindspot) and lane_change_ok)
     if (safe and not driver_paused and direction in (LEFT, RIGHT) and direction != ch_conflict and not self.nav_turn and
         now_ns - self.nav_last_tap >= SPACING_NS and model.navigationActive and model.navigationModel and
         not (cs.leftBlinker or cs.rightBlinker) and str(self.sm['modelV2'].meta.laneChangeState) == 'off' and

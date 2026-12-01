@@ -16,7 +16,8 @@ class LaneTracker:
 
   def update(self, s):
     n = s["count"]
-    group = (s["path"], s["group"], n)
+    # Ordinary roads have no digital-track group: a driver cancellation lasts only for this junction's link.
+    group = (s["path"], s["group"], n) + ((s.get("segment"), s.get("link")) if s["group"] == -1 else ())
     if self.group != group:
       self.last = None
       self.cancelled = False
@@ -134,7 +135,8 @@ class LaneShadow:
     if not has_group:
       n, group = len(front), -1
     link_lanes = m.get("link_lanes")
-    lanes_match = not (type(link_lanes) is int and 1 <= link_lanes <= 32) or valid_front and link_lanes == len(front)
+    # Without a group the lane list may belong to the next link (an unopened turn pocket): require its lane count.
+    lanes_match = (valid_front and link_lanes == len(front)) if type(link_lanes) is int and 1 <= link_lanes <= 32 else has_group
     context = path, group, n, m.get("segment"), m.get("link") if not has_group else None
     gap = not self.last_ns or now - self.last_ns > 500_000_000
     if context != self.context or gap:
@@ -237,6 +239,8 @@ class LaneShadow:
       dict(
         path=path,
         group=group,
+        segment=m.get("segment"),
+        link=m.get("link"),
         count=n,
         lane=None,
         map_candidates=lane_candidates,

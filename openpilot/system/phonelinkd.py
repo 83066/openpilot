@@ -17,6 +17,7 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
   sm = messaging.SubMaster(['deviceState', 'carState', 'carStateSP', 'modelV2'])
   pm = messaging.PubMaster(["routeLaneAdvice"])
   tracker = LaneShadow()
+  started = False
   output = Path(Paths.shm_path()) / "xlink_lane_shadow.json"
   previous = None
   written = 0
@@ -31,6 +32,10 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
         gear = value if value in ('park', 'reverse', 'neutral', 'drive') else 'unknown'
         speed = car.vEgo if math.isfinite(car.vEgo) else 0.0
       pusher.vehicle = (onroad, gear, speed)
+    if sm.updated['deviceState']:
+      if started and not sm['deviceState'].started:
+        tracker = LaneShadow()  # a new drive; modeld stops offroad, so this cannot wait for a modelV2 frame
+      started = sm['deviceState'].started
     if sm.updated['carStateSP'] and sm.valid['carStateSP']:  # an invalid carStateSP is never a fix
       ch_gps.ingest(sm['carStateSP'].teslaLaneGate, ch_gps.clock_ns())
 
@@ -62,9 +67,7 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
         if previous is not None:
           output.unlink(missing_ok=True)
           cloudlog.info("BYD lane shadow cleared")
-        previous = None
-        if not sm["deviceState"].started:
-          tracker = LaneShadow()  # a new drive; an onroad dropout keeps the lane-numbering calibration
+        previous = None  # an onroad dropout keeps the drive's lane-numbering calibration
       elif result != previous or now-written >= 1_000_000_000:
         if result != previous:
           cloudlog.info("BYD lane shadow %s",result)

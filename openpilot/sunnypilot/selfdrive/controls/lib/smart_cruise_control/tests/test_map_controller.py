@@ -462,29 +462,37 @@ def write_profile(params, curvatures, sample_ns=10_000_000_000, offset=0.):
                                                    "spacing_m": 10, "first_offset_m": offset, "curvatures": curvatures}), block=True)
 
 
-def test_short_intersection_curvature_spike_is_kept(distance_env):
-  # A 90 degree junction on 10 m spacing is one or two samples: a median filter would erase it.
+def test_short_intersection_curvature_peak_is_kept(distance_env):
+  # xlink's 20-30 m heading-change curvature spans two or three 10 m samples at a real 90 degree junction.
   controller, params, _ = distance_env
-  write_profile(params, [0, 0, 0, 0.05, 0, 0, 0, 0])
+  write_profile(params, [0, 0, 0, 0.05, 0.05, 0, 0, 0])
   controller.update(True, False, 15., 0., 30.)
   assert controller.v_target == pytest.approx((2 / 0.05) ** 0.5)
+
+
+@pytest.mark.parametrize("profile", [[0, 0, 0, 0.05, 0, 0, 0, 0], [0.05, 0, 0, 0], [0, 0, 0, -0.05], [0, 0.05, 0, -0.05, 0]])
+def test_isolated_curvature_sample_is_a_polyline_artifact(distance_env, profile):
+  controller, params, _ = distance_env
+  write_profile(params, profile)
+  controller.update(True, False, 15., 0., 30.)
+  assert controller.v_target == 0
 
 
 def test_curvature_target_held_until_passed(distance_env):
   # Curvature points have no coordinates; slowing below tv before the curve must not release the target.
   controller, params, now = distance_env
-  write_profile(params, [0, 0, 0, 0, 0.05, 0, 0, 0])
+  write_profile(params, [0, 0, 0, 0, 0.05, 0.05, 0, 0])
   tv = (2 / 0.05) ** 0.5
   controller.update(True, False, 15., 0., 30.)
   assert controller.v_target == pytest.approx(tv)
   for _ in range(5):  # 6 m/s, 0.5 s per step: 15 m of the 40 m
     now[0] += 500_000_000
-    write_profile(params, [0, 0, 0, 0, 0.05, 0, 0, 0], sample_ns=now[0], offset=-6. * (now[0] - 10_000_000_000) / 1e9)
+    write_profile(params, [0, 0, 0, 0, 0.05, 0.05, 0, 0], sample_ns=now[0], offset=-6. * (now[0] - 10_000_000_000) / 1e9)
     controller.update(True, False, 6., 0., 30.)
     assert controller.v_target == pytest.approx(tv)
   for _ in range(6):  # past the curve point
     now[0] += 1_000_000_000
-    write_profile(params, [0, 0, 0, 0, 0.05, 0, 0, 0], sample_ns=now[0], offset=-6. * (now[0] - 10_000_000_000) / 1e9)
+    write_profile(params, [0, 0, 0, 0, 0.05, 0.05, 0, 0], sample_ns=now[0], offset=-6. * (now[0] - 10_000_000_000) / 1e9)
     controller.update(True, False, 6., 0., 30.)
   assert controller.v_target == 0  # nothing curved left ahead
 
@@ -495,7 +503,9 @@ class NavSM(dict):
     super().__init__()
     self.valid, self.logMonoTime, self.frame = {"navStateSP": True}, {"navStateSP": 0}, 0
     self["navStateSP"] = SimpleNamespace(frameIndex=0, phoneLocationOk=True, routeOk=True, rerouting=False, hasNavState=True,
-                                         navState=SimpleNamespace(onRoute=True, maneuverType=maneuver, distanceToManeuverM=distance))
+                                         navState=SimpleNamespace(onRoute=True, maneuverType=maneuver, distanceToManeuverM=distance,
+                                                                  ageMs=0),
+                                         hasRoadAttributes=False, roadAttributes=SimpleNamespace(roadClass=255, ramp=False))
     for k, v in flags.items():
       setattr(self["navStateSP"], k, v)
 
@@ -566,3 +576,46 @@ def test_nav_junction_merges_with_curve_targets(distance_env):
   write_snapshot(params, points=[{"latitude": 37.422, "longitude": -122.084, "distance_m": 40, "velocity": 12}])
   controller.update(NavSM(15, 60).tick(), True, False, 15., 0., 30.)
   assert controller.v_target == pytest.approx(20 / 3.6)
+
+
+def test_nav_junction_dead_reckons_between_repeated_phone_distances(distance_env):
+  # navStateSP repeats each ~1 Hz phone distance at 20 Hz with a new frameIndex: that must not undo the dead reckoning.
+  controller, _, now = distance_env
+  sm = NavSM(15, 100)
+  controller.update(sm.tick(), True, False, 15., 0., 30.)
+  for _ in range(20):
+    now[0] += 50_000_000
+    controller.update(sm.tick(), True, False, 15., 0., 30.)
+  assert controller.junction[0] == pytest.approx(85.)
+  now[0] += 50_000_000
+  controller.update(sm.tick(distance=86), True, False, 15., 0., 30.)  # a new phone distance re-latches
+  assert controller.junction[0] == pytest.approx(86.)
+
+
+def test_nav_junction_hold_refreshed_by_repeated_samples(distance_env):
+  # Stopped at the junction the phone distance stays put: fresh samples keep the latch, the distance is not re-read.
+  controller, _, now = distance_env
+  sm = NavSM(15, 30)
+  controller.update(sm.tick(), True, False, 15., 0., 30.)
+  for _ in range(80):  # 4 s at 0 m/s
+    now[0] += 50_000_000
+    controller.update(sm.tick(), True, False, 0., 0., 30.)
+  assert controller.junction is not None and controller.junction[0] == pytest.approx(30.)
+
+
+@pytest.mark.parametrize("age_ms,expected", [(1000, 85.), (0xFFFF, 100.), (20_000, 0.)])
+def test_nav_junction_latch_compensates_phone_age(distance_env, age_ms, expected):
+  controller, _, _ = distance_env
+  sm = NavSM(15, 100)
+  sm["navStateSP"].navState.ageMs = age_ms
+  controller.update(sm.tick(), True, False, 15., 0., 30.)
+  assert controller.junction[0] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("road_class,ramp,slows", [(0, False, False), (0, True, True), (1, False, True), (255, False, True)])
+def test_nav_junction_suppressed_on_motorway_mainline(distance_env, road_class, ramp, slows):
+  controller, _, _ = distance_env
+  sm = NavSM(10, 100, hasRoadAttributes=True)
+  sm["navStateSP"].roadAttributes.roadClass, sm["navStateSP"].roadAttributes.ramp = road_class, ramp
+  controller.update(sm.tick(), True, False, 28., 0., 33.)
+  assert controller.v_target == (pytest.approx(16 / 3.6) if slows else 0)

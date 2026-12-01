@@ -36,6 +36,7 @@ SOURCE = "tesla_ch_can"
 WS_TIMEOUT_S = 2.0  # shortcut: websocket-client applies it per socket read, not as a total deadline per frame
 MAX_WS_FRAME_BYTES = 65536
 DIAG_LOG_INTERVAL_S = 10.0
+VALID_FLIP_LOG_INTERVAL_S = 2.0  # valid/invalid flapping must not flood the log
 
 
 def _gcj_delta(lat: float, lon: float) -> tuple[float, float]:
@@ -353,7 +354,8 @@ class XlinkCompanionGpsPusher:
           if message["fix_age_ms"] is not None and message["fix_age_ms"] < COMPANION_MAX_AGE_MS:
             send(message)
             self.sent += 1
-            if last_tx_log is None or message["valid"] != last_tx_valid or log_now - last_tx_log >= DIAG_LOG_INTERVAL_S:
+            interval = VALID_FLIP_LOG_INTERVAL_S if message["valid"] != last_tx_valid else DIAG_LOG_INTERVAL_S
+            if last_tx_log is None or log_now - last_tx_log >= interval:
               cloudlog.info("xlink companion gps: %s", format_gps_diag("tx", message, peer, self.sent, self.dropped_stale))
               last_tx_log, last_tx_valid = log_now, message["valid"]
           else:

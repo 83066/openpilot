@@ -75,6 +75,7 @@ class Car:
 
   def __init__(self, CI=None, RI=None) -> None:
     self.can_sock = messaging.sub_sock('can', timeout=20)
+    self.ch_ble_sock = messaging.sub_sock('bleTurnIntent', conflate=False)  # Tesla CH CAN frames, one per message
     self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents'] +
                                   ['carControlSP', 'longitudinalPlanSP', *CONTEXT_SERVICES])
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'] + ['carParamsSP', 'carStateSP'])
@@ -203,7 +204,7 @@ class Car:
       self.can_log_mono_time = can_list[-1][0]
     # can frames carry pandad's CLOCK_BOOTTIME; SubMaster freshness uses CLOCK_MONOTONIC
     can_now, sm_now = (self.can_log_mono_time, self.can_log_mono_time) if REPLAY else (can_now_ns(), time.monotonic_ns())
-    urgent_sends = self.tesla_adapter.observe_can(can_list, can_now)
+    urgent_sends = self.tesla_adapter.observe_can(can_list, can_now, messaging.drain_sock(self.ch_ble_sock))
     if urgent_sends:
       self.can_callbacks[1](urgent_sends)
 

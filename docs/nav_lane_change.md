@@ -25,7 +25,7 @@ The Tesla adapter requires lateral control, valid CAN, no steering/gas/brake
 intervention, fresh model intent (200 ms), no existing blinker or lane change,
 a fresh neutral vehicle-bus stalk template (300 ms), and no fresh (750 ms) explicit CH
 block on the requested side. The pulse lasts at
-most 600 ms. The bus 1 CH 0x24A intent wins while it is signalling; a fresh (2 s) CH request that is
+most 600 ms. The CH 0x24A intent (ESP32 over BLE) wins while it is signalling; a fresh (2 s) CH request that is
 blocked only blocks navigation signalling in the opposite direction (and ends
 such a pulse), never the same direction. Actual vehicle blinker feedback
 starts the existing SP lane-change state machine. Both navigation-triggered and
@@ -35,7 +35,7 @@ and states 0/2/3/4 do not block; only fresh explicit CH blocks stop initiation.
 ## CH availability gate
 
 `TeslaLanePermissionCheck` checks `0x247.DAS_laneChangeState`, little-endian
-bits 50–55, read by card from 8-byte 0x247 frames on Panda bus 1 (CH gateway, `TeslaChCan` on):
+bits 50–55, read by card from 8-byte 0x247 frames the ESP32 relays over BLE (`ch_can_bled`, `TeslaChCan` on):
 
 | Value | Initiation permission |
 |---|---|

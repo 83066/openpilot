@@ -6,7 +6,7 @@ from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.cereal import messaging
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import BASE, MS, car_log_frame, make_adapter
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import BASE, CH, MS, car_log_frame, make_adapter
 from openpilot.selfdrive.ui.sunnypilot.onroad import lane_change_status as hud
 
 
@@ -94,13 +94,13 @@ def test_ch_gps_hud_decodes_only_fresh_valid_bus_one_frames():
     adapter.publish_state(state, now)
     return hud.ch_debug_lines(state.teslaLaneGate)[-1]
 
-  assert read(BASE, (0x309, position, 2), (0x2F8, motion[:7], 1)) == 'CH GPS: No data'
-  assert read(BASE, (0x309, position, 1), (0x2F8, motion, 1)) == (
+  assert read(BASE, (0x309, position, 2), (0x2F8, motion[:7], CH)) == 'CH GPS: No data'
+  assert read(BASE, (0x309, position, CH), (0x2F8, motion, CH)) == (
     'CH GPS: 37.123456,-122.456789 ±2.4 m / 36.0 km/h 90° HDOP 0.7')
-  assert read(BASE + 1_501 * MS, (0x2F8, motion, 1)) == 'CH GPS: 36.0 km/h 90° HDOP 0.7'
+  assert read(BASE + 1_501 * MS, (0x2F8, motion, CH)) == 'CH GPS: 36.0 km/h 90° HDOP 0.7'
   invalid_position = (int.from_bytes(position, "little") | 127 << 57).to_bytes(8, "little")
   invalid_motion = (int.from_bytes(motion, "little") | 1 << 53).to_bytes(8, "little")
-  assert read(BASE + 1_502 * MS, (0x309, invalid_position, 1), (0x2F8, invalid_motion, 1)) == 'CH GPS: No data'
+  assert read(BASE + 1_502 * MS, (0x309, invalid_position, CH), (0x2F8, invalid_motion, CH)) == 'CH GPS: No data'
 
 
 def test_ignored_reason_is_visible_and_font_does_not_shrink():

@@ -1,4 +1,5 @@
-"""Offline Params -> CarParamsSP -> bus 1 CH CAN over IPC -> card adapter -> Panda safety. No vehicle or radio I/O.
+"""Offline Params -> CarParamsSP -> ESP32 CH CAN BLE records -> ch_can_bled -> bleTurnIntent over IPC -> card adapter -> Panda
+safety. Vehicle bus frames ride the can socket as pandad sends them. No vehicle or radio I/O.
 
 Also covers the 0.6 s 0x24A confirmation, explicit-block-only 0x247 / 0x399 gating of the 0x249 pulse, 0x399 checksum and
 rolling-counter rejection, the 0x247 side-obstacle codes, the read-only 0x24A / 0x5D9 / 0x389 diagnostics and auto-overtake (0x239 lanes +
@@ -9,6 +10,7 @@ is after a suspend.
 
 python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ch_can_e2e
 """
+import struct
 import time
 from types import SimpleNamespace
 
@@ -22,10 +24,10 @@ from openpilot.cereal import log, messaging
 from openpilot.common.params import Params
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp, pandad_api_impl
-from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter
+from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter, ch_can_bled
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CONTEXT_SERVICES, TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import initialization_snapshot
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import (auto_frame, car_log_frame, intent_frame, lane_frame,
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import (CH, auto_frame, car_log_frame, intent_frame, lane_frame,
                                                                        status2_frame, visual_frame)
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_tesla_ch_overtake import lanes_frame, mux4_frame
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS, PULSE_NS, create_stalk_frame, stalk_checksum
@@ -43,7 +45,7 @@ def car_params(params):
 def run(suspend_ns: int):
   # pandad stamps can with CLOCK_BOOTTIME; emulate BOOTTIME = MONOTONIC + suspend_ns for the stamps, the adapter and sendcan.
   boottime_ns = lambda: time.monotonic_ns() + suspend_ns  # noqa: E731
-  card_adapter.can_now_ns = pandad_api_impl.boottime_ns = boottime_ns
+  card_adapter.can_now_ns = pandad_api_impl.boottime_ns = ch_can_bled.boottime_ns = boottime_ns
   with OpenpilotPrefix():
     params = Params()
     assert not params.get_bool("TeslaChCan") and not params.get_bool("TeslaChTurnSignal"), "both switches default off"
@@ -54,8 +56,10 @@ def run(suspend_ns: int):
     cp, cp_sp = car_params(params)
     assert cp_sp.flags == TeslaFlagsSP.CH_TURN_SIGNAL and cp_sp.safetyParam == TeslaSafetyFlagsSP.CH_TURN_SIGNAL
 
-    pm = messaging.PubMaster(["can", "sendcan", "modelV2"])  # msgq: a publisher created after the subscriber evicts it
+    pm = messaging.PubMaster(["can", "sendcan", "modelV2", "bleTurnIntent"])  # msgq: a publisher created after the subscriber evicts it
     sock = messaging.sub_sock("can", timeout=1000)
+    ble_sock = messaging.sub_sock("bleTurnIntent", conflate=False, timeout=1000)  # as card.py
+    ble_clock = ch_can_bled.ReceiveClock()
     sendcan_sock = messaging.sub_sock("sendcan", timeout=1000)
     sm = messaging.SubMaster(list(CONTEXT_SERVICES))
     adapter = TeslaCardAdapter("tesla", SimpleNamespace(CP=cp, CP_SP=cp_sp, CS=None), sm, params)
@@ -97,14 +101,24 @@ def run(suspend_ns: int):
         assert [(f.address, bytes(f.dat), f.src) for f in event.sendcan] == [(s.address, s.dat, s.src) for s in sends]
       return age_ns
 
-    def can(*frames):
-      with log.Event.from_bytes(can_list_to_can_capnp(list(frames))) as reader:
+    def record(address, data, record_type=ch_can_bled.RX):
+      """The ESP32's 20-byte notification: ID, DLC, flags, 8 data bytes, recordType, status, source millis."""
+      millis = (time.monotonic_ns() // 1_000_000) & 0xFFFFFFFF
+      return struct.pack("<IBB", address, len(data), 0) + data.ljust(8, b"\0") + struct.pack("<BBI", record_type, 0, millis)
+
+    def can(*frames, packets=()):
+      """CH frames as ESP32 records through ch_can_bled.relay onto bleTurnIntent; the rest on can. card.py drains both."""
+      with log.Event.from_bytes(can_list_to_can_capnp([f for f in frames if f[2] != CH])) as reader:
         event = reader.as_builder()
       event.logMonoTime += suspend_ns
       pm.send("can", event.to_bytes())
       strings = messaging.drain_sock_raw(sock, wait_for_one=True)
       assert strings, "can IPC did not arrive"
-      adapter.observe_can(can_capnp_to_list(strings))
+      packets = [*packets, *(record(address, data) for address, data, src in frames if src == CH)]
+      ch_can_bled.relay(packets, lambda frame, ns: pm.send("bleTurnIntent", ch_can_bled.ble_message("ESP32", frame, ns)), ble_clock)
+      ble = messaging.drain_sock(ble_sock, wait_for_one=bool(packets))
+      assert len(ble) == len(packets), "bleTurnIntent IPC did not arrive"
+      adapter.observe_can(can_capnp_to_list(strings), ble_messages=ble)
       sends = adapter.control_sends(cs, cc, sm_now_ns=time.monotonic_ns())  # card.py: can clock + SubMaster clock
       if sends:
         sendcan(sends)
@@ -138,8 +152,8 @@ def run(suspend_ns: int):
     assert can(intent_frame("none")) == []
     misparse = (intent_frame("left", dlc=1), intent_frame("left", src=0), intent_frame("left", src=2),
                 auto_frame(14, dlc=3), lane_frame(1, 21, dlc=7), car_log_frame(4, 99, 99, dlc=7), status2_frame(200, dlc=3),
-                car_log_frame(4, 99, 99, src=0), status2_frame(200, src=2))
-    assert can(*misparse) == [] and can(stock(), warning) == [], "short or foreign 0x24A must not trigger"
+                car_log_frame(4, 99, 99, src=0), status2_frame(200, src=2), intent_frame("left", src=1), lane_frame(29, src=1))
+    assert can(*misparse) == [] and can(stock(), warning) == [], "short, foreign or Vehicle bus 1 0x24A must not trigger"
     assert adapter.turn_signals.ch.direction == "none"
     state = gate()
     assert state.teslaLaneGate.rejectedFrames == 5 and state.laneChangeLeftAllowed and state.laneChangeRightAllowed
@@ -182,8 +196,8 @@ def run(suspend_ns: int):
     assert not state.laneChangeLeftAllowed and state.laneChangeLeftObstacle and state.laneTurnLeftBlocked, "0x247 7 must block"
     assert state.laneChangeRightAllowed and not adapter.lane_gate.ch_available(-1, card_adapter.can_now_ns())
     can(lane_frame(10, 9, alc=6, report=8), visual_frame("none", planner=5, offset=2), car_log_frame(4, 20, 0),
-        (0x5D9, bytes.fromhex("1003030000000000"), 1), car_log_frame(2), status2_frame(128 + 25),
-        (0x239, bytes.fromhex("52225b7e7b7dfab0"), 1), (0x239, bytes(8), 0))  # real HW4 0x239; bus 0 copy ignored
+        (0x5D9, bytes.fromhex("1003030000000000"), CH), car_log_frame(2), status2_frame(128 + 25),
+        (0x239, bytes.fromhex("52225b7e7b7dfab0"), CH), (0x239, bytes(8), 0))  # real HW4 0x239; bus 0 copy ignored
     gate_state = gate()
     lg = gate_state.teslaLaneGate
     assert gate_state.laneChangeLeftAllowed and gate_state.laneChangeRightAllowed and not gate_state.laneTurnLeftBlocked
@@ -198,6 +212,10 @@ def run(suspend_ns: int):
     state = gate()
     assert not state.laneChangeLeftAllowed and state.teslaLaneGate.autoLaneStatus == 11, "bad 0x399 cleared the veto"
     assert state.teslaLaneGate.rejectedFrames == 7, state.teslaLaneGate.rejectedFrames
+    # An ESP32 BOOT record (ch_can_bled publishes the same invalid bleTurnIntent on a BLE disconnect) disarms the intent.
+    assert can(intent_frame("none")) == [] and adapter.turn_signals.ch.armed
+    assert can(packets=[record(0, b"", ch_can_bled.BOOT)]) == [] and not adapter.turn_signals.ch.armed, "BOOT must disarm"
+    assert gate().teslaLaneGate.rejectedFrames == 8
     time.sleep(.8)
     lg = gate().teslaLaneGate
     assert not (lg.visualDebugFresh or lg.status2Fresh) and lg.carLogMux4Fresh and lg.carLogMux0Fresh, "0x5D9 uses 2.5 s"
@@ -208,8 +226,8 @@ def run(suspend_ns: int):
 
     # Auto-overtake: both 0x239 lanes, confirmed ordinary 0x238 road and a 0x5D9 lead 40 m ahead closing at 5 m/s,
     # held 3 s -> one left 0x249 pulse. Self-initiated: needs fresh valid modelV2 and raw 0x399 blind-spot clear (0).
-    ordinary_road = (0x238, bytes.fromhex("100000100000005a"), 1)  # gpsRoadMatch=1, roadClass=2, controlledAccess=0
-    highway_road = (0x238, bytes.fromhex("100000102000007a"), 1)  # gpsRoadMatch=1, roadClass=2, controlledAccess=1
+    ordinary_road = (0x238, bytes.fromhex("100000100000005a"), CH)  # gpsRoadMatch=1, roadClass=2, controlledAccess=0
+    highway_road = (0x238, bytes.fromhex("100000102000007a"), CH)  # gpsRoadMatch=1, roadClass=2, controlledAccess=1
     overtake = adapter.turn_signals.auto_overtake
     assert overtake.enabled, "TeslaAutoOvertake needs TeslaChCan and CH_TURN_SIGNAL"
     safety.set_timer(2_000_000)  # 1 s after the 0x24A clone, so Panda's 50 ms 0x249 TX rate limit allows the next one
@@ -275,17 +293,17 @@ def run(suspend_ns: int):
     params.put_bool("TeslaChTurnSignal", False, block=True)
     _, cp_sp_off = car_params(params)
     assert cp_sp_off.flags == 0 and cp_sp_off.safetyParam == 0
-    print("CH_CAN_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_DIAG_OVERTAKE_SENDCAN_OK", f"suspend={suspend_ns // 1_000_000_000}s",
+    print("CH_CAN_BLE_IPC_CARD_PANDA_MISPARSE_GATE_EXPIRY_OPTIN_DIAG_OVERTAKE_SENDCAN_OK", f"suspend={suspend_ns // 1_000_000_000}s",
           sends[0].dat.hex())
 
 
 def main():
-  original = card_adapter.can_now_ns, pandad_api_impl.boottime_ns
+  original = card_adapter.can_now_ns, pandad_api_impl.boottime_ns, ch_can_bled.boottime_ns
   try:
     for suspend_ns in (0, 10_000_000_000):
       run(suspend_ns)
   finally:
-    card_adapter.can_now_ns, pandad_api_impl.boottime_ns = original
+    card_adapter.can_now_ns, pandad_api_impl.boottime_ns, ch_can_bled.boottime_ns = original
 
 
 if __name__ == "__main__":

@@ -49,10 +49,10 @@ CAN_CHECK_KEYS = ("TeslaLanePermissionCheck", "TeslaLaneRequestCheck", "TeslaLan
                   "TeslaLaneTtcCheck", "TeslaLaneNearSideCheck")
 
 CAN_ROWS = (
-  ("TeslaChCan", tr_noop("CH CAN Frames (Bus 1)"),
-   tr_noop("Use stock Chassis CAN frames that a CAN gateway forwards to Panda bus 1: 0x24A turn intent, 0x247 lane " +
-           "change availability and 0x399 lane change status. Only 8-byte frames on bus 1 are used; other lengths and buses are " +
-           "ignored. Shows CH CAN debug info on the driving screen.")),
+  ("TeslaChCan", tr_noop("CH CAN Frames (Bluetooth)"),
+   tr_noop("Use stock Chassis CAN frames that the ESP32 selected under Bluetooth relays: 0x24A turn intent, 0x247 lane " +
+           "change availability, 0x399 lane change status, 0x5D9 targets, 0x239 lanes, 0x238 road, 0x389 and 0x309 / 0x2F8 GPS. " +
+           "Only 8-byte frames are used; Panda bus frames with the same IDs are ignored. Shows CH CAN debug info on the driving screen.")),
   ("TeslaChTurnSignal", tr_noop("CH CAN Turn Signals"),
    tr_noop("When 0x24A requests a lane change, send one turn-stalk pulse (0x249) while sunnypilot is engaged. " +
            "Requires CH CAN Frames. Takes effect on the next drive.")),

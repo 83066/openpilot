@@ -11,7 +11,7 @@ import time
 import pytest
 
 from openpilot.cereal import messaging
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import make_adapter
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import CH, make_adapter
 from openpilot.sunnypilot.system import ch_gps_xlink
 from openpilot.sunnypilot.system.ch_gps_xlink import (COMPANION_MAX_AGE_MS, MAX_WS_FRAME_BYTES, ChGpsBridge, XlinkCompanionGpsPusher,
                                                       companion_peer, companion_token, find_bgm1_peers, ws_connect)
@@ -25,11 +25,11 @@ PROC_TCP_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm-
 
 def position_frame(lat=LAT, lon=LON, acc_raw=9):
   lat_raw, lon_raw = round(lat * 1e6) & ((1 << 28) - 1), round(lon * 1e6) & ((1 << 29) - 1)
-  return (0x309, (lat_raw | lon_raw << 28 | acc_raw << 57).to_bytes(8, "little"), 1)
+  return (0x309, (lat_raw | lon_raw << 28 | acc_raw << 57).to_bytes(8, "little"), CH)
 
 
 def motion_frame(heading=358.28125, kph=2.109375, hdop_raw=6, flags=0):
-  return (0x2F8, (hdop_raw | round(heading * 128) << 8 | round(kph * 256) << 24 | flags << 53).to_bytes(8, "little"), 1)
+  return (0x2F8, (hdop_raw | round(heading * 128) << 8 | round(kph * 256) << 24 | flags << 53).to_bytes(8, "little"), CH)
 
 
 class Car:

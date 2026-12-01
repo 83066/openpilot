@@ -1,4 +1,4 @@
-"""Bus 1 CH CAN (0x24A / 0x247 / 0x399 / 0x5D9 / 0x389) -> TeslaCardAdapter -> 0x249 and the lane gate."""
+"""BLE CH CAN (0x24A / 0x247 / 0x399 / 0x5D9 / 0x389) -> TeslaCardAdapter -> 0x249 and the lane gate."""
 import itertools
 import time
 from types import SimpleNamespace
@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from openpilot.cereal import messaging
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter
-from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
+from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CH_BLE_SOURCE as CH, TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, sm_fresh, valid_tesla_checksum
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, STEP, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS
@@ -21,24 +21,24 @@ AUTO_COUNTER = itertools.count()
 ALL_BITS = (1 << 64) - 1
 
 
-def intent_frame(direction, src=1, dlc=8, noise=0xFC):
+def intent_frame(direction, src=CH, dlc=8, noise=0xFC):
   # Only data[7] & 3 carries the intent; the other bits must not change it.
   data = bytes((0xA5,) * 7) + bytes(((noise & 0xFC) | INTENT_RAW[direction],))
   return (0x24A, data[8 - dlc:] if dlc else b"", src)
 
 
-def lane_frame(lane, request=0, src=1, dlc=8, noise=True, alc=0, report=0):
+def lane_frame(lane, request=0, src=CH, dlc=8, noise=True, alc=0, report=0):
   value = (lane << 50) | (request << 40) | (alc << 12) | (report << 16) | ((ALL_BITS & ~LANE_FIELDS) if noise else 0)
   return (0x247, value.to_bytes(8, "little")[:dlc], src)
 
 
-def visual_frame(direction="none", planner=0, offset=0, src=1, dlc=8):
+def visual_frame(direction="none", planner=0, offset=0, src=CH, dlc=8):
   value = (planner << 28) | (offset << 14) | (INTENT_RAW[direction] << 56)
   value |= ALL_BITS & ~((0xF << 28) | (0x3 << 14) | (0xFF << 56))  # noise outside the decoded fields
   return (0x24A, value.to_bytes(8, "little")[:dlc], src)
 
 
-def car_log_frame(mux, left_raw=0, right_raw=0, alc=0, abort=0, src=1, dlc=8):
+def car_log_frame(mux, left_raw=0, right_raw=0, alc=0, abort=0, src=CH, dlc=8):
   if mux == 4:
     value = 4 | (left_raw << 28) | (right_raw << 40) | (0x5A5 << 4) | (0x3FF << 52)  # in-lane fields as noise
   elif mux == 0:
@@ -48,12 +48,12 @@ def car_log_frame(mux, left_raw=0, right_raw=0, alc=0, abort=0, src=1, dlc=8):
   return (0x5D9, value.to_bytes(8, "little")[:dlc], src)
 
 
-def status2_frame(raw, src=1, dlc=8):
+def status2_frame(raw, src=CH, dlc=8):
   value = (raw << 40) | (ALL_BITS & ~(0xFF << 40))
   return (0x389, value.to_bytes(8, "little")[:dlc], src)
 
 
-def auto_frame(auto, src=1, dlc=8, noise=True, counter=None, checksum_delta=0, blindspot=None):
+def auto_frame(auto, src=CH, dlc=8, noise=True, counter=None, checksum_delta=0, blindspot=None):
   """A 0x399 with a valid checksum and the next rolling counter unless counter / checksum_delta say otherwise.
   blindspot: raw (left, right) DAS_blindSpotRear levels (bits 4..5 / 6..7); noise alone sets both to 3 (SNA)."""
   counter = next(AUTO_COUNTER) & 0xF if counter is None else counter
@@ -248,7 +248,7 @@ class TestChCan(TestCase):
     adapter = make_adapter()
     adapter.observe_can([(BASE, [lane_frame(1), intent_frame("none")]), (BASE + 500 * MS, [auto_frame(12)])])
     # Unrelated and other-CH frames do not renew 0x247.
-    adapter.observe_can([(BASE + 700 * MS, [(0x331, bytes(8), 1), (0x24A, bytes(8), 1), auto_frame(0)])])
+    adapter.observe_can([(BASE + 700 * MS, [(0x331, bytes(8), 1), (0x24A, bytes(8), CH), auto_frame(0)])])
     gate = self.published(adapter, BASE + 760 * MS).teslaLaneGate
     self.assertEqual((gate.laneStatusFresh, gate.laneStatusSeen, gate.autoLaneStatusFresh), (False, True, True))
     self.assertEqual(gate.autoLaneStatus, 0)  # the 0x399 at +700 ms replaced the +500 ms sample
@@ -458,7 +458,7 @@ class TestChCan(TestCase):
       self.assertFalse(valid_tesla_checksum(0x399, capture[:k] + bytes((capture[k] ^ 0x10,)) + capture[k + 1:]))
     self.assertFalse(valid_tesla_checksum(0x399, capture[:7]))
     adapter = make_adapter()
-    adapter.observe_can([(BASE, [lane_frame(10), (0x399, capture, 1)])])
+    adapter.observe_can([(BASE, [lane_frame(10), (0x399, capture, CH)])])
     gate = self.published(adapter, BASE).teslaLaneGate
     self.assertEqual((gate.autoLaneStatus, gate.autoLaneStatusFresh, gate.rejectedFrames), (5, True, 0))
 
@@ -549,7 +549,7 @@ class TestChCan(TestCase):
     adapter.observe_can([(BASE - 200 * MS, [visual_frame("none")]),
                          (BASE, [visual_frame("left", planner=5, offset=2), lane_frame(10, alc=6, report=8),
                                  car_log_frame(4, left_raw=20, right_raw=0),
-                                 (0x5D9, bytes.fromhex("1003030000000000"), 1),  # real HW4 mux 0 capture
+                                 (0x5D9, bytes.fromhex("1003030000000000"), CH),  # real HW4 mux 0 capture
                                  status2_frame(128 + 25)])])
     state = self.published(adapter, BASE + 1)
     gate = state.teslaLaneGate
@@ -623,7 +623,7 @@ class TestChCan(TestCase):
     )):
       with self.subTest(payload=payload):
         now = BASE + k * 100 * MS
-        adapter.observe_can([(now, [(0x239, bytes.fromhex(payload), 1)])])
+        adapter.observe_can([(now, [(0x239, bytes.fromhex(payload), CH)])])
         gate = self.published(adapter, now + 750 * MS).teslaLaneGate
         decoded = (gate.leftLaneExists, gate.rightLaneExists, gate.virtualLaneWidth, gate.virtualLaneViewRange,
                    gate.virtualLaneC0, gate.leftLineUsage, gate.rightLineUsage, gate.leftFork, gate.rightFork)
@@ -634,7 +634,7 @@ class TestChCan(TestCase):
     gate = self.published(adapter, BASE + 951 * MS).teslaLaneGate
     self.assertFalse(gate.lanesFresh)
     self.assertEqual(gate.virtualLaneViewRange, 39)  # stale values stay readable
-    adapter.observe_can([(BASE + 1_000 * MS, [(0x239, bytes(7), 1), (0x239, bytes(8), 0)])])  # short / foreign: never parsed
+    adapter.observe_can([(BASE + 1_000 * MS, [(0x239, bytes(7), CH), (0x239, bytes(8), 0)])])  # short / foreign: never parsed
     gate = self.published(adapter, BASE + 1_000 * MS).teslaLaneGate
     self.assertEqual((gate.lanesFresh, gate.virtualLaneViewRange, gate.rejectedFrames), (False, 39, 1))
 
@@ -643,14 +643,14 @@ class TestChCan(TestCase):
                                                    ("842843832e00201f", 40.5, 52.1875, 46.5, 0.0, -1.3)):
       with self.subTest(payload=payload):
         adapter = make_adapter()
-        adapter.observe_can([(BASE, [(0x5D9, bytes.fromhex(payload), 1)])])
+        adapter.observe_can([(BASE, [(0x5D9, bytes.fromhex(payload), CH)])])
         gate = self.published(adapter, BASE).teslaLaneGate
         self.assertEqual((gate.carLogMux4Fresh, gate.leadTargetDx, gate.secondLeadTargetDx, gate.leftLaneTargetDx,
                           gate.rightLaneTargetDx, gate.leadTargetVxRelValid), (True, lead, second, left, right, True))
         self.assertAlmostEqual(gate.leadTargetVxRel, vx, places=4)
     for value, valid in ((4 | (0x3FF << 52), False), (4 | (16 << 4), False)):  # no lead or vx raw 0: invalid, 0 m/s
       adapter = make_adapter()
-      adapter.observe_can([(BASE, [(0x5D9, value.to_bytes(8, "little"), 1)])])
+      adapter.observe_can([(BASE, [(0x5D9, value.to_bytes(8, "little"), CH)])])
       gate = self.published(adapter, BASE).teslaLaneGate
       self.assertEqual((gate.leadTargetVxRelValid, gate.leadTargetVxRel), (valid, 0.0))
 
@@ -658,7 +658,7 @@ class TestChCan(TestCase):
     adapter = make_adapter()
     gate = self.published(adapter, BASE).teslaLaneGate
     self.assertEqual((gate.gpsPositionAgeMs, gate.gpsMotionAgeMs), (0, 0))  # never seen
-    adapter.observe_can([(BASE, [(0x309, bytes(8), 1)]), (BASE + 300 * MS, [(0x2F8, bytes(8), 1)])])
+    adapter.observe_can([(BASE, [(0x309, bytes(8), CH)]), (BASE + 300 * MS, [(0x2F8, bytes(8), CH)])])
     gate = self.published(adapter, BASE + 1_234 * MS + 999).teslaLaneGate
     self.assertEqual((gate.gpsPositionAgeMs, gate.gpsMotionAgeMs), (1_234, 934))
     gate = self.published(adapter, BASE - 1).teslaLaneGate  # publish clock behind the frame: clamped to 0

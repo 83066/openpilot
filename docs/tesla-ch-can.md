@@ -1,13 +1,29 @@
-# Tesla CH CAN（Panda bus 1）转向意图与变道门控
+# Tesla CH CAN（ESP32 蓝牙）转向意图与变道门控
 
-目标分支 dev-sp-npu。外部 CAN 网关（SANPO SPINE V8）把 2024 HW4 Model Y 的原车 Chassis（CH）总线汇聚到 C3 Panda `bus 1`，
-并用 `remap_id` 消除跨总线冲突（Vehicle 侧 1 字节 `0x24A` 改写为 `0x64A`，3 字节 `0x399` 改写为 `0x699`）。
-`card` 里的 `TeslaCardAdapter.observe_can()` 直接读取这些帧。原 ESP32 BLE 接收进程 `ble_turn_intentd`、
-`TeslaBleTurnSignalDevice` 参数和蓝牙页的 ESP32 选择项都已删除。
+目标分支 dev-sp-npu。2024 HW4 Model Y 原车 Chassis（CH）总线上的报文由一块 ESP32 通过 BLE 转给 C3，不再用外部 CAN 网关
+（SANPO SPINE V8，STM32）汇聚到 Panda `bus 1`。Panda `bus 1` 只剩 Vehicle 总线，网关的 `remap_id` 不再需要。
+Vehicle 总线自带的 1 字节 `0x24A`、3 字节 `0x399` 会原样出现在 `bus 1` 上，card 不再把 `bus 1` 的任何帧当作 CH 帧。
+
+## 蓝牙链路
+
+- 设置 → 蓝牙：先连上一台 ESP32，再打开「CH CAN Bluetooth device」，把地址写入 `TeslaChBleDevice`（字符串，默认空）。下次驾驶生效。
+- `ch_can_bled`（manager 进程，Tesla、onroad 且 `TeslaChBleDevice` 非空时运行，崩溃或断连后由 manager 重启）订阅 Nordic UART
+  服务 `6e400001-b5a3-f393-e0a9-e50e54dccaec` 的通知特征 `6e400003-…`，每条通知一帧：ID uint32 LE、DLC、flags（bit 0 扩展帧、
+  bit 1 RTR）、8 字节数据，之后是 2 个零字节（16 字节旧格式）或 recordType、status、源 millis uint32 LE（20 字节）。
+  recordType 0 接收帧、1 TX 诊断（忽略）、2 BOOT、3 BUS_OFF。格式错误的单条通知直接丢弃。
+- 只转发 flags 为 0 的标准数据帧，且 ID 属于 `ch_lane_gate.CH_ADDRESSES`：`0x24A`、`0x238`、`0x247`、`0x399`、`0x5D9`（全部 mux）、
+  `0x389`、`0x309`、`0x2F8`、`0x239`。ESP32 端用这 9 个 ID 过滤即可，不需要 DBC，解码全部在 card。
+- 每帧发一条 `bleTurnIntent`（Event 槽 138，字段 `chAddress` / `chData` / `chFlags` / `chReceivedNanos` / `sourceMillis` /
+  `sourceAddress`）。`chReceivedNanos` 是 `CLOCK_BOOTTIME`，与 pandad 的 `can` 同一时钟：有递增的源 millis 时按源时钟映射，
+  映射偏移每次最多向本地时钟修正经过时间的 2%，否则用本地到达时间；同一连接内严格递增。
+- BOOT / BUS_OFF 和断连（进程退出前）各发一条 `valid=False` 的 `bleTurnIntent`。card 把它当成一帧错误长度的 `0x24A`：解除武装、
+  计入 `rejectedFrames`，其他缓存按各自窗口自然过期。
+- card 每个循环 drain `bleTurnIntent`（不合并），在 `TeslaCardAdapter.observe_can` 里以伪总线 `CH_BLE_SOURCE = 64` 排在本批 `can` 帧之后处理；
+  这些帧不进入 CANParser。
 
 ## 报文约定
 
-只有 `src == 1` 且长度严格等于 8 的帧才是 CH 帧：
+只有经蓝牙到达（`CH_BLE_SOURCE`）且长度严格等于 8 的帧才是 CH 帧：
 
 | ID | 频率 | 字段 |
 | --- | --- | --- |
@@ -22,20 +38,20 @@
 
 防误解析：
 
-- bus 0 / 2 上的同 ID 帧完全忽略（bus 0 的 `0x399` 是 TrafficLight）。
-- bus 1 上长度不是 8 的 `0x24A`：不解析、不续期，并解除武装，下一次请求必须先见到无方向。
-- bus 1 上长度不是 8 的 `0x247` / `0x399` / `0x5D9` / `0x389`：不解析、不续期、也不撤销，已缓存状态按各自窗口自然过期。
+- Panda bus 0 / 1 / 2 上的同 ID 帧完全忽略（bus 0 的 `0x399` 是 TrafficLight，bus 1 的 `0x24A` / `0x399` 是 Vehicle 总线报文）。
+- 长度不是 8 的 CH `0x24A`：不解析、不续期，并解除武装，下一次请求必须先见到无方向。
+- 长度不是 8 的 CH `0x247` / `0x399` / `0x5D9` / `0x389`：不解析、不续期、也不撤销，已缓存状态按各自窗口自然过期。
   门控在缺数据时放行，所以撤销反而会放宽限制。长度错误的 `0x24A` 同样不会清掉已缓存的 `plannerState` / `offsetSide`。
 - 8 字节 `0x5D9` 的 mux 1/2/3 等是合法帧：直接忽略，不计入 `rejectedFrames`，也不续期 mux 0 / mux 4。
-- 每类错误长度帧都计入 `teslaLaneGate.rejectedFrames`，方便确认网关配置。
-- card 的 `can` 列表不带 IDE 位，所以 Python 无法区分标准帧和数值相同的扩展帧，只能依赖 bus + 长度。
+- 每类错误长度帧和蓝牙链路复位都计入 `teslaLaneGate.rejectedFrames`，方便确认 ESP32 配置。
+- 扩展帧和 RTR 帧在 `ch_can_bled` 就被丢弃。
 
-时间戳使用帧所属 `can` 消息的 `logMonoTime`，即 pandad 的 `nanos_since_boot()`（`CLOCK_BOOTTIME`）。休眠期间它继续计时，
+CH 时间戳使用 `bleTurnIntent.chReceivedNanos`（`CLOCK_BOOTTIME`，与 pandad `can` 的 `logMonoTime` 同源）。休眠期间它继续计时，
 `CLOCK_MONOTONIC` 不计时，所以休眠后它会领先 SubMaster 的 `time.monotonic_ns()`。CH 帧的年龄因此用同一时钟的 `can_now_ns()` 计算。
 card 发出的 `sendcan` 也用 `CLOCK_BOOTTIME` 打 `logMonoTime`：pandad 丢弃 `nanos_since_boot() - logMonoTime ≥ 1 s` 的 `sendcan`，
 用 `CLOCK_MONOTONIC` 打戳会在任何 ≥ 1 s 的休眠之后丢掉全部 `sendcan`。
 
-`0x399` 带校验和 `data[6] >> 4` 的 4 位滚动计数器。新鲜期内只接受模 16 的前进步长 1–7（正常 +1、`15 → 0` 回绕、网关最多漏 6 帧）；
+`0x399` 带校验和 `data[6] >> 4` 的 4 位滚动计数器。新鲜期内只接受模 16 的前进步长 1–7（正常 +1、`15 → 0` 回绕、链路最多漏 6 帧）；
 步长 0 是重复帧，8–15 是迟到的旧帧（例如 4 → 5 → 4 的步长是 15），都计入 `rejectedFrames`，不会续期也不会清掉障碍否决。
 过期后任何校验正确的帧都重新同步计数器。
 各类帧各自独立计时：`0x24A` 转向意图 2 s（`INTENT_FRESH_NS`）；`0x24A` 诊断、`0x247`、`0x399`、`0x389` 750 ms（`CH_FRESH_NS`）；
@@ -43,14 +59,14 @@ card 发出的 `sendcan` 也用 `CLOCK_BOOTTIME` 打 `logMonoTime`：pandad 丢�
 `behaviorReport` 没有单独的 fresh 标志，与 `laneStatus` / `requestStatus` 共用 `laneStatusFresh`。
 其他 CAN 帧不会续期或撤销它们。同一 `can` 消息里的多帧共用时间戳，按顺序逐帧处理。
 
-GPS HUD 从 bus 1 的 8 字节 `0x309` 读取经纬度和水平精度，从 `0x2F8` 读取地速、航向和 HDOP。
+GPS HUD 从蓝牙 CH 的 8 字节 `0x309` 读取经纬度和水平精度，从 `0x2F8` 读取地速、航向和 HDOP。
 两个报文各自按 1.5 秒判断新鲜度。缺失、超时或无效数据显示为「等待报文」。这些字段用于 HUD 诊断。
 
 ## 设置
 
 设置 → 转向 → 变道：
 
-- `TeslaChCan`（CH CAN 报文（Bus 1），默认关）：读取上述报文，驱动变道门控和 CH 意图跟踪；同时在驾驶界面显示 CH CAN 调试信息，
+- `TeslaChCan`（CH CAN 报文（蓝牙），默认关）：读取上述报文，驱动变道门控和 CH 意图跟踪；同时在驾驶界面显示 CH CAN 调试信息，
   不需要开 Developer UI。运行中切换约 1 秒内生效；关闭时立即清空缓存的 CH 状态。
 - `TeslaChTurnSignal`（CH CAN 转向灯，默认关，依赖 `TeslaChCan`）：允许 `0x24A` 触发 `0x249` 拨杆脉冲。
   它在指纹识别时写入 `CarParamsSP.flags` 的 `CH_TURN_SIGNAL` 和 Panda `safetyParam` 的 `CH_TURN_SIGNAL = 4096`，下次驾驶生效。
@@ -66,14 +82,14 @@ GPS HUD 从 bus 1 的 8 字节 `0x309` 读取经纬度和水平精度，从 `0x2
 
 `tesla.h` 的 `0x249` 克隆检查原来要求 `tesla_has_vehicle_bus`，现在改为 `tesla_has_vehicle_bus || tesla_ch_turn_signal`。
 其余检查全部保留：`controls_allowed`、300 ms 内的新鲜中性模板、只改方向/counter/checksum、counter 连续、方向只能是 2/6、
-checksum、≥50 ms 间隔、每 10 s 最多 30 帧。所以没有 `0x3DF` 指纹（无 `HAS_VEHICLE_BUS`）的网关车，在用户显式开启后也能发 `0x249`。
+checksum、≥50 ms 间隔、每 10 s 最多 30 帧。所以没有 `0x3DF` 指纹（无 `HAS_VEHICLE_BUS`）的车，在用户显式开启后也能发 `0x249`。
 
 ## 转向意图与仲裁（未变）
 
 先见到有效的无方向意图（原始值 1）才武装，再接受新的左/右边沿；原始值 0（无效）不武装并解除武装。等待新的 `0x249`
 模板期间方向反转会取消待发请求，必须重新见到无方向。意图超过 2 秒、错误长度的 `0x24A`、`TeslaChCan` 关闭、手动拨杆、相反方向灯、
 双闪或退出横向控制时停止请求。左/右意图必须以 10 Hz 连续保持至少 600 ms（相邻两帧间隔不超过 350 ms，否则重新计时）才确认，
-之后才可能发出 `0x249` 脉冲。CH 帧时间戳是 pandad 的 `CLOCK_BOOTTIME`，休眠后会领先 `CLOCK_MONOTONIC`，所以 CH 新鲜度用
+之后才可能发出 `0x249` 脉冲。CH 帧时间戳是 `CLOCK_BOOTTIME`，休眠后会领先 `CLOCK_MONOTONIC`，所以 CH 新鲜度用
 `can_now_ns()` 计时；`modelDataV2SP` / `navStateSP` 新鲜度实车用 SubMaster 的 `recv_time`（单调时钟），回放（`REPLAY`）时用
 `logMonoTime`，与回放的 CAN 日志时间同源。必须有有效 CAN、原车中性拨杆模板（250 ms 内且在意图之后）和 UI_warning `0x311`（500 ms 内）。
 
@@ -258,7 +274,7 @@ tools/tesla_ch_side_audit.py <rlog> [--threshold 8] [--csv out.csv]
 tools/tesla_ch_side_audit.py --self-test
 ```
 
-按时间输出 bus 1 的 `0x5D9`（mux 4 L/R Dx、mux 0 alc/abort）、`0x247`、`0x24A`、`0x399`、`0x389`、`0x3E9`、`0x5E9`（m329/m271/m272），
+按时间输出 CH（`bleTurnIntent`，旧网关日志为 bus 1）的 `0x5D9`（mux 4 L/R Dx、mux 0 alc/abort）、`0x247`、`0x24A`、`0x399`、`0x389`、`0x3E9`、`0x5E9`（m329/m271/m272），
 bus 0/2 的 AP-PARTY `0x39B`，以及 `carState`（vEgo、转向灯、盲区、cruise）。它标出场景 1：新鲜的同侧 `0 < Dx <= threshold`
 （mux 4 在 2.5 s 内），且至少一个新鲜（750 ms 内）的原始 CAN 盲区来源（`0x399` / `0x39B` 电平 0）报告同侧无车、
 没有新鲜来源（`0x399`、`0x39B`、有效的 `carState`）报警的时间窗。`carState` 只作报警证据：Tesla CarState 把 SNA 3 折叠为
@@ -268,8 +284,8 @@ False，所以它的 False 不算无车，`valid=False` 的 `carState` 整条忽
 同一 `can` 消息里的帧先全部应用，再判定窗口。
 `0x3E9` / `0x5E9` 布局取自 talas9/tesla-can-signal-db 的 Model Y 2026.26.6.5（提交 4850104d）VEH/CH DBC，未在本车逐位核验。
 
-`bleTurnIntent`（Event 槽 138）和 `services.py` 里的同名服务保留，但已经没有发布者，只用于回放旧日志。
-用新代码重跑旧 BLE 日志不会复现当时的 CH 行为，因为那些日志的 bus 1 上没有 CH 帧。
+`process_replay` 的 card 配置不发布 `bleTurnIntent`，所以回放不复现 CH 行为。网关时期日志的 CH 帧在 bus 1 上，
+新代码不再读取；11 月 26 日以前的 ESP32 日志 `chReceivedNanos` 是 `CLOCK_MONOTONIC`，休眠后与 `can` 时钟不一致。
 
 ### 11 月 27 日 C3XL 日志回放
 
@@ -295,4 +311,4 @@ python tools/tesla_ch_side_audit.py --self-test
 `ch_lane_overlay_e2e` 在 Xvfb 下用 raylib 实际绘制卡片并检查分隔线像素颜色。
 
 E2E 使用隔离的 Params/IPC：序列化的 `can` 消息 → `can_capnp_to_list` → card 适配器 → 编译后的 Panda 安全库，不向真实 CAN 发包。
-网关实际转发、车辆实际灯光和 Chassis 总线上是否也有 `0x249`/`0x311`/`0x3C2`/`0x3DF` 冲突，仍需在实车 bus 1 抓包确认。
+ESP32 实际转发的 ID / 频率 / 丢包、蓝牙延迟和车辆实际灯光仍需实车确认。拆掉网关后 Vehicle 总线必须直接接到 Panda bus 1，否则 `0x249` 模板和发送都会中断。

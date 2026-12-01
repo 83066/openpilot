@@ -4,7 +4,8 @@
   tools/tesla_ch_side_audit.py <rlog | route> [--threshold 8] [--lookahead 10] [--csv out.csv]
   tools/tesla_ch_side_audit.py --self-test
 
-Prints a change-only timeline of bus 1 CH frames (0x5D9 mux 4/0, 0x247, 0x24A, 0x399, 0x389, 0x3E9, 0x5E9),
+Prints a change-only timeline of CH frames (0x5D9 mux 4/0, 0x247, 0x24A, 0x399, 0x389, 0x3E9, 0x5E9) from bleTurnIntent
+(ESP32 over BLE, stamped at publish) or, in older gateway logs, bus 1,
 AP-PARTY 0x39B on bus 0/2 and carState, then lists Scenario 1 windows: fresh 0 < same-side Dx <= threshold while at
 least one fresh raw CAN source (0x399, 0x39B level 0) reports that side clear and none (0x399, 0x39B, valid carState)
 reports a warning, with the lead time until 0x399 / 0x39B blindSpotRear first turns 1/2 (3 = SNA is never a warning).
@@ -87,6 +88,10 @@ def iter_samples(events):
         decoded = decode(frame.address, frame.src, bytes(frame.dat))
         if decoded is not None:
           yield event.logMonoTime, *decoded
+    elif which == "bleTurnIntent" and event.valid and event.bleTurnIntent.chFlags == 0:
+      decoded = decode(event.bleTurnIntent.chAddress, CH_BUS, bytes(event.bleTurnIntent.chData))
+      if decoded is not None:
+        yield event.logMonoTime, *decoded
     elif which == "carState" and event.valid:  # invalid carState is never evidence
       cs = event.carState
       yield event.logMonoTime, "carState", {
@@ -308,6 +313,15 @@ def _self_test() -> None:
       rows, ws = audit(iter_samples(LogReader(path, sort_by_time=True)))
       assert spans(ws) == expected, (valid, spans(ws))
       assert any(source == "carState" for _, source, _ in rows) == valid, rows
+
+  # (i) bleTurnIntent CH frames decode like bus 1 ones; an invalid one (ESP32 BOOT / BLE disconnect) carries no frame.
+  def ble(t, address, value, valid=True):
+    msg = messaging.new_message("bleTurnIntent", valid=valid)
+    msg.logMonoTime = t
+    msg.bleTurnIntent.chAddress, msg.bleTurnIntent.chData = address, value.to_bytes(8, "little")
+    return msg
+  samples = list(iter_samples([ble(1 * s, 0x5D9, mux4(3.0, 0)), ble(2 * s, 0x5D9, mux4(3.0, 0), valid=False)]))
+  assert [sample[:2] for sample in samples] == [(1 * s, "ch5D9m4"), (2 * s, None)], samples
   print("TESLA_CH_SIDE_AUDIT_SELF_TEST_OK")
 
 

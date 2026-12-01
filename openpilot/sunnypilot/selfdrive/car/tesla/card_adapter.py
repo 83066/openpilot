@@ -10,8 +10,7 @@ from typing import Any, NamedTuple
 
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.common.clock import boottime_ns
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (TeslaChLaneGate, GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS,
-                                                                   LANES_ADDRESS)
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_ADDRESSES, VISUAL_DEBUG_ADDRESS as CH_INTENT_ADDRESS, TeslaChLaneGate
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import TurnSignalArbiter
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, decode_intent
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (DIRECTION_CODES as OVERTAKE_DIRECTION_CODES,
@@ -30,12 +29,10 @@ LIGHTING_STALE_NS = 2_000_000_000
 LIGHTING_MESSAGE = "ID3F5VCFRONT_lighting"
 DISPLAY_MESSAGE = "UI_status2"
 CONTEXT_SERVICES = ("selfdriveStateSP", "radarState", "modelV2", "modelDataV2SP", "navStateSP")
-# Stock Chassis bus frames a CAN gateway forwards to Panda bus 1. Vehicle-bus frames with the same IDs are
-# shorter (0x24A 1 byte, 0x399 3 bytes) or remapped by the gateway, so only 8-byte frames are CH frames.
-CH_BUS = 1
+# Stock Chassis bus frames arrive over BLE (ch_can_bled -> bleTurnIntent), never from Panda: bus 1 is the Vehicle bus,
+# whose own 0x24A (1 byte) and 0x399 (3 bytes) must not be read as CH frames. Only 8-byte frames are CH frames.
+CH_BLE_SOURCE = 64  # pseudo can source; pandad sources are 0-3, +128 returned, +192 rejected
 CH_DLC = 8
-CH_INTENT_ADDRESS = 0x24A
-CH_ADDRESSES = (CH_INTENT_ADDRESS, 0x238, 0x247, 0x399, 0x5D9, 0x389, GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS)
 DIRECTION_CODES = {"invalid": 0, "none": 0, "left": 1, "right": 2}
 
 
@@ -90,6 +87,20 @@ def speed_limit_context(sm, now: float, enabled: bool) -> tuple[float, bool]:
   target = float(plan.speedLimit.teslaTarget)
   valid = _plan_valid(sm, now) and enabled and target > 0.0
   return (target if valid else 0.0, valid)
+
+
+def ble_can_list(messages) -> list:
+  """bleTurnIntent messages, in arrival order, as can_list entries on CH_BLE_SOURCE stamped on the can clock.
+  An invalid message (ESP32 BOOT / BUS_OFF, BLE disconnect) becomes an empty 0x24A: like any wrong-length CH frame it
+  disarms the intent, and cached gate frames expire on their own."""
+  entries = []
+  for message in messages:
+    ble = message.bleTurnIntent
+    if not message.valid:
+      entries.append((0, [(CH_INTENT_ADDRESS, b"", CH_BLE_SOURCE)]))
+    elif ble.chFlags == 0:
+      entries.append((ble.chReceivedNanos, [(ble.chAddress, bytes(ble.chData), CH_BLE_SOURCE)]))
+  return entries
 
 
 class TeslaCardAdapter:
@@ -149,7 +160,7 @@ class TeslaCardAdapter:
                    int(values["VCFRONT_lowBeamRightStatus"]) == 1)
     return low_beam_on and not bool(values["VCFRONT_lowBeamsOnForDRL"])
 
-  def observe_can(self, can_list, now_ns: int | None = None) -> list:
+  def observe_can(self, can_list, now_ns: int | None = None, ble_messages=()) -> list:
     if not self.enabled:
       return []
     self._apply_pending_config()
@@ -163,9 +174,9 @@ class TeslaCardAdapter:
     state = getattr(self.car_interface, "CS", None)
     update_template = getattr(state, "update_speed_button_template", None)
 
-    for mono_time, frames in can_list:
+    for mono_time, frames in can_list + ble_can_list(ble_messages):
       for address, data, source in frames:
-        if source == CH_BUS and address in CH_ADDRESSES:
+        if source == CH_BLE_SOURCE and address in CH_ADDRESSES:
           self._observe_ch(mono_time, address, data)
         self.turn_signals.observe_frame(mono_time, address, data, source)
         if self.ambient is not None:
@@ -188,7 +199,7 @@ class TeslaCardAdapter:
     self.lane_gate.observe_status(address, data, mono_time)  # 0x24A also carries read-only planner diagnostics
 
   def configure_ch(self, enabled: bool, turn_signal: bool, auto_overtake: bool = False) -> None:
-    """TeslaChCan selects bus 1 CH frames; 0x24A may also pulse 0x249 when the CH_TURN_SIGNAL CarParamsSP flag is set.
+    """TeslaChCan selects BLE CH frames; 0x24A may also pulse 0x249 when the CH_TURN_SIGNAL CarParamsSP flag is set.
     TeslaAutoOvertake needs both."""
     if not enabled and self.lane_gate.enabled:
       self.lane_gate.reset()

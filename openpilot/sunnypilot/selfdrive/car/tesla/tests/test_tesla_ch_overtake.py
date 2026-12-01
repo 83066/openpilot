@@ -14,7 +14,7 @@ from unittest import TestCase
 
 from openpilot.cereal import messaging
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import TeslaChLaneGate
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import auto_frame, intent_frame, lane_frame, make_adapter
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import CH, auto_frame, intent_frame, lane_frame, make_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import PULSE_NS, create_stalk_frame
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
@@ -26,7 +26,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (
 STEP = 50 * MS
 
 
-def lanes_frame(left=True, right=True, view=60, width_raw=5, left_fork=0, right_fork=0, left_usage=2, right_usage=2, src=1):
+def lanes_frame(left=True, right=True, view=60, width_raw=5, left_fork=0, right_fork=0, left_usage=2, right_usage=2, src=CH):
   """0x239 DAS_lanes: bit 0 left lane, bit 1 right lane, width raw bits 4..7, view range byte 1, line usage bits 48..51
   (2 FUSED), forks bits 52..55."""
   value = (int(left) | int(right) << 1 | width_raw << 4 | view << 8 | 100 << 16 | left_usage << 48 | right_usage << 50 |
@@ -34,7 +34,7 @@ def lanes_frame(left=True, right=True, view=60, width_raw=5, left_fork=0, right_
   return (0x239, value.to_bytes(8, "little"), src)
 
 
-def mux4_frame(lead_m=0.0, second_m=0.0, left_m=0.0, right_m=0.0, vx=None, src=1):
+def mux4_frame(lead_m=0.0, second_m=0.0, left_m=0.0, right_m=0.0, vx=None, src=CH):
   """0x5D9 mux 4: in-lane lead / 2nd lead dx, side target dx (0.0625 m) and lead vxRel (0.1 m/s - 51.1; raw 0 invalid)."""
   raw = lambda m: int(round(m / 0.0625))  # noqa: E731
   vx_raw = int(round((vx + 51.1) / 0.1)) if vx is not None else 0
@@ -406,8 +406,8 @@ class TestOvertakePulse(TestCase):
     self.adapter.turn_signals.sm.logMonoTime['modelDataV2SP'] = t  # modelDataV2SP and modelV2 stay fresh
     self.adapter.turn_signals.sm.logMonoTime['modelV2'] = t
     # Matched ordinary road, map class 2, Tesla additive checksum.
-    frames = [(0x238, bytes.fromhex("100000100000005a"), 1), lanes_frame(), lane_frame(10), auto_frame(8, blindspot=blindspot), (0x249, stock(self.counter & 15), 1),
-              (0x311, warning(), 0), *extra]
+    frames = [(0x238, bytes.fromhex("100000100000005a"), CH), lanes_frame(), lane_frame(10), auto_frame(8, blindspot=blindspot),
+              (0x249, stock(self.counter & 15), 1), (0x311, warning(), 0), *extra]
     if mux4:
       frames.append(mux4_frame(40.0, vx=-5.0))
     self.adapter.observe_can([(t, frames)])

@@ -892,6 +892,14 @@ msgstr "仅限 Tesla。手机导航模型预测变道时自动打转向灯，并
 msgid "Bluetooth"
 msgstr "蓝牙"
 
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bluetooth.py
+msgid "CH CAN Bluetooth device"
+msgstr "CH CAN 蓝牙设备"
+
+#: openpilot/selfdrive/ui/sunnypilot/layouts/settings/bluetooth.py
+msgid "Connect one ESP32 CH CAN device, then enable to receive CH CAN frames over Bluetooth. Takes effect on the next drive."
+msgstr "先连接一台 ESP32 CH CAN 设备，再开启，即可通过蓝牙接收 CH CAN 报文。下次驾驶生效。"
+
 msgid "Nearby BLE devices"
 msgstr "附近的 BLE 设备"
 
@@ -1597,12 +1605,12 @@ msgid "Per-camera HEVC bitrate (road + wide, total is 2x). Default 2 Mbps per ca
 msgstr "单路相机 HEVC 编码码率（主摄+广角共两路，总码率 ×2）。默认每路 2 Mbps（合计约 4 Mbps），更高码率需要更稳的 Wi-Fi 或 USB 共享网络。"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
-msgid "CH CAN Frames (Bus 1)"
-msgstr "CH CAN 报文（Bus 1）"
+msgid "CH CAN Frames (Bluetooth)"
+msgstr "CH CAN 报文（蓝牙）"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
-msgid "Use stock Chassis CAN frames that a CAN gateway forwards to Panda bus 1: 0x24A turn intent, 0x247 lane change availability and 0x399 lane change status. Only 8-byte frames on bus 1 are used; other lengths and buses are ignored. Shows CH CAN debug info on the driving screen."
-msgstr "使用 CAN 网关转发到 Panda bus 1 的原车底盘 CAN 报文：0x24A 转向意图、0x247 变道可用、0x399 变道状态。仅使用 bus 1 上 8 字节的帧，其他长度或总线一律忽略。开启后驾驶界面显示 CH CAN 调试信息。"
+msgid "Use stock Chassis CAN frames that the ESP32 selected under Bluetooth relays: 0x24A turn intent, 0x247 lane change availability, 0x399 lane change status, 0x5D9 targets, 0x239 lanes, 0x238 road, 0x389 and 0x309 / 0x2F8 GPS. Only 8-byte frames are used; Panda bus frames with the same IDs are ignored. Shows CH CAN debug info on the driving screen."
+msgstr "使用蓝牙页所选 ESP32 转发的原车底盘 CAN 报文：0x24A 转向意图、0x247 变道可用、0x399 变道状态、0x5D9 目标、0x239 车道、0x238 道路、0x389 以及 0x309 / 0x2F8 GPS。仅使用 8 字节的帧；Panda 总线上的同 ID 帧一律忽略。开启后驾驶界面显示 CH CAN 调试信息。"
 
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py
 msgid "CH CAN Turn Signals"

@@ -22,7 +22,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad import ch_lane_overlay as overlay
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import draw_lane_change_status
 from openpilot.selfdrive.ui.sunnypilot.onroad.model_renderer import ModelRendererSP
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import lane_frame, make_adapter
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import CH, lane_frame, make_adapter
 from openpilot.system.ui.lib.application import gui_app
 
 BASE = 50_000_000_000
@@ -34,7 +34,7 @@ def mux4(lead_m=0.0, second_m=0.0, left_m=0.0, right_m=0.0, vx=None):
   raw = lambda m: int(round(m / 0.0625))  # noqa: E731
   vx_raw = int(round((vx + 51.1) / 0.1)) if vx is not None else 0
   value = 4 | raw(lead_m) << 4 | raw(second_m) << 16 | raw(left_m) << 28 | raw(right_m) << 40 | vx_raw << 52
-  return (0x5D9, value.to_bytes(8, "little"), 1)
+  return (0x5D9, value.to_bytes(8, "little"), CH)
 
 
 def near(pixel, rgb, tol=40):
@@ -88,7 +88,7 @@ def main(out_path: str) -> None:
     model._ch_styles_frame, model._ch_styles = -1, None
 
     # 1) Real 0x239 (right lane only), 0x247 allows both sides, 0x5D9 lead 16.5 m closing at 2.3 m/s, 2nd lead 24 m.
-    adapter.observe_can([(BASE, [(0x239, REAL_0x239, 1), lane_frame(10), mux4(16.5, 24.0, 45.0, 0.0, vx=-2.3)])])
+    adapter.observe_can([(BASE, [(0x239, REAL_0x239, CH), lane_frame(10), mux4(16.5, 24.0, 45.0, 0.0, vx=-2.3)])])
     publish(BASE)
     gate = sm["carStateSP"].teslaLaneGate
     assert gate.lanesFresh and gate.rightLaneExists and not gate.leftLaneExists and gate.carLogMux4Fresh, gate
@@ -116,7 +116,7 @@ def main(out_path: str) -> None:
 
     # 2) Both lanes, left blind spot: left divider turns grey, right stays green.
     both = bytes((REAL_0x239[0] | 1,)) + REAL_0x239[1:]
-    adapter.observe_can([(BASE + 100 * MS, [(0x239, both, 1), lane_frame(10)])])
+    adapter.observe_can([(BASE + 100 * MS, [(0x239, both, CH), lane_frame(10)])])
     publish(BASE + 100 * MS, blind_left=True)
     image = frame()
     left, right = rl.get_image_color(image, left_div, sample_y), rl.get_image_color(image, right_div, sample_y)
@@ -128,13 +128,13 @@ def main(out_path: str) -> None:
     rl.unload_image(image)
 
     # 2b) Solid line / AP inactive: right line marking type (requestStatus=16) turns right grey, AP inactive (4) turns both grey.
-    adapter.observe_can([(BASE + 120 * MS, [(0x239, both, 1), lane_frame(10, 16)])])
+    adapter.observe_can([(BASE + 120 * MS, [(0x239, both, CH), lane_frame(10, 16)])])
     publish(BASE + 120 * MS)
     image = frame()
     left, right = rl.get_image_color(image, left_div, sample_y), rl.get_image_color(image, right_div, sample_y)
     assert near(left, overlay.GREEN) and near(right, overlay.GREY), (left, right)
     rl.unload_image(image)
-    adapter.observe_can([(BASE + 140 * MS, [(0x239, both, 1), lane_frame(4)])])
+    adapter.observe_can([(BASE + 140 * MS, [(0x239, both, CH), lane_frame(4)])])
     publish(BASE + 140 * MS)
     image = frame()
     left, right = rl.get_image_color(image, left_div, sample_y), rl.get_image_color(image, right_div, sample_y)

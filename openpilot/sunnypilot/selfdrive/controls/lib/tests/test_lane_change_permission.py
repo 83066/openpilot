@@ -33,7 +33,7 @@ class TestLanePermission(OpenpilotTestCase):
         blocks, ignored = describe_lane_gate(state.teslaLaneGate, side)
         shown = [r for r in blocks + ignored if r.startswith(f'0x247 availability={status}:')]
         assert len(shown) == (status not in available), (status, side, blocks, ignored)
-    # Only an explicit, fresh bus 1 CH status may block: no/expired/foreign/short data leaves lane changes allowed.
+    # Only an explicit, fresh BLE CH status may block: no/expired/foreign (incl. Vehicle bus 1)/short data leaves lane changes allowed.
     adapter.observe_can([(STAMP + 100, [lane_frame(14)])])
     adapter.publish_state(state, STAMP + 101)
     assert not state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
@@ -44,7 +44,7 @@ class TestLanePermission(OpenpilotTestCase):
     adapter.publish_state(state, STAMP - 1)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     later = STAMP + 800_000_000
-    adapter.observe_can([(later, [lane_frame(14, src=0), lane_frame(14, src=2), lane_frame(14, dlc=7)])])
+    adapter.observe_can([(later, [lane_frame(14, src=0), lane_frame(14, src=1), lane_frame(14, src=2), lane_frame(14, dlc=7)])])
     adapter.publish_state(state, later)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
     adapter.observe_can([(later, [lane_frame(14)])])

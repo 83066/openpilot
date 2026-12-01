@@ -1,8 +1,12 @@
+import re
+import time
 from dataclasses import dataclass
 from functools import cached_property
 
 from jeepney import DBusAddress, new_method_call
+from jeepney.bus_messages import MatchRule, message_bus
 from jeepney.io.blocking import open_dbus_connection
+from jeepney.low_level import HeaderFields
 from jeepney.wrappers import Properties
 
 BLUEZ = "org.bluez"
@@ -93,3 +97,72 @@ class BluetoothManager:
     device = DBusAddress(path, bus_name=BLUEZ, interface=DEVICE)
     self._bus.send_and_get_reply(new_method_call(device, "Connect" if connected else "Disconnect"), timeout=25)
     return self.refresh()
+
+  def notifications(self, address: str, service_uuid: str, characteristic_uuid: str, seconds: float | None = None):
+    if re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", address) is None:
+      raise ValueError("An explicit BLE peer address is required")
+    state = self.refresh()
+    if not state.powered:
+      raise ConnectionError("Bluetooth is not powered")
+    deadline = time.monotonic() + 10
+    try:
+      while True:
+        objects = self._objects()
+        paths = [path for path, interfaces in objects.items() if DEVICE in interfaces and
+                 interfaces[DEVICE]["Address"][1].upper() == address.upper() and
+                 interfaces[DEVICE]["Adapter"][1] == self._adapter_path]
+        if paths:
+          break
+        if time.monotonic() >= deadline:
+          raise TimeoutError("The selected BLE peer was not found")
+        if not self._scanning:
+          self.start_scan()
+        time.sleep(.1)
+    finally:
+      if self._scanning:
+        self.stop_scan()
+    peer = paths[0]
+    props = objects[peer][DEVICE]
+    if not props["Connected"][1]:
+      self.set_connected(peer, True)
+    deadline = time.monotonic() + 10
+    while True:
+      objects = self._objects()
+      if objects[peer][DEVICE]["ServicesResolved"][1]:
+        break
+      if time.monotonic() >= deadline:
+        raise TimeoutError("BLE GATT service discovery did not finish")
+      time.sleep(.1)
+    service_interface = "org.bluez.GattService1"
+    characteristic_interface = "org.bluez.GattCharacteristic1"
+    services = {path for path, interfaces in objects.items() if service_interface in interfaces and
+                interfaces[service_interface]["Device"][1] == peer and
+                interfaces[service_interface]["UUID"][1].lower() == service_uuid.lower()}
+    characteristics = [path for path, interfaces in objects.items() if characteristic_interface in interfaces and
+                       interfaces[characteristic_interface]["Service"][1] in services and
+                       interfaces[characteristic_interface]["UUID"][1].lower() == characteristic_uuid.lower() and
+                       "notify" in interfaces[characteristic_interface]["Flags"][1]]
+    if len(characteristics) != 1:
+      raise ValueError("The selected BLE peer does not expose the expected notification characteristic")
+    characteristic = characteristics[0]
+    rule = MatchRule(type="signal", interface="org.freedesktop.DBus.Properties", member="PropertiesChanged", path_namespace=peer)
+    with open_dbus_connection(bus="SYSTEM") as monitor:
+      monitor.send_and_get_reply(message_bus.AddMatch(rule), timeout=10)
+      with monitor.filter(rule, bufsize=128) as signals:
+        monitor.send_and_get_reply(new_method_call(
+          DBusAddress(characteristic, bus_name=BLUEZ, interface=characteristic_interface), "StartNotify"), timeout=10)
+        deadline = time.monotonic() + seconds if seconds is not None else float("inf")
+        while time.monotonic() < deadline:
+          while signals:
+            message = signals.popleft()
+            interface, changed, invalidated = message.body
+            path = message.header.fields[HeaderFields.path]
+            if path == peer and interface == DEVICE and ("Connected" in invalidated or
+                ("Connected" in changed and not changed["Connected"][1])):
+              raise ConnectionError("The BLE peer disconnected")
+            if path == characteristic and interface == characteristic_interface and "Value" in changed:
+              yield bytes(changed["Value"][1])
+          try:
+            monitor.recv_messages(timeout=min(1, max(0, deadline - time.monotonic())))
+          except TimeoutError:
+            pass

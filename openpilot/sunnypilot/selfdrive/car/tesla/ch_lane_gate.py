@@ -1,6 +1,6 @@
 """Tesla CH 0x247 / 0x399 lane-change permission, obstacle and junction-turn veto gate.
 
-The frames come from Panda bus 1, where a CAN gateway forwards the stock Chassis bus; only 8-byte frames are CH frames.
+The frames come from the stock Chassis bus through an ESP32 over BLE (ch_can_bled); only 8-byte frames are CH frames.
 0x5D9 mux 4 can optionally veto a lane-change start. The other diagnostic fields are read-only.
 
 carStateSP carries the raw inputs (teslaLaneGate) plus boolean verdicts at 100 Hz. Reason text is never built there:
@@ -17,6 +17,9 @@ CAR_LOG_FRESH_NS = 2_500_000_000  # 0x5D9 cycles 5 muxes at ~5 Hz, so each mux r
 LANE_ADDRESS, AUTO_LANE_ADDRESS = 0x247, 0x399
 VISUAL_DEBUG_ADDRESS, CAR_LOG_ADDRESS, STATUS2_ADDRESS = 0x24A, 0x5D9, 0x389
 GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS = 0x309, 0x2F8, 0x239
+# Every Chassis bus frame card reads; ch_can_bled relays only these.
+CH_ADDRESSES = (VISUAL_DEBUG_ADDRESS, 0x238, LANE_ADDRESS, AUTO_LANE_ADDRESS, CAR_LOG_ADDRESS, STATUS2_ADDRESS,
+                GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS)
 # Other 0x5D9 muxes are valid frames that are not decoded.
 DIAGNOSTIC_KEYS = (LANE_ADDRESS, VISUAL_DEBUG_ADDRESS, STATUS2_ADDRESS, (CAR_LOG_ADDRESS, 0), (CAR_LOG_ADDRESS, 4),
                    GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS, 0x238)

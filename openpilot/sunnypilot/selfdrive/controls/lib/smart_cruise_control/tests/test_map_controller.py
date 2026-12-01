@@ -455,3 +455,114 @@ def test_malformed_osm_targets_clear_without_throwing(distance_env, payload):
   params.put("MapTargetVelocities", payload, block=True)
   controller.update(gps_feed(), True, False, 25., 0., 30.)
   assert controller.v_target == 0
+
+
+def write_profile(params, curvatures, sample_ns=10_000_000_000, offset=0.):
+  params.put("NavMapTargetVelocities", json.dumps({"sample_time_ns": sample_ns, "valid_until_ns": sample_ns + 2_000_000_000,
+                                                   "spacing_m": 10, "first_offset_m": offset, "curvatures": curvatures}), block=True)
+
+
+def test_short_intersection_curvature_spike_is_kept(distance_env):
+  # A 90 degree junction on 10 m spacing is one or two samples: a median filter would erase it.
+  controller, params, _ = distance_env
+  write_profile(params, [0, 0, 0, 0.05, 0, 0, 0, 0])
+  controller.update(True, False, 15., 0., 30.)
+  assert controller.v_target == pytest.approx((2 / 0.05) ** 0.5)
+
+
+def test_curvature_target_held_until_passed(distance_env):
+  # Curvature points have no coordinates; slowing below tv before the curve must not release the target.
+  controller, params, now = distance_env
+  write_profile(params, [0, 0, 0, 0, 0.05, 0, 0, 0])
+  tv = (2 / 0.05) ** 0.5
+  controller.update(True, False, 15., 0., 30.)
+  assert controller.v_target == pytest.approx(tv)
+  for _ in range(5):  # 6 m/s, 0.5 s per step: 15 m of the 40 m
+    now[0] += 500_000_000
+    write_profile(params, [0, 0, 0, 0, 0.05, 0, 0, 0], sample_ns=now[0], offset=-6. * (now[0] - 10_000_000_000) / 1e9)
+    controller.update(True, False, 6., 0., 30.)
+    assert controller.v_target == pytest.approx(tv)
+  for _ in range(6):  # past the curve point
+    now[0] += 1_000_000_000
+    write_profile(params, [0, 0, 0, 0, 0.05, 0, 0, 0], sample_ns=now[0], offset=-6. * (now[0] - 10_000_000_000) / 1e9)
+    controller.update(True, False, 6., 0., 30.)
+  assert controller.v_target == 0  # nothing curved left ahead
+
+
+class NavSM(dict):
+  def __init__(self, maneuver=15, distance=100, **flags):
+    from types import SimpleNamespace
+    super().__init__()
+    self.valid, self.logMonoTime, self.frame = {"navStateSP": True}, {"navStateSP": 0}, 0
+    self["navStateSP"] = SimpleNamespace(frameIndex=0, phoneLocationOk=True, routeOk=True, rerouting=False, hasNavState=True,
+                                         navState=SimpleNamespace(onRoute=True, maneuverType=maneuver, distanceToManeuverM=distance))
+    for k, v in flags.items():
+      setattr(self["navStateSP"], k, v)
+
+  def tick(self, distance=None):
+    self.frame += 1
+    self.logMonoTime["navStateSP"] = self.frame
+    self["navStateSP"].frameIndex = self.frame
+    if distance is not None:
+      self["navStateSP"].navState.distanceToManeuverM = distance
+    return self
+
+
+@pytest.mark.parametrize("maneuver,kph", [(15, 20), (10, 16), (14, 13), (11, 13), (12, 13), (13, 13)])
+def test_nav_junction_turn_slowdown(distance_env, maneuver, kph):
+  controller, _, _ = distance_env
+  controller.update(NavSM(maneuver, 100).tick(), True, False, 15., 0., 30.)
+  assert controller.v_target == pytest.approx(kph / 3.6)
+
+
+@pytest.mark.parametrize("case", ["far", "straight", "past", "offroute", "rerouting", "no_location", "invalid"])
+def test_nav_junction_ignored(distance_env, case):
+  controller, _, _ = distance_env
+  sm = {"far": NavSM(15, 181), "straight": NavSM(8, 100), "past": NavSM(15, 0), "offroute": NavSM(15, 100),
+        "rerouting": NavSM(15, 100, rerouting=True), "no_location": NavSM(15, 100, phoneLocationOk=False),
+        "invalid": NavSM(15, 100)}[case]
+  if case == "offroute":
+    sm["navStateSP"].navState.onRoute = False
+  if case == "invalid":
+    sm.valid["navStateSP"] = False
+  controller.update(sm.tick(), True, False, 15., 0., 30.)
+  assert controller.v_target == 0
+
+
+def test_nav_junction_dead_reckons_through_dropout(distance_env):
+  controller, _, now = distance_env
+  sm = NavSM(15, 100)
+  controller.update(sm.tick(), True, False, 15., 0., 30.)
+  assert controller.v_target == pytest.approx(20 / 3.6)
+  for _ in range(25):  # 2.5 s without a new navStateSP sample, slowing below the turn speed
+    now[0] += 100_000_000
+    controller.update(sm, True, False, 5., 0., 30.)
+    assert controller.v_target == pytest.approx(20 / 3.6)
+  for _ in range(6):  # 3 s without nav: released
+    now[0] += 100_000_000
+    controller.update(sm, True, False, 5., 0., 30.)
+  assert controller.v_target == 0
+
+
+def test_nav_junction_released_past_the_junction(distance_env):
+  controller, _, now = distance_env
+  sm = NavSM(15, 20)
+  controller.update(sm.tick(), True, False, 15., 0., 30.)
+  assert controller.v_target == pytest.approx(20 / 3.6)
+  for _ in range(4):  # 15 m/s, nav dropped: still turning 10 m past the junction after 2 s
+    now[0] += 500_000_000
+    controller.update(sm, True, False, 15., 0., 30.)
+  assert controller.v_target == pytest.approx(20 / 3.6)
+  now[0] += 500_000_000  # 17.5 m past it
+  controller.update(sm, True, False, 15., 0., 30.)
+  assert controller.v_target == 0
+
+
+def test_nav_junction_merges_with_curve_targets(distance_env):
+  controller, params, _ = distance_env
+  write_snapshot(params, points=[{"latitude": 37.422, "longitude": -122.084, "distance_m": 40, "velocity": 4}])
+  controller.update(NavSM(15, 100).tick(), True, False, 15., 0., 30.)
+  assert controller.v_target == 4  # the stricter curve wins
+  write_snapshot(params, points=[{"latitude": 37.422, "longitude": -122.084, "distance_m": 40, "velocity": 12}])
+  controller.update(NavSM(15, 60).tick(), True, False, 15., 0., 30.)
+  assert controller.v_target == pytest.approx(20 / 3.6)

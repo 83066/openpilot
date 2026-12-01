@@ -12,6 +12,7 @@ from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.navd.helpers import Coordinate
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import TURN_LEFT, TURN_RIGHT
 
 MapState = VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.MapState
 
@@ -27,18 +28,12 @@ TARGET_OFFSET = 1.0  # seconds - This controls how soon before the curve you rea
                      # time than specified depending on how much of a speed differential there is between v_ego and the
                      # target velocity.
 
-
-def _smooth_curvatures(raw: list[float], window: int = 5) -> list[float]:
-  n = len(raw)
-  if n <= 1 or window <= 1:
-    return [float(k) for k in raw]
-  half = window // 2
-  out: list[float] = []
-  for i in range(n):
-    win = [float(raw[min(max(j, 0), n - 1)]) for j in range(i - half, i + half + 1)]
-    win.sort()
-    out.append(win[len(win) // 2])
-  return out
+# navStateSP junction-turn fallback (Valhalla maneuvers, nav_maneuvers.py): conservative turn speeds in m/s.
+JUNCTION_SPEEDS = {TURN_LEFT[2]: 20 / 3.6, TURN_RIGHT[0]: 16 / 3.6, **dict.fromkeys((*TURN_RIGHT[1:], *TURN_LEFT[:2]), 13 / 3.6)}
+JUNCTION_MAX_M = 180  # start the turn slowdown no farther out than this
+JUNCTION_HOLD_NS = 3_000_000_000  # dead-reckon a latched junction through a nav dropout this long
+JUNCTION_PAST_M = -15.0  # ... or until this far past it
+TARGET_MATCH_M = 20.0  # a coordinate-less (curvature / junction) target is the same point within this distance
 
 
 def calculate_accel(t, target_jerk, a_ego):
@@ -81,6 +76,10 @@ class SmartCruiseControlMap:
     self.v_cruise = 0
     self.target_lat = 0.0
     self.target_lon = 0.0
+    self.target_d = None  # dead-reckoned distance to a held coordinate-less target
+    self.junction = None  # [remaining_m, v_turn, last_sample_ns]
+    self.nav_sample = None
+    self.nav_sample_ns = 0
     self.frame = -1
     self.clock = clock or (time.monotonic_ns if platform.system() == "Darwin" else
                            lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME))
@@ -111,6 +110,7 @@ class SmartCruiseControlMap:
     self.snapshot = None
     self.v_target = 0.0
     self.target_lat = self.target_lon = 0.0
+    self.target_d = None
 
   def _parse_json(self, key, raw):
     cached = self._json_cache.get(key)
@@ -152,7 +152,7 @@ class SmartCruiseControlMap:
             spacing != 10 or not _is_number(offset) or abs(offset) > 1200):
           raise ValueError("invalid curvature profile")
         points = [{"distance_m": offset + i * spacing, "velocity": math.sqrt(2.0 / abs(k)),
-                   "latitude": 0.0, "longitude": 0.0} for i, k in enumerate(_smooth_curvatures(raw))
+                   "latitude": 0.0, "longitude": 0.0} for i, k in enumerate(raw)
                   if offset + i * spacing >= 0 and abs(k) > 1e-6]
         return {**snapshot, "points": points}
       points = snapshot["points"]
@@ -241,6 +241,25 @@ class SmartCruiseControlMap:
     nearest = min(range(len(targets)), key=lambda i: targets[i][0])
     return targets[nearest:]
 
+  def junction_targets(self, now_ns, travelled_m):
+    """navStateSP left/right/sharp/U-turn ahead as a coordinate-less (distance_m, velocity, 0, 0) target."""
+    if self.junction is not None:
+      self.junction[0] -= travelled_m
+    valid = getattr(self.sm, "valid", None)
+    nav = self.sm["navStateSP"] if isinstance(valid, dict) and valid.get("navStateSP", False) else None
+    if nav is not None:
+      sample = (self.sm.logMonoTime.get("navStateSP", 0), nav.frameIndex)
+      new = sample != self.nav_sample  # only a new sample re-latches; a repeated one would undo the dead reckoning
+      if new:
+        self.nav_sample, self.nav_sample_ns = sample, now_ns
+      state = nav.navState
+      if (new and nav.phoneLocationOk and nav.routeOk and not nav.rerouting and
+          nav.hasNavState and state.onRoute and state.maneuverType in JUNCTION_SPEEDS and 0 < state.distanceToManeuverM <= JUNCTION_MAX_M):
+        self.junction = [float(state.distanceToManeuverM), JUNCTION_SPEEDS[state.maneuverType], self.nav_sample_ns]
+    if self.junction is not None and (now_ns - self.junction[2] > JUNCTION_HOLD_NS or self.junction[0] <= JUNCTION_PAST_M):
+      self.junction = None
+    return [] if self.junction is None else [(max(0.0, self.junction[0]), self.junction[1], 0.0, 0.0)]
+
   def update_calculations(self) -> None:
     now_ns = self.clock()
     previous_ns = self.last_update_ns
@@ -248,11 +267,17 @@ class SmartCruiseControlMap:
     if (not self.motion_valid or not math.isfinite(self.v_ego) or self.v_ego < 0 or
         not math.isfinite(self.a_ego) or (previous_ns is not None and now_ns < previous_ns)):
       self.clear_targets()
+      self.junction = None
       return
+    travelled_m = 0.0 if previous_ns is None else self.v_ego * (now_ns - previous_ns) / 1e9
+    if self.target_d is not None:
+      self.target_d -= travelled_m
     # Phone nav (route-aware) wins while fresh; otherwise OSM/mapd keeps SCC-map working.
     targets = self.nav_targets(now_ns, previous_ns)
     if targets is None:
       targets = self.osm_targets()
+    # The junction turn merges with the curve targets; select_target keeps the stricter one.
+    targets = (targets or []) + self.junction_targets(now_ns, travelled_m)
     if not targets:
       self.clear_targets()
       return
@@ -286,13 +311,13 @@ class SmartCruiseControlMap:
 
   def select_target(self, targets) -> None:
     # find velocities that we are within the distance we need to adjust for, and keep the smallest
-    min_v, target_lat, target_lon = 100.0, 0.0, 0.0
+    min_v, target_lat, target_lon, target_d = 100.0, 0.0, 0.0, None
     for d, tv, lat, lon in targets:
       if tv > self.v_ego:
         continue
       max_d = self.max_decel_distance(tv)
       if max_d is not None and d < max_d + tv * TARGET_OFFSET and tv < min_v:
-        min_v, target_lat, target_lon = float(tv), lat, lon
+        min_v, target_lat, target_lon, target_d = float(tv), lat, lon, d
 
     # Keep a held (lower) target while the same point is still ahead. Undershooting before the curve is retained;
     # once reached, undershoot releases it as before.
@@ -302,10 +327,16 @@ class SmartCruiseControlMap:
           continue
         if lat == self.target_lat and lon == self.target_lon and tv == self.v_target:
           return
+    # Curvature and junction points have no coordinates: hold the same point (by dead-reckoned distance) until passed.
+    if self.v_target < min_v and self.target_d is not None:
+      for d, tv, lat, lon in targets:
+        if lat == 0 and lon == 0 and d > 0 and abs(d - self.target_d) <= TARGET_MATCH_M and tv <= self.v_target + 0.1:
+          return
 
     self.v_target = min_v
     self.target_lat = target_lat
     self.target_lon = target_lon
+    self.target_d = target_d if target_lat == 0 and target_lon == 0 else None
 
   def _update_state_machine(self) -> tuple[bool, bool]:
     # ENABLED, TURNING

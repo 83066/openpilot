@@ -19,6 +19,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Polic
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
 ALL_SOURCES = tuple(SpeedLimitSource.schema.enumerants.values())
+NAV_STATE_MAX_AGE = 3.0  # s since navStateSP was received
+NAV_ROAD_MAX_AGE_MS = 3000  # roadAttributes.ageMs
 
 
 class SpeedLimitResolver:
@@ -117,7 +119,30 @@ class SpeedLimitResolver:
 
   def _get_from_map_data(self, sm: messaging.SubMaster) -> None:
     self._reset_limit_sources(SpeedLimitSource.map)
-    self._process_map_data(sm)
+    if not self._process_nav_state(sm):
+      self._process_map_data(sm)
+
+  def _process_nav_state(self, sm: messaging.SubMaster) -> bool:
+    """Phone navStateSP road attributes; False (no limit) falls back to liveMapDataSP."""
+    valid = getattr(sm, 'valid', None)
+    if not isinstance(valid, dict) or not valid.get('navStateSP', False):
+      return False
+    elapsed = time.monotonic() - sm.recv_time.get('navStateSP', 0.)
+    nav = sm['navStateSP']
+    if not (0. <= elapsed <= NAV_STATE_MAX_AGE and nav.phoneLocationOk and nav.hasRoadAttributes):
+      return False
+    road = nav.roadAttributes
+    if road.ageMs > NAV_ROAD_MAX_AGE_MS:
+      return False
+    # 0 is unknown, 254 is no limit.
+    speed_limit = road.speedLimitKph * CV.KPH_TO_MS if 1 <= road.speedLimitKph <= 250 else 0.
+    ahead_valid = 1 <= road.speedLimitAheadKph <= 250 and road.speedLimitAheadDistanceM < 0xFFFF
+    next_speed_limit = road.speedLimitAheadKph * CV.KPH_TO_MS if ahead_valid else 0.
+    if not speed_limit and not next_speed_limit:
+      return False
+    distance = road.speedLimitAheadDistanceM - self.v_ego * (road.ageMs * 1e-3 + elapsed)
+    self._set_map_limits(speed_limit, next_speed_limit, max(0., distance))
+    return True
 
   def _process_map_data(self, sm: messaging.SubMaster) -> None:
     gps_data = sm[self._gps_location_service]
@@ -138,7 +163,9 @@ class SpeedLimitResolver:
 
     distance_since_fix = self.v_ego * (time.monotonic() - gps_data.unixTimestampMillis * 1e-3)
     distance_to_speed_limit_ahead = max(0., map_data.speedLimitAheadDistance - distance_since_fix)
+    self._set_map_limits(speed_limit, next_speed_limit, distance_to_speed_limit_ahead)
 
+  def _set_map_limits(self, speed_limit: float, next_speed_limit: float, distance_to_speed_limit_ahead: float) -> None:
     self.limit_solutions[SpeedLimitSource.map] = speed_limit
     self.distance_solutions[SpeedLimitSource.map] = 0.
 

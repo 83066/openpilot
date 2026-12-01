@@ -7,9 +7,12 @@ See the LICENSE.md file in the root directory for more details.
 import random
 import time
 
+import pytest
+
 from openpilot.common.parameterized import parameterized
 
 from openpilot.cereal import custom
+from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE
 
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver, ALL_SOURCES
@@ -188,3 +191,57 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
     resolver._get_from_map_data(sm_mock)
     assert resolver.limit_solutions[SpeedLimitSource.map] == 0.
     assert resolver.distance_solutions[SpeedLimitSource.map] == 0.
+
+
+class NavSM(dict):
+  """navStateSP road attributes from the phone, plus a liveMapDataSP fallback of 80 km/h."""
+  def __init__(self, kph=60, ahead_kph=0, ahead_m=0xFFFF, age_ms=200, recv_age_s=0.1, **flags):
+    from types import SimpleNamespace
+    super().__init__()
+    road = SimpleNamespace(speedLimitKph=kph, speedLimitAheadKph=ahead_kph, speedLimitAheadDistanceM=ahead_m, ageMs=age_ms)
+    self["navStateSP"] = SimpleNamespace(phoneLocationOk=True, hasRoadAttributes=True, roadAttributes=road)
+    for k, v in flags.items():
+      setattr(self["navStateSP"], k, v)
+    self["liveMapDataSP"] = SimpleNamespace(speedLimit=80 / 3.6, speedLimitValid=True, speedLimitAhead=0., speedLimitAheadValid=False,
+                                            speedLimitAheadDistance=0.)
+    self["gpsLocation"] = self["gpsLocationExternal"] = SimpleNamespace(unixTimestampMillis=time.monotonic() * 1e3)
+    self["carStateSP"] = SimpleNamespace(speedLimit=0.)
+    self.valid = {"navStateSP": True}
+    self.recv_time = {"navStateSP": time.monotonic() - recv_age_s}
+
+
+def map_limit(sm, v_ego=20.):
+  resolver = SpeedLimitResolver()
+  resolver.policy = Policy.map_data_only
+  resolver.update(v_ego, sm)
+  return resolver
+
+
+def test_nav_state_current_limit_wins_over_live_map_data():
+  resolver = map_limit(NavSM(60))
+  assert resolver.speed_limit == 60 * CV.KPH_TO_MS and resolver.source == SpeedLimitSource.map
+
+
+@pytest.mark.parametrize("sm", [NavSM(0), NavSM(254), NavSM(251), NavSM(60, recv_age_s=3.5), NavSM(60, age_ms=3001),
+                                NavSM(60, hasRoadAttributes=False), NavSM(60, phoneLocationOk=False), NavSM(0, ahead_kph=40)],
+                         ids=["unknown", "no_limit", "out_of_range", "stale", "old_attributes", "no_attributes", "no_location",
+                              "ahead_without_distance"])
+def test_nav_state_falls_back_to_live_map_data(sm):
+  assert map_limit(sm).speed_limit == pytest.approx(80 / 3.6)
+
+
+def test_nav_state_absent_or_invalid_falls_back():
+  sm = NavSM(60)
+  sm.valid["navStateSP"] = False
+  assert map_limit(sm).speed_limit == pytest.approx(80 / 3.6)
+  sm.valid = {}
+  assert map_limit(sm).speed_limit == pytest.approx(80 / 3.6)
+
+
+def test_nav_state_limit_ahead_dead_reckoned():
+  # 20 m/s toward 40 km/h at 50 m: inside the 1 m/s^2 adapt distance; 0.2 s + 0.1 s old -> ~6 m travelled.
+  resolver = map_limit(NavSM(60, ahead_kph=40, ahead_m=50))
+  assert resolver.speed_limit == pytest.approx(40 * CV.KPH_TO_MS)
+  assert resolver.distance == pytest.approx(44., abs=0.5)
+  # Far ahead: keep the current limit.
+  assert map_limit(NavSM(60, ahead_kph=40, ahead_m=1000)).speed_limit == pytest.approx(60 * CV.KPH_TO_MS)

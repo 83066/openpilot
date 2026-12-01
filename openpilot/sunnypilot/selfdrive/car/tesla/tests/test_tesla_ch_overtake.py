@@ -211,6 +211,74 @@ class TestOvertakeStateMachine(TestCase):
       self.assertEqual(self.ot.update(car_state(), CC, good_gate(), sm, now, lambda d, t: True, 0, False), 0)
     self.assertEqual(self.ot.reason, R.NO_SLOW_LEAD)
 
+  def test_braking_ego_is_not_a_lead_pulling_away(self):
+    # Ego braking toward a steady slow lead (aEgo -2.5) must not read as the lead pulling clear.
+    sm = model_sm()
+    sm['radarState'] = SimpleNamespace(leadOne=SimpleNamespace(present=True, dRel=40., vRel=-2., aLeadK=0.))
+    sm.valid['radarState'] = True
+    fired = []
+    for step in range(30):
+      now = BASE + step * STEP
+      sm.logMonoTime.update(modelV2=now, radarState=now)
+      if self.ot.update(car_state(aEgo=-2.5), CC, good_gate(), sm, now, lambda d, t: True, 0, False):
+        fired.append(now)
+    self.assertTrue(fired)
+
+  def test_side_lane_projection_and_debounce(self):
+    # A faster car close ahead in the target lane pulls clear before the pass completes: not occupied.
+    gate = good_gate(leftLaneTargetDx=35.0, leftLaneTargetVxRel=5.0, rightLaneExists=False)
+    self.assertEqual(self.run_for(1.5, gate=gate)[0][1], LEFT)
+    # A slower car far ahead (110 m) is not reached before the pass completes: not occupied.
+    self.ot = TeslaAutoOvertake()
+    self.ot.set_enabled(True)
+    gate = good_gate(leftLaneTargetDx=110.0, leftLaneTargetVxRel=-6.0, rightLaneExists=False)
+    self.assertEqual(self.run_for(1.5, gate=gate)[0][1], LEFT)
+    # A slow car that will be reached during the pass blocks.
+    self.ot = TeslaAutoOvertake()
+    self.ot.set_enabled(True)
+    gate = good_gate(leftLaneTargetDx=70.0, leftLaneTargetVxRel=-6.0, rightLaneExists=False)
+    self.assertEqual(self.run_for(3.0, gate=gate), [])
+    self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.TARGET_LANE_OCCUPIED))
+    # Hard floor: a target this close never counts as clear, however fast it is.
+    self.ot = TeslaAutoOvertake()
+    self.ot.set_enabled(True)
+    self.assertEqual(self.run_for(3.0, gate=good_gate(leftLaneTargetDx=15.0, leftLaneTargetVxRel=20.0, rightLaneExists=False)), [])
+
+    def tracked(dxs, seconds=3.0, steady=True, states=None):
+      """0x5D9 mux 4 left-lane samples every 0.5 s, then held. steady: behind a lead 2 m/s under cruise (~1.3 s dwell);
+      otherwise closing at 5 m/s (0.6 s dwell)."""
+      self.ot = TeslaAutoOvertake()
+      self.ot.set_enabled(True)
+      sm, fired = model_sm(), []
+      cs = car_state(vCruise=27.0 * 3.6) if steady else car_state()
+      for step in range(int(seconds * 1e9) // STEP + 1):
+        t = BASE + step * STEP
+        sm.logMonoTime['modelV2'] = t
+        idx = min(step // 10, len(dxs) - 1)
+        gate = good_gate(leadTargetVxRel=0.0 if steady else -5.0, leftLaneTargetDx=dxs[idx], rightLaneExists=False,
+                         carLogMux4Ns=BASE + idx * 500 * MS)
+        if self.ot.update(cs, CC, gate, sm, t, lambda d, now: True, 0, False):
+          fired.append(t)
+        if states is not None:
+          states.append((self.ot.state, self.ot.reason))
+      return fired
+    # One slow estimate (60 -> 55 m in 0.5 s) does not veto or restart the dwell; the next normal one keeps it clear.
+    self.assertEqual(len(tracked([60.0, 55.0, 56.0])), 1)
+    # Two consecutive slow estimates veto.
+    self.assertEqual(tracked([60.0, 55.0, 50.0]), [])
+    self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.TARGET_LANE_OCCUPIED))
+    # 0.6 s dwell completes while one slow estimate is pending: hold in EVALUATING, fire on the clearing estimate at 1.0 s.
+    states = []
+    self.assertEqual(tracked([60.0, 55.0, 56.0], steady=False, states=states), [BASE + 1_000 * MS])
+    self.assertEqual(states[16], (S.EVALUATING, R.NONE))  # 0.8 s: dwell done, still waiting
+    # The second estimate also blocks: veto, never fire.
+    self.assertEqual(tracked([60.0, 55.0, 50.0], steady=False), [])
+    self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.TARGET_LANE_OCCUPIED))
+    # No next estimate within 1.5 s: give up as occupied, never fire.
+    states = []
+    self.assertEqual(tracked([60.0, 55.0], steady=False, states=states), [])
+    self.assertEqual(states[int(2.05e9) // STEP], (S.BLOCKED, R.TARGET_LANE_OCCUPIED))
+
   def test_vetoes_and_reasons(self):
     cases = {
       "pulling away": ({"gate": good_gate(leadTargetVxRel=2.0)}, S.OFF, R.NO_SLOW_LEAD),

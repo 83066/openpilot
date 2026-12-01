@@ -259,15 +259,16 @@ class TestChCan(TestCase):
 
   def test_wrong_length_or_bus_never_parses(self):
     for name, frame in (("1B 0x24A", intent_frame("left", dlc=1)), ("0B 0x24A", intent_frame("left", dlc=0)),
-                        ("bus0 0x24A", intent_frame("left", src=0)), ("bus2 0x24A", intent_frame("left", src=2))):
+                        ("bus0 0x24A", intent_frame("left", src=0)), ("bus1 0x24A", intent_frame("left", src=1)),
+                        ("bus2 0x24A", intent_frame("left", src=2))):
       with self.subTest(name=name):
         adapter = make_adapter()
         adapter.observe_can([(BASE - 200 * MS, [intent_frame("none")]), (BASE - 10 * MS, [frame]), (BASE, stalk_frames())])
         self.assertEqual(self.turns(adapter), [])
         ch = adapter.turn_signals.ch
         self.assertEqual((ch.direction, ch.received_ns), ("none", BASE - 200 * MS))  # neither renewed nor parsed
-        # A wrong-length same-ID frame on bus 1 disarms, so the next request needs a new neutral.
-        self.assertEqual(ch.armed, frame[2] != 1)
+        # A wrong-length same-ID frame from the BLE source disarms, so the next request needs a new neutral.
+        self.assertEqual(ch.armed, frame[2] != CH)
 
     for name, frame in (("3B 0x399", auto_frame(14, dlc=3)), ("7B 0x399", auto_frame(14, dlc=7)),
                         ("7B 0x247", lane_frame(1, 21, dlc=7)), ("1B 0x247", lane_frame(1, 21, dlc=1)),
@@ -281,14 +282,14 @@ class TestChCan(TestCase):
         self.assertEqual((gate.laneStatus, gate.requestStatus, gate.autoLaneStatus), (10, 0, 0))
         self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
         self.assertEqual((adapter.lane_gate.lane_status_ns, adapter.lane_gate.auto_lane_status_ns), (BASE, BASE))  # not revoked
-        self.assertEqual(gate.rejectedFrames, 1 if frame[2] == 1 else 0)
+        self.assertEqual(gate.rejectedFrames, 1 if frame[2] == CH else 0)
 
     adapter = make_adapter()  # vehicle-bus-only car: no 8-byte CH frames at all
-    adapter.observe_can([(BASE, [intent_frame("left", dlc=1), auto_frame(14, dlc=3), stalk_frames()[0]])])
+    adapter.observe_can([(BASE, [intent_frame("left", src=1, dlc=1), auto_frame(14, src=1, dlc=3), stalk_frames()[0]])])
     state = self.published(adapter, BASE)
     self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
     self.assertEqual(describe_lane_gate(state.teslaLaneGate, "Right"), ([], ["0x247 no valid data received"]))
-    self.assertEqual((state.teslaLaneGate.turnIntentFresh, state.teslaLaneGate.rejectedFrames), (False, 2))
+    self.assertEqual((state.teslaLaneGate.turnIntentFresh, state.teslaLaneGate.rejectedFrames), (False, 0))
 
   def test_publishes_debug_fields(self):
     adapter = make_adapter()
@@ -608,7 +609,7 @@ class TestChCan(TestCase):
                          (5, 1, 1.0, 2.0))
         self.assertAlmostEqual(gate.ppOffsetDesiredM, 0.22, places=5)
         self.assertTrue(gate.visualDebugFresh and gate.carLogMux4Fresh and gate.status2Fresh)  # not revoked
-        self.assertEqual(gate.rejectedFrames, 1 if frame[2] == 1 else 0)
+        self.assertEqual(gate.rejectedFrames, 1 if frame[2] == CH else 0)
         # Neither renewed: the 750 ms window still runs from BASE.
         self.assertFalse(self.published(adapter, BASE + 751 * MS).teslaLaneGate.visualDebugFresh)
 

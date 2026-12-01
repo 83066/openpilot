@@ -1886,3 +1886,54 @@ msgstr "按高德推荐车道打灯"
 
 msgid "Requires Nav Model Turn Signals, a matched map lane and fresh Tesla side clearance."
 msgstr "需开启导航模型自动打灯，且地图车道匹配、Tesla 确认相邻车道可变道。"
+
+msgid "Route: Move left"
+msgstr "选道：向左并一条"
+
+msgid "Route: Keep"
+msgstr "选道：保持车道"
+
+msgid "Route: Move right"
+msgstr "选道：向右并一条"
+
+msgid "Guide unavailable"
+msgstr "无车道引导"
+
+msgid "Driver paused"
+msgstr "驾驶员已暂停"
+
+msgid "Lane uncertain"
+msgstr "车道判断不确定"
+
+msgid "Lane unknown"
+msgstr "当前车道未知"
+
+msgid "Candidates disagree"
+msgstr "候选车道不一致"
+
+msgid "Already in lane"
+msgstr "已在推荐车道"
+
+msgid "Side blocked"
+msgstr "目标侧不可变道"
+
+msgid "Map"
+msgstr "地图"
+
+msgid "Tesla"
+msgstr "Tesla"
+
+msgid "Tracked"
+msgstr "跟踪"
+
+msgid "Road edges"
+msgstr "路沿"
+
+msgid "Left turn"
+msgstr "左转"
+
+msgid "Right turn"
+msgstr "右转"
+
+msgid "U-turn"
+msgstr "掉头"

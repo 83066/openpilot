@@ -1,12 +1,20 @@
-"""Tesla CH CAN onroad overlay: mici-style 0x239 lane-line colors and a compact 3-lane / 0x5D9 target card.
+"""Tesla CH CAN onroad overlay: mici-style 0x239 lane-line colors and one card with the Amap N-lane strip, the
+3-lane / 0x5D9 target view, the route lane strategy and the auto-overtake status.
 
-The pure helpers (lane_line_styles, build_lane_strip_state, lead_color, side_color) read only a SubMaster, so they test
-headlessly. Every helper returns None unless the car is a Tesla, carStateSP is fresh and TeslaChCan is on, so the stock
-ModelRenderer path stays byte-for-byte unchanged otherwise.
+The pure helpers (lane_line_styles, build_lane_strip_state, read_lane_shadow, lead_color, side_color) read only a SubMaster,
+a lane-shadow dict or a file, so they test headlessly. Every helper returns None unless the car is a Tesla, carStateSP
+is fresh and TeslaChCan is on, so the stock ModelRenderer path stays byte-for-byte unchanged otherwise.
 """
+import json
+import time
+from pathlib import Path
+
 import numpy as np
 import pyray as rl
 
+from openpilot.common.hardware.hw import Paths
+from openpilot.sunnypilot.common.clock import boottime_ns
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import TURN_LEFT, TURN_RIGHT
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import car_state_sp_fresh
 from openpilot.selfdrive.ui.sunnypilot.onroad.traffic_control import traffic_card_rect
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -29,6 +37,18 @@ OVERTAKE_REASON_LABELS = {2: tr_noop("Speed too low"), 3: tr_noop("No slow lead"
                           5: tr_noop("Lane blocked"), 6: tr_noop("Target lane occupied"), 7: tr_noop("Curve ahead"),
                           8: tr_noop("Navigation or stalk conflict"), 11: tr_noop("Traffic light or stop ahead"),
                           12: tr_noop("Lead stopping"), 13: tr_noop("Navigation route")}
+# phonelinkd xlink_lane_shadow.json (lane_fusion_shadow): the route lane strategy.
+SHADOW_STALE_NS, SHADOW_READ_NS = 2_000_000_000, 250_000_000
+NAV_FRESH_S = 2.0
+ROUTE_TITLES = {-1: tr_noop("Route: Move left"), 0: tr_noop("Route: Keep"), 1: tr_noop("Route: Move right")}
+ROUTE_REASON_LABELS = {"different link or lane count, or guide unavailable": tr_noop("Guide unavailable"),
+                       "driver cancelled": tr_noop("Driver paused"), "geometry uncertain or crossing in progress": tr_noop("Lane uncertain"),
+                       "insufficient lane evidence": tr_noop("Lane unknown"), "candidates disagree": tr_noop("Candidates disagree"),
+                       "already recommended": tr_noop("Already in lane"), "side not confirmed clear": tr_noop("Side blocked")}
+ROUTE_SOURCE_LABELS = {"map": tr_noop("Map"), "tesla": tr_noop("Tesla"), "tracked": tr_noop("Tracked"), "edges": tr_noop("Road edges")}
+TURN_LABELS = {**dict.fromkeys((TURN_LEFT[1], TURN_LEFT[2]), tr_noop("Left turn")),
+               **dict.fromkeys((TURN_RIGHT[0], TURN_RIGHT[1]), tr_noop("Right turn")),
+               **dict.fromkeys((TURN_LEFT[0], TURN_RIGHT[2]), tr_noop("U-turn"))}
 
 
 def _gate(sm, is_tesla: bool, started_frame: int):
@@ -63,7 +83,54 @@ def lane_line_alpha(prob: float) -> int:
   return int(np.clip(prob, 0.0, LINE_ALPHA_MAX) * 255)
 
 
-def build_lane_strip_state(sm, is_tesla: bool, started_frame: int) -> dict | None:
+def read_lane_shadow(path: Path, now_ns: int) -> dict | None:
+  """The phonelinkd lane shadow when fresh and well formed; None on a missing, corrupt, partial or stale file."""
+  try:
+    data = json.loads(path.read_bytes())
+    n = data["count"]
+    if not (type(n) is int and 1 <= n <= 32 and type(data["stamp_ns"]) is int and 0 <= now_ns - data["stamp_ns"] < SHADOW_STALE_NS and
+            all(type(v) is int and 1 <= v <= n for key in ("lanes", "goals") for v in data[key]) and
+            all(type(v) is int for v in data["actions"]) and data["move"] in (-1, 0, 1) and
+            isinstance(data["reason"], str) and isinstance(data["source"], str)):
+      return None
+    return data
+  except (OSError, ValueError, TypeError, KeyError):
+    return None
+
+
+def _nav(sm):
+  """Fresh navStateSP, or None (not subscribed, invalid or older than NAV_FRESH_S)."""
+  try:
+    nav = sm['navStateSP']
+  except KeyError:
+    return None
+  recv = getattr(sm, 'recv_time', {}).get('navStateSP', 0.)
+  return nav if sm.valid.get('navStateSP', False) and recv > 0 and time.monotonic() - recv <= NAV_FRESH_S else None
+
+
+def _route_state(shadow: dict, nav) -> dict:
+  lanes, goals = shadow["lanes"], shadow["goals"]
+  actions = shadow["actions"]
+  direction = actions[0] if len(actions) == 1 and actions[0] in (-1, 1) else 0
+  reason = ROUTE_REASON_LABELS.get(shadow["reason"])
+  source = ROUTE_SOURCE_LABELS.get(shadow["source"], shadow["source"])
+  limit_kph = turn = turn_m = None
+  if nav is not None and nav.phoneLocationOk:
+    kph = nav.roadAttributes.speedLimitKph
+    limit_kph = int(kph) if nav.hasRoadAttributes and 1 <= kph <= 250 else None  # 0 unknown, 254 no limit
+    distance = nav.navState.distanceToManeuverM
+    if nav.hasNavState and nav.navState.maneuverType in TURN_LABELS and 0 < distance < 0xFFFFFFFF:
+      turn, turn_m = TURN_LABELS[nav.navState.maneuverType], int(distance)
+  return {
+    'count': shadow["count"], 'lanes': lanes, 'goals': goals, 'direction': direction,
+    'qualified': bool(shadow.get("signal_qualified")) and shadow["move"] != 0,
+    'title': ROUTE_TITLES[direction],
+    'detail': tr(reason) if reason else f"{','.join(map(str, lanes)) or '?'} -> {','.join(map(str, goals)) or '?'} · {tr(source)}",
+    'limit_kph': limit_kph, 'turn': turn, 'turn_m': turn_m,
+  }
+
+
+def build_lane_strip_state(sm, is_tesla: bool, started_frame: int, shadow: dict | None = None) -> dict | None:
   gate = _gate(sm, is_tesla, started_frame)
   if gate is None or not (gate.lanesFresh or gate.carLogMux4Fresh):
     return None
@@ -96,6 +163,7 @@ def build_lane_strip_state(sm, is_tesla: bool, started_frame: int) -> dict | Non
     'overtake_state': int(gate.autoOvertakeState),
     'overtake_dir': int(gate.autoOvertakeDirection),
     'overtake_reason': int(gate.autoOvertakeReason),
+    'route': _route_state(shadow, _nav(sm)) if shadow else None,
   }
 
 
@@ -118,18 +186,38 @@ def _color(rgb, alpha: int = 255) -> rl.Color:
 
 
 class ChLaneOverlayRenderer:
-  """Upper-left card: three lanes, 0x239 changeability dividers, 0x5D9 lead / side targets and the auto-overtake state."""
+  """Upper-left card, top to bottom: the Amap N-lane strip with the road limit / turn badge, three lanes with 0x239
+  changeability dividers and 0x5D9 lead / side targets, the route lane strategy and the auto-overtake state."""
   PAD, PILL_H = 16, 96
+  STRIP_H, BADGE_H, ROUTE_H = 34, 32, 70
+
+  def __init__(self):
+    self.shadow_path = Path(Paths.shm_path()) / "xlink_lane_shadow.json"
+    self._shadow = None
+    self._shadow_check = 0
+
+  def lane_shadow(self) -> dict | None:
+    now = boottime_ns()
+    if now - self._shadow_check >= SHADOW_READ_NS:
+      self._shadow_check = now
+      self._shadow = read_lane_shadow(self.shadow_path, now)
+    if self._shadow is not None and now - self._shadow["stamp_ns"] >= SHADOW_STALE_NS:
+      self._shadow = None
+    return self._shadow
 
   def render(self, rect: rl.Rectangle) -> None:
     is_tesla = ui_state.CP is not None and ui_state.CP.brand == 'tesla'
-    state = build_lane_strip_state(ui_state.sm, is_tesla, ui_state.started_frame)
+    state = build_lane_strip_state(ui_state.sm, is_tesla, ui_state.started_frame, self.lane_shadow() if is_tesla else None)
     if state is not None:
       self._draw(rect, state)
 
-  def card_rect(self, rect: rl.Rectangle) -> rl.Rectangle:
+  def route_extra(self, route: bool) -> int:
+    return self.STRIP_H + 8 + self.BADGE_H + self.ROUTE_H if route else 0
+
+  def card_rect(self, rect: rl.Rectangle, extra: int = 0) -> rl.Rectangle:
     width = min(380, int(rect.width * 0.19))
     height = min(380, int(rect.height * 0.40))
+    height += max(0, min(extra, int(rect.height * 0.62) - height))  # the route rows grow the card while it fits
     light = traffic_card_rect(rect)
     x = light.x + light.width + self.PAD
     y = min(rect.y + rect.height * 0.28, rect.y + rect.height - height - 30)
@@ -148,11 +236,42 @@ class ChLaneOverlayRenderer:
       size = max(28, int(size * max_width / width))
     self._text(text, center_x, y, size, rgb)
 
+  def _draw_route_strip(self, card: rl.Rectangle, top: float, route: dict) -> None:
+    """All Amap lanes: recommended lanes green, ego candidates outlined white with a blue marker."""
+    pad, n = self.PAD, route['count']
+    lane_w = (card.width - 2 * pad) / n
+    for lane in range(1, n + 1):
+      box = rl.Rectangle(card.x + pad + (lane - 1) * lane_w + 2, top, lane_w - 4, self.STRIP_H)
+      goal, ego = lane in route['goals'], lane in route['lanes']
+      rl.draw_rectangle_rounded(box, 0.3, 6, _color(GREEN, 170) if goal else rl.Color(255, 255, 255, 40))
+      if ego:
+        rl.draw_rectangle_rounded_lines_ex(box, 0.3, 6, 3, _color(WHITE))
+        marker = min(box.width * 0.5, 18)
+        rl.draw_rectangle_rounded(rl.Rectangle(box.x + (box.width - marker) / 2, top + self.STRIP_H - 12, marker, 8), 0.5, 4,
+                                  rl.Color(80, 160, 255, 255))
+    badge = [f"{route['limit_kph']} {tr('km/h')}"] if route['limit_kph'] else []
+    if route['turn']:
+      badge.append(f"{tr(route['turn'])} {route['turn_m']} m")
+    if badge:
+      self._fit_text(" · ".join(badge), card.x + card.width / 2, top + self.STRIP_H + 4, 28, card.width - 2 * pad, WHITE)
+
+  def _draw_route_strategy(self, card: rl.Rectangle, y: float, route: dict) -> None:
+    rgb = GREEN if route['qualified'] else WHITE if route['direction'] == 0 else AMBER
+    center, width = card.x + card.width / 2, card.width - 2 * self.PAD
+    self._fit_text(tr(route['title']), center, y, 32, width, rgb)
+    self._fit_text(route['detail'], center, y + 36, 28, width, WHITE)
+
   def _draw(self, rect: rl.Rectangle, s: dict) -> None:
-    card = self.card_rect(rect)
+    route = s.get('route')
+    card = self.card_rect(rect, self.route_extra(route is not None))
     rl.draw_rectangle_rounded(card, 0.12, 8, rl.Color(0, 0, 0, 120))
     pad = self.PAD
     top, bottom = card.y + pad, card.y + card.height - pad - self.PILL_H - 8
+    if route is not None:
+      self._draw_route_strip(card, top, route)
+      top += self.STRIP_H + 8 + self.BADGE_H
+      bottom -= self.ROUTE_H
+      self._draw_route_strategy(card, bottom + 4, route)
     col_w = (card.width - 2 * pad) / 3
     left_x = card.x + pad
     cols = [left_x + col_w * i for i in range(4)]  # lane boundaries

@@ -5,7 +5,11 @@ Failure modes covered: the stock lane-line look changes while CH is inactive (no
 an invalid vxRel reads as 0; the card leaves its rect or covers the set speed / CH debug box; the card raises on edge values;
 the CH debug box loses its last GPS line or blind-spot priority; a new label has no zh translation; the card, lane colors
 or CH debug box vanish at the 20 FPS UI rate, where the 100 Hz carStateSP fails SubMaster's frequency check.
+Amap lane shadow: a missing, corrupt, partial or stale xlink_lane_shadow.json shows nothing (never raises); the file is read at
+most every 250 ms; the route strategy or N-lane strip overflows the card or overlaps the overtake status; a stale navStateSP
+still shows a limit or turn.
 """
+import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -204,7 +208,7 @@ def test_strip_state_targets_and_overtake():
   assert overlay.side_color(40.0, False) == overlay.CYAN
 
 
-def _render(sm, rect=RECT):
+def _render(sm, rect=RECT, shadow=None):
   ui = SimpleNamespace(sm=sm, CP=SimpleNamespace(brand='tesla'), started_frame=0)
   draws = {name: patch.object(overlay.rl, name) for name in
            ('draw_rectangle_rounded', 'draw_rectangle_rec', 'draw_line_ex', 'draw_text_ex', 'draw_rectangle_rounded_lines_ex')}
@@ -212,7 +216,9 @@ def _render(sm, rect=RECT):
        patch.object(overlay, 'measure_text_cached', return_value=rl.Vector2(60, 26)):
     mocks = {name: p.start() for name, p in draws.items()}
     try:
-      overlay.ChLaneOverlayRenderer().render(rect)
+      with patch.object(overlay, 'read_lane_shadow', return_value=shadow), \
+           patch.object(overlay, 'boottime_ns', return_value=shadow["stamp_ns"] if shadow else 0):
+        overlay.ChLaneOverlayRenderer().render(rect)
     finally:
       for p in draws.values():
         p.stop()
@@ -299,9 +305,115 @@ def test_ch_debug_lines_add_lanes_and_lead():
     assert drawn[0] == '0x39B: Left Blind spot occupied', drawn
 
 
+def shadow(**kw):
+  data = {"count": 3, "lanes": [1], "goals": [2, 3], "actions": [1], "move": 1, "source": "tesla",
+          "reason": "unanimous adjacent move", "signal_qualified": True, "stamp_ns": 5_000_000_000}
+  return {**data, **kw}
+
+
+def nav_sm(sm, kph=60, maneuver=15, distance=120, age=0.1):
+  sm['navStateSP'] = SimpleNamespace(phoneLocationOk=True, hasRoadAttributes=True, hasNavState=True,
+                                     roadAttributes=SimpleNamespace(speedLimitKph=kph),
+                                     navState=SimpleNamespace(maneuverType=maneuver, distanceToManeuverM=distance))
+  sm.valid['navStateSP'] = True
+  sm.recv_time = {'navStateSP': time.monotonic() - age}
+  return sm
+
+
+def test_lane_shadow_file_is_fail_safe(tmp_path):
+  path = tmp_path / "xlink_lane_shadow.json"
+  now = 6_000_000_000
+  assert overlay.read_lane_shadow(path, now) is None  # missing
+  for raw in ("{", "[]", json.dumps(shadow(count=0)), json.dumps(shadow(lanes=[4])), json.dumps(shadow(move=2)),
+              json.dumps({k: v for k, v in shadow().items() if k != "goals"}), json.dumps(shadow(stamp_ns="x"))):
+    path.write_text(raw)
+    assert overlay.read_lane_shadow(path, now) is None, raw
+  path.write_text(json.dumps(shadow()))
+  assert overlay.read_lane_shadow(path, now)["lanes"] == [1]
+  assert overlay.read_lane_shadow(path, 7_000_000_000) is None  # 2 s old
+
+
+def test_lane_shadow_read_is_throttled(tmp_path):
+  reads, clock = [], [10_000_000_000]
+  renderer = overlay.ChLaneOverlayRenderer()
+  with patch.object(overlay, 'read_lane_shadow', side_effect=lambda path, now: reads.append(now) or shadow(stamp_ns=now)), \
+       patch.object(overlay, 'boottime_ns', side_effect=lambda: clock[0]):
+    for _ in range(6):  # 100 ms apart
+      renderer.lane_shadow()
+      clock[0] += 100_000_000
+    assert len(reads) == 2
+    clock[0] += 2_000_000_000  # no fresh read yet: the cached shadow expires on its own stamp
+    reads.clear()
+    with patch.object(overlay, 'read_lane_shadow', return_value=None):
+      assert renderer.lane_shadow() is None
+
+
+def test_route_state_strategy_and_nav_badge():
+  sm = make_sm(left=False, right=True)
+  assert overlay.build_lane_strip_state(sm, True, 0)['route'] is None
+  r = overlay.build_lane_strip_state(nav_sm(sm), True, 0, shadow())['route']
+  assert (r['count'], r['lanes'], r['goals'], r['direction'], r['qualified']) == (3, [1], [2, 3], 1, True)
+  assert (r['title'], r['detail'], r['limit_kph'], r['turn'], r['turn_m']) == ('Route: Move right', '1 -> 2,3 · Tesla', 60, 'Left turn', 120)
+  cases = [
+    (shadow(move=0, reason="side not confirmed clear", signal_qualified=False), 'Route: Move right', 'Side blocked'),
+    (shadow(lanes=[2], actions=[0], move=0, reason="already recommended"), 'Route: Keep', 'Already in lane'),
+    (shadow(move=0, reason="different link or lane count, or guide unavailable"), 'Route: Move right', 'Guide unavailable'),
+    (shadow(move=0, reason="driver cancelled"), 'Route: Move right', 'Driver paused'),
+    (shadow(lanes=[2, 3], goals=[1, 4], actions=[-1, 1], move=0, reason="candidates disagree"), 'Route: Keep', 'Candidates disagree'),
+    (shadow(source="edges", signal_qualified=False), 'Route: Move right', '1 -> 2,3 · Road edges'),
+  ]
+  for data, title, detail in cases:
+    r = overlay.build_lane_strip_state(sm, True, 0, data)['route']
+    assert (r['title'], r['detail']) == (title, detail), data
+    assert not r['qualified'] or data['move']
+  # Stale or invalid navStateSP: no badge. Unknown (0) / none (254) limits and straight maneuvers are hidden.
+  for kw in ({'age': 2.5}, {'kph': 0, 'maneuver': 8}, {'kph': 254, 'distance': 0xFFFFFFFF}):
+    r = overlay.build_lane_strip_state(nav_sm(make_sm(), **kw), True, 0, shadow())['route']
+    assert (r['limit_kph'], r['turn']) == (None, None), kw
+  r = overlay.build_lane_strip_state(nav_sm(make_sm(), maneuver=13), True, 0, shadow())['route']
+  assert r['turn'] == 'U-turn'
+
+
+def test_unified_card_bounds_with_route_and_overtake():
+  from openpilot.selfdrive.ui.layouts.sidebar import SIDEBAR_WIDTH
+  sm = nav_sm(make_sm(left=True, right=True, carLogMux4Fresh=True, leadTargetDx=60.0, leadTargetVxRel=-8.0, leadTargetVxRelValid=True,
+                      leftLaneTargetDx=0.5, rightLaneTargetDx=30.0, autoOvertakeState=4, autoOvertakeReason=6))
+  data = shadow(count=8, lanes=[3, 4], goals=[1, 2], actions=[-1], move=-1)
+  renderer = overlay.ChLaneOverlayRenderer()
+  for inset in (0, SIDEBAR_WIDTH):
+    view = rl.Rectangle(inset, RECT.y, RECT.width - inset, RECT.height)
+    mocks = _render(sm, view, data)
+    card = renderer.card_rect(view, renderer.route_extra(True))
+    light = traffic_card_rect(view)
+    assert view.x <= card.x and light.x + light.width < card.x and card.x + card.width < view.x + view.width / 2
+    assert card.y >= 45 + 230 and card.y + card.height <= view.y + view.height
+    assert card.height > renderer.card_rect(view).height  # grows for the strip and the strategy instead of squeezing the lanes
+
+    def inside(x, y, card=card):
+      return card.x - 1 <= x <= card.x + card.width + 1 and card.y - 1 <= y <= card.y + card.height + 1
+    for name in ('draw_rectangle_rounded', 'draw_rectangle_rec', 'draw_rectangle_rounded_lines_ex'):
+      for call in mocks[name].call_args_list:
+        r = call.args[0]
+        assert inside(r.x, r.y) and inside(r.x + r.width, r.y + r.height), (name, r.x, r.y, r.width, r.height)
+    for call in mocks['draw_line_ex'].call_args_list:
+      assert inside(call.args[0].x, call.args[0].y) and inside(call.args[1].x, call.args[1].y)
+    texts = {call.args[1]: call.args[2].y for call in mocks['draw_text_ex'].call_args_list}
+    for call in mocks['draw_text_ex'].call_args_list:
+      assert inside(call.args[2].x, call.args[2].y), call.args[1]
+    assert {'Route: Move left', '3,4 -> 1,2 · Tesla', 'Overtake: Blocked', 'Target lane occupied', '60 km/h · Left turn 120 m'} <= set(texts)
+    # Stacked: lane strip, badge, 3-lane view, route strategy, overtake status.
+    assert texts['60 km/h · Left turn 120 m'] < texts['60.0m'] < texts['Route: Move left'] < texts['3,4 -> 1,2 · Tesla'] \
+      < texts['Overtake: Blocked'] < texts['Target lane occupied']
+    pill = max((c.args[0] for c in mocks['draw_rectangle_rounded'].call_args_list), key=lambda r: r.y)
+    assert texts['3,4 -> 1,2 · Tesla'] + 26 <= pill.y  # the strategy never overlaps the overtake pill
+    strip = [c.args[0] for c in mocks['draw_rectangle_rounded'].call_args_list if c.args[0].y < texts['60 km/h · Left turn 120 m']]
+    assert len(strip) >= 8 + 1  # card background plus one box per lane
+
+
 def test_new_labels_translated():
   keys = ['Lead', 'Lane present', 'No lane', 'Lane width', *overlay.OVERTAKE_LABELS.values(),
-          *overlay.OVERTAKE_REASON_LABELS.values()]
+          *overlay.OVERTAKE_REASON_LABELS.values(), *overlay.ROUTE_TITLES.values(), *overlay.ROUTE_REASON_LABELS.values(),
+          *overlay.ROUTE_SOURCE_LABELS.values(), *overlay.TURN_LABELS.values()]
   for po in ('app_zh-CHS.po', 'app_zh-CHT.po'):
     translations, _ = load_translations(Path('openpilot/selfdrive/ui/translations') / po)
     assert not [key for key in keys if key not in translations], po

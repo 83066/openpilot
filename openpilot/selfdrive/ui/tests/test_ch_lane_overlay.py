@@ -251,6 +251,9 @@ def test_renderer_bounds_and_labels():
   for call in mocks['draw_text_ex'].call_args_list:
     assert inside(call.args[2].x, call.args[2].y), call.args[1]
   assert {'3.6m', '2nd', '60.0m', '-8.0m/s', '0.5m', '30.0m', 'Overtake: Blocked'} <= set(texts), texts
+  assert 'Target lane occupied' in texts, texts  # the blocking reason is shown under the state
+  pill_sizes = [call.args[3] for call in mocks['draw_text_ex'].call_args_list if call.args[1] in ('Overtake: Blocked', 'Target lane occupied')]
+  assert min(pill_sizes) >= 34, pill_sizes
   lead_box, second_box = (next(c.args[0] for c in mocks[name].call_args_list if c.args[0].width < card.width / 3 and
                                               abs(c.args[0].x + c.args[0].width / 2 - (card.x + card.width / 2)) < 1)
                           for name in ('draw_rectangle_rounded', 'draw_rectangle_rounded_lines_ex'))
@@ -297,7 +300,8 @@ def test_ch_debug_lines_add_lanes_and_lead():
 
 
 def test_new_labels_translated():
-  keys = ['Lead', 'Lane present', 'No lane', 'Lane width', *overlay.OVERTAKE_LABELS.values()]
+  keys = ['Lead', 'Lane present', 'No lane', 'Lane width', *overlay.OVERTAKE_LABELS.values(),
+          *overlay.OVERTAKE_REASON_LABELS.values()]
   for po in ('app_zh-CHS.po', 'app_zh-CHT.po'):
     translations, _ = load_translations(Path('openpilot/selfdrive/ui/translations') / po)
     assert not [key for key in keys if key not in translations], po

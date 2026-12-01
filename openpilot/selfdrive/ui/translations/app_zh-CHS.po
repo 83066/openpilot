@@ -1720,6 +1720,36 @@ msgstr "超车：受阻"
 msgid "Overtake: Cooldown"
 msgstr "超车：冷却中"
 
+msgid "Speed too low"
+msgstr "车速过低"
+
+msgid "No slow lead"
+msgstr "无慢速前车"
+
+msgid "No passing lane"
+msgstr "无可用超车车道"
+
+msgid "Lane blocked"
+msgstr "车道受阻"
+
+msgid "Target lane occupied"
+msgstr "目标车道有车"
+
+msgid "Curve ahead"
+msgstr "弯道"
+
+msgid "Navigation or stalk conflict"
+msgstr "导航/拨杆冲突"
+
+msgid "Traffic light or stop ahead"
+msgstr "前方红绿灯/停车"
+
+msgid "Lead stopping"
+msgstr "前车正在停车"
+
+msgid "Navigation route"
+msgstr "导航路线限制"
+
 msgid "CH CAN Auto Overtake (Trial)"
 msgstr "CH CAN 自动超车（试用）"
 

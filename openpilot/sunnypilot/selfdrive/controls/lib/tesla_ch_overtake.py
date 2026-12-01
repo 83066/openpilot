@@ -81,8 +81,7 @@ DIRECTION_CODES = {0: 0, LEFT: 1, RIGHT: 2}
 # Traffic control (Layer A): STOP_SIGN, TRAFFIC_LIGHT, YIELD, CROSSWALK, PEDESTRIAN_CROSSING, ALL_WAY_STOP_SIGN.
 # 0 INVALID, 1 UNKNOWN, 17 NO_STOP and the implicit-geometry types 20 / 22 never veto.
 TC_VETO_TYPES = frozenset((2, 3, 4, 5, 9, 14))
-TC_TRAFFIC_LIGHT = 3
-TC_RED_YELLOW_STATES = frozenset((1, 3))
+TC_VETO_DIST_M = 100.0  # any stop-type control (red / yellow lights included) vetoes only this close
 TC_MAX_VALID_DIST_M = 200.0  # real rlogs carry 254 / 255 distance sentinels
 TC_LATCH_MAX_AGE_NS = 30_000_000_000
 TC_LATCH_CLEAR_PAST_M = -30.0
@@ -222,13 +221,11 @@ class TeslaAutoOvertake:
     return out
 
   def _traffic_control_blocked(self, traffic_control, v_ego: float, now_ns: int) -> bool:
-    """A fresh stop-type control within the speed-scaled range (whole valid range for a red / yellow light) vetoes and
-    latches its distance; an unavailable or invalid reading (occluded, passing the intersection) holds the latch."""
+    """A fresh stop-type control within TC_VETO_DIST_M vetoes and latches its distance; an unavailable or invalid
+    reading (occluded, passing the intersection) holds the latch."""
     if (traffic_control is not None and traffic_control.available and traffic_control.control_type in TC_VETO_TYPES and
         0.0 <= traffic_control.distance <= TC_MAX_VALID_DIST_M):
-      is_red_yellow = (traffic_control.control_type == TC_TRAFFIC_LIGHT and
-                       traffic_control.light_state in TC_RED_YELLOW_STATES)
-      limit_m = TC_MAX_VALID_DIST_M if is_red_yellow else min(160.0, max(100.0, 60.0 + 6.0 * max(v_ego, 0.0)))
+      limit_m = TC_VETO_DIST_M
       frame_ns = int(getattr(traffic_control, "frame_mono_time", 0) or 0)
       sample_id = frame_ns if frame_ns > 0 else None
       if traffic_control.distance <= limit_m:

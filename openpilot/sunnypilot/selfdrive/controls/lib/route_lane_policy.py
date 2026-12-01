@@ -15,6 +15,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import (ROUTE_ALL
 INVALID_DISTANCE = 0xFFFFFFFF
 ROUTE_LATCH_MAX_AGE_NS = 15_000_000_000
 ROUTE_LATCH_CLEAR_PAST_M = -30.0
+ROUTE_ZONE_MAX_M = 300.0  # navigation junction restrictions start no farther out than this
 
 
 class DistanceLatch:
@@ -75,7 +76,7 @@ CLEAR_DECISION = RouteLaneDecision()
 
 def _zones(v_ego: float) -> tuple[float, float]:
   v = max(v_ego, 0.0) if math.isfinite(v_ego) else 0.0
-  return max(150.0, 10.0 * v), min(1000.0, max(500.0, 30.0 * v))
+  return min(ROUTE_ZONE_MAX_M, max(150.0, 10.0 * v)), ROUTE_ZONE_MAX_M
 
 
 class RouteLanePolicy:

@@ -18,6 +18,7 @@ from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import auto_fram
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import PULSE_NS, create_stalk_frame
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
+from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import _zones
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (
   INVALIDATE_GRACE_NS, OVERTAKE_CONFIRM_MAX_NS, OVERTAKE_CONFIRM_MIN_NS, OVERTAKE_CONFIRM_NS, OVERTAKE_COOLDOWN_NS,
   OvertakeReason as R, OvertakeState as S, TeslaAutoOvertake, confirm_duration_ns, lead_speed_margin, min_view_range)
@@ -258,6 +259,21 @@ class TestOvertakeStateMachine(TestCase):
     self.ot = TeslaAutoOvertake()  # TeslaAutoOvertake off
     self.assertEqual(self.run_for(4.0), [])
     self.assertEqual((self.ot.state, self.ot.reason), (S.OFF, R.DISABLED))
+
+  def test_traffic_control_and_route_veto_ranges(self):
+    # Any stop-type control (a red light included) vetoes only within 100 m; a farther one lets the dwell run.
+    def tc_update(t, distance, light_state=1):
+      tc = SimpleNamespace(available=True, control_type=3, distance=distance, light_state=light_state, frame_mono_time=t)
+      sm = model_sm()
+      sm.logMonoTime['modelV2'] = t
+      return self.ot.update(car_state(), CC, good_gate(), sm, t, lambda d, t: True, 0, False, traffic_control=tc)
+    tc_update(BASE, 120.0)
+    self.assertEqual((self.ot.state, self.ot.reason), (S.EVALUATING, R.NONE))
+    tc_update(BASE + STEP, 99.0)
+    self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.TRAFFIC_CONTROL))
+    # Navigation: the turn-side restriction starts 300 m out; the both-sides block never reaches beyond 300 m.
+    self.assertEqual(_zones(10.0), (150.0, 300.0))
+    self.assertEqual(_zones(40.0), (300.0, 300.0))
 
   def test_side_specific_vetoes_fall_back_right(self):
     for name, kwargs in {"0x399 left lane type": {"gate": good_gate(autoLaneStatusFresh=True, autoLaneStatus=26)},

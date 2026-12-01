@@ -24,6 +24,11 @@ STRIP_RANGE_M = 80.0  # card top = 80 m ahead of ego
 NEAR_LEAD_M, LEAD_TTC_S, NEAR_SIDE_M = 15.0, 4.0, 25.0
 OVERTAKE_LABELS = {1: tr_noop("Overtake: Evaluating"), 2: tr_noop("Overtaking left"), 3: tr_noop("Overtaking right"),
                    4: tr_noop("Overtake: Blocked"), 5: tr_noop("Overtake: Cooldown")}
+# carStateSP.teslaLaneGate.autoOvertakeReason, shown under "Overtake: Blocked".
+OVERTAKE_REASON_LABELS = {2: tr_noop("Speed too low"), 3: tr_noop("No slow lead"), 4: tr_noop("No passing lane"),
+                          5: tr_noop("Lane blocked"), 6: tr_noop("Target lane occupied"), 7: tr_noop("Curve ahead"),
+                          8: tr_noop("Navigation or stalk conflict"), 11: tr_noop("Traffic light or stop ahead"),
+                          12: tr_noop("Lead stopping"), 13: tr_noop("Navigation route")}
 
 
 def _gate(sm, is_tesla: bool, started_frame: int):
@@ -114,7 +119,7 @@ def _color(rgb, alpha: int = 255) -> rl.Color:
 
 class ChLaneOverlayRenderer:
   """Upper-left card: three lanes, 0x239 changeability dividers, 0x5D9 lead / side targets and the auto-overtake state."""
-  PAD, PILL_H = 16, 52
+  PAD, PILL_H = 16, 96
 
   def render(self, rect: rl.Rectangle) -> None:
     is_tesla = ui_state.CP is not None and ui_state.CP.brand == 'tesla'
@@ -124,7 +129,7 @@ class ChLaneOverlayRenderer:
 
   def card_rect(self, rect: rl.Rectangle) -> rl.Rectangle:
     width = min(380, int(rect.width * 0.19))
-    height = min(330, int(rect.height * 0.40))
+    height = min(380, int(rect.height * 0.40))
     light = traffic_card_rect(rect)
     x = light.x + light.width + self.PAD
     y = min(rect.y + rect.height * 0.28, rect.y + rect.height - height - 30)
@@ -134,6 +139,14 @@ class ChLaneOverlayRenderer:
     font = gui_app.font(FontWeight.BOLD if bold else FontWeight.MEDIUM)
     width = measure_text_cached(font, text, size).x
     rl.draw_text_ex(font, text, rl.Vector2(center_x - width / 2, y), size, 0, _color(rgb))
+
+  def _fit_text(self, text: str, center_x: float, y: float, size: int, max_width: float, rgb) -> None:
+    """Centered text that shrinks (never below 28 px) to fit max_width."""
+    font = gui_app.font(FontWeight.MEDIUM)
+    width = measure_text_cached(font, text, size).x
+    if width > max_width:
+      size = max(28, int(size * max_width / width))
+    self._text(text, center_x, y, size, rgb)
 
   def _draw(self, rect: rl.Rectangle, s: dict) -> None:
     card = self.card_rect(rect)
@@ -197,5 +210,8 @@ class ChLaneOverlayRenderer:
     if label:
       pill = rl.Rectangle(card.x + pad, card.y + card.height - pad - self.PILL_H, card.width - 2 * pad, self.PILL_H)
       rgb = GREEN if s['overtake_state'] in (2, 3) else AMBER if s['overtake_state'] == 4 else WHITE
-      rl.draw_rectangle_rounded(pill, 0.5, 8, rl.Color(20, 20, 20, 200))
-      self._text(tr(label), pill.x + pill.width / 2, pill.y + 10, 30, rgb, bold=True)
+      reason = OVERTAKE_REASON_LABELS.get(s['overtake_reason']) if s['overtake_state'] == 4 else None
+      rl.draw_rectangle_rounded(pill, 0.4, 8, rl.Color(20, 20, 20, 200))
+      self._text(tr(label), pill.x + pill.width / 2, pill.y + (6 if reason else 28), 38, rgb, bold=True)
+      if reason:
+        self._fit_text(tr(reason), pill.x + pill.width / 2, pill.y + 50, 36, pill.width - 12, WHITE)

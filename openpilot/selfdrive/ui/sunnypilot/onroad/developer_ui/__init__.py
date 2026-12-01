@@ -186,8 +186,8 @@ class DeveloperUiRenderer(Widget):
     #     elements.append(self.bearing_elem.update(sm, ui_state.is_metric))
 
     # Add altitude if GPS available
-    if sm.valid['gpsLocationExternal'] or sm.valid['gpsLocation']:
-      elements.append(self.altitude_elem.update(sm, ui_state.is_metric))
+    # if sm.valid['gpsLocationExternal'] or sm.valid['gpsLocation']:
+    #   elements.append(self.altitude_elem.update(sm, ui_state.is_metric))
 
     if not elements:
       return

@@ -10,6 +10,7 @@ the phone does not expose port 7071.
 """
 import ipaddress
 import json
+import math
 import os
 import re
 import select
@@ -34,6 +35,61 @@ BACKOFF_MIN_S, BACKOFF_MAX_S = 1.0, 15.0
 SOURCE = "tesla_ch_can"
 WS_TIMEOUT_S = 2.0  # shortcut: websocket-client applies it per socket read, not as a total deadline per frame
 MAX_WS_FRAME_BYTES = 65536
+DIAG_LOG_INTERVAL_S = 10.0
+
+
+def _gcj_delta(lat: float, lon: float) -> tuple[float, float]:
+  """Standard GCJ-02 offset (deg) from WGS-84 inside China's bounding box; (0, 0) outside or non-finite."""
+  if not (math.isfinite(lat) and math.isfinite(lon) and 0.8293 <= lat <= 55.8271 and 72.004 <= lon <= 137.8347):
+    return 0.0, 0.0
+  x, y = lon - 105.0, lat - 35.0
+  a, ee = 6378245.0, 0.00669342162296594323
+  dlat = (-100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * math.sqrt(abs(x)) +
+          (20.0 * math.sin(6.0 * x * math.pi) + 20.0 * math.sin(2.0 * x * math.pi)) * 2.0 / 3.0 +
+          (20.0 * math.sin(y * math.pi) + 40.0 * math.sin(y / 3.0 * math.pi)) * 2.0 / 3.0 +
+          (160.0 * math.sin(y / 12.0 * math.pi) + 320.0 * math.sin(y * math.pi / 30.0)) * 2.0 / 3.0)
+  dlon = (300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * math.sqrt(abs(x)) +
+          (20.0 * math.sin(6.0 * x * math.pi) + 20.0 * math.sin(2.0 * x * math.pi)) * 2.0 / 3.0 +
+          (20.0 * math.sin(x * math.pi) + 40.0 * math.sin(x / 3.0 * math.pi)) * 2.0 / 3.0 +
+          (150.0 * math.sin(x / 12.0 * math.pi) + 300.0 * math.sin(x / 30.0 * math.pi)) * 2.0 / 3.0)
+  rad_lat = lat / 180.0 * math.pi
+  magic = math.sin(rad_lat)
+  magic = 1.0 - ee * magic * magic
+  sqrt_magic = math.sqrt(magic)
+  return ((dlat * 180.0) / ((a * (1.0 - ee)) / (magic * sqrt_magic) * math.pi),
+          (dlon * 180.0) / (a / sqrt_magic * math.cos(rad_lat) * math.pi))
+
+
+def wgs84_to_gcj02(lat: float, lon: float) -> tuple[float, float]:
+  dlat, dlon = _gcj_delta(lat, lon)
+  return lat + dlat, lon + dlon
+
+
+def gcj02_to_wgs84(lat: float, lon: float) -> tuple[float, float]:
+  # Two iterations of fixed-point inversion achieve <0.5 m accuracy across China.
+  w_lat, w_lon = lat, lon
+  for _ in range(2):
+    dlat, dlon = _gcj_delta(w_lat, w_lon)
+    w_lat, w_lon = lat - dlat, lon - dlon
+  return w_lat, w_lon
+
+
+def format_gps_diag(event: str, message: dict, peer: str, sent: int, dropped_stale: int) -> str:
+  """One-line coordinate diagnostic for comparing C3 raw 0x309 fixes against xlink/AMap logs."""
+  lat, lon = message.get("lat"), message.get("lon")
+  finite = isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and math.isfinite(lat) and math.isfinite(lon)
+  raw_str = f"{lat:.7f},{lon:.7f}" if finite else f"{lat},{lon}"
+  if finite:
+    gcj_lat, gcj_lon = wgs84_to_gcj02(lat, lon)
+    wgs_lat, wgs_lon = gcj02_to_wgs84(lat, lon)
+    datum_str = f"if_wgs_gcj={gcj_lat:.7f},{gcj_lon:.7f} if_gcj_wgs={wgs_lat:.7f},{wgs_lon:.7f}"
+  else:
+    datum_str = "if_wgs_gcj=none if_gcj_wgs=none"
+  brg = f"{message['bearing_deg']:.1f}" if isinstance(message.get("bearing_deg"), (int, float)) else "none"
+  spd = f"{message['speed_mps']:.2f}" if isinstance(message.get("speed_mps"), (int, float)) else "none"
+  return (f"{event} peer={peer} seq={message.get('seq')} valid={message.get('valid')} "
+          f"raw={raw_str} {datum_str} acc={message.get('acc_m')}m age={message.get('fix_age_ms')}ms "
+          f"motion={message.get('motion_valid')} brg={brg} spd={spd} sent={sent} stale={dropped_stale}")
 
 
 
@@ -218,8 +274,10 @@ class XlinkCompanionGpsPusher:
     self.discover = discover
     self.vehicle = (False, "unknown", 0.0)
     self.status = None
+    self._peer = None
     self.lane_observation = None
     self.sent = 0
+    self.dropped_stale = 0
     self.connects = 0
     self._stop = threading.Event()
 
@@ -227,8 +285,10 @@ class XlinkCompanionGpsPusher:
     self._stop.set()
 
   def _status(self, value):
-    if self.params is not None and value != self.status:
-      self.params.put("XlinkCompanionStatus", value, block=True)
+    if value != self.status:
+      if self.params is not None:
+        self.params.put("XlinkCompanionStatus", value, block=True)
+      cloudlog.info("xlink companion gps: status=%s peer=%s sent=%d stale=%d", value, self._peer or "-", self.sent, self.dropped_stale)
     self.status = value
 
   def _code(self):
@@ -263,9 +323,13 @@ class XlinkCompanionGpsPusher:
         return
       if code and self._code() == code:
         self.params.remove("XlinkCompanionPairCode")
+    self._peer = peer
     self._status("Connected")
     next_status = 0.0
     lane_stream = None
+    last_tx_log = None
+    last_tx_valid = None
+    last_stale_log = None
     while not stop.is_set():
       now = time.monotonic()
       if now >= next_status:
@@ -282,9 +346,19 @@ class XlinkCompanionGpsPusher:
       if seq != last_seq:
         last_seq = seq
         message = self.bridge.companion_gps_message(self.bridge.clock_ns())
-        if message is not None and message["fix_age_ms"] is not None and message["fix_age_ms"] < COMPANION_MAX_AGE_MS:
-          send(message)
-          self.sent += 1
+        if message is not None:
+          log_now = time.monotonic()
+          if message["fix_age_ms"] is not None and message["fix_age_ms"] < COMPANION_MAX_AGE_MS:
+            send(message)
+            self.sent += 1
+            if last_tx_log is None or message["valid"] != last_tx_valid or log_now - last_tx_log >= DIAG_LOG_INTERVAL_S:
+              cloudlog.info("xlink companion gps: %s", format_gps_diag("tx", message, peer, self.sent, self.dropped_stale))
+              last_tx_log, last_tx_valid = log_now, message["valid"]
+          else:
+            self.dropped_stale += 1
+            if last_stale_log is None or log_now - last_stale_log >= DIAG_LOG_INTERVAL_S:
+              cloudlog.info("xlink companion gps: %s", format_gps_diag("drop_stale", message, peer, self.sent, self.dropped_stale))
+              last_stale_log = log_now
       while _pending(ws):  # drain: websocket-client answers pings and close itself; leave on close
         opcode, frame = ws.recv_data_frame(control_frame=True)
         if opcode == websocket.ABNF.OPCODE_TEXT:

@@ -510,3 +510,61 @@ def test_pusher_leaves_on_malformed_server_frames():
     thread.join(3)
     assert pusher.status == "Connection failed", name
     server.close()
+
+
+def test_gps_diag_format_and_rate_limited_logging(monkeypatch):
+  # China coordinates round-trip between WGS-84 and GCJ-02 with the expected ~300-600 m datum shift.
+  gcj_lat, gcj_lon = ch_gps_xlink.wgs84_to_gcj02(LAT, LON)
+  assert abs(gcj_lon - LON) > 0.002 and abs(gcj_lat - LAT) < 0.01
+  back_lat, back_lon = ch_gps_xlink.gcj02_to_wgs84(gcj_lat, gcj_lon)
+  assert abs(back_lat - LAT) < 2e-5 and abs(back_lon - LON) < 2e-5
+
+  msg = {"type": "gps", "seq": 7, "valid": True, "lat": LAT, "lon": LON, "acc_m": 1.8,
+         "bearing_deg": None, "speed_mps": None, "fix_age_ms": 25, "motion_valid": False}
+  line = ch_gps_xlink.format_gps_diag("tx", msg, "192.168.1.9", sent=7, dropped_stale=2)
+  assert "tx peer=192.168.1.9 seq=7 valid=True" in line
+  assert f"raw={LAT:.7f},{LON:.7f}" in line
+  assert "if_wgs_gcj=" in line and "if_gcj_wgs=" in line and "sent=7 stale=2" in line
+  # Non-finite coordinates never raise.
+  bad = dict(msg, lat=float("nan"), lon=float("inf"))
+  assert "raw=nan,inf" in ch_gps_xlink.format_gps_diag("tx", bad, "192.168.1.9", sent=1, dropped_stale=0)
+
+  # Pusher logs status transitions, first pushed fix, rate-limits steady-state fixes, and counts stale drops.
+  logs = []
+  monkeypatch.setattr(ch_gps_xlink.cloudlog, "info", lambda fmt, *args: logs.append(fmt % args if args else str(fmt)))
+  now = [BASE]
+  bridge = ChGpsBridge(lambda: now[0])
+  car = Car()
+  server = MockCompanionServer()
+  pusher = XlinkCompanionGpsPusher(bridge, lambda: "127.0.0.1", lambda: "a" * 64, port=server.port)
+  thread = threading.Thread(target=pusher.run, daemon=True)
+  thread.start()
+  try:
+    assert server.messages.get(timeout=3)["type"] == "hello"
+    assert server.messages.get(timeout=2)["type"] == "device_status"
+    # Two rapid fresh fixes -> both sent, only first logged (10 s rate limit).
+    for k in range(2):
+      now[0] = BASE + k * 100 * MS
+      car.can(now[0], position_frame(lat=LAT + k * 1e-5), motion_frame())
+      bridge.ingest(car.gate(now[0]), now[0])
+      assert server.messages.get(timeout=2)["type"] == "gps"
+    # One stale fix (>= 500 ms old) -> dropped, counted, and logged.
+    car.can(now[0] + 100 * MS, position_frame(lat=LAT + 3e-5))
+    gate = car.gate(now[0] + 100 * MS)
+    now[0] += 700 * MS
+    bridge.ingest(gate, now[0])
+    deadline = time.monotonic() + 2
+    while pusher.dropped_stale < 1 and time.monotonic() < deadline:
+      time.sleep(0.01)
+    assert pusher.sent == 2 and pusher.dropped_stale == 1
+  finally:
+    pusher.stop()
+    thread.join(3)
+    server.close()
+
+  tx_logs = [entry for entry in logs if "xlink companion gps: tx " in entry]
+  stale_logs = [entry for entry in logs if "xlink companion gps: drop_stale " in entry]
+  status_logs = [entry for entry in logs if "xlink companion gps: status=" in entry]
+  assert len(tx_logs) == 1 and "if_wgs_gcj=" in tx_logs[0] and "if_gcj_wgs=" in tx_logs[0], tx_logs
+  assert len(stale_logs) == 1 and "stale=1" in stale_logs[0], stale_logs
+  assert any("status=Connected" in entry for entry in status_logs), status_logs

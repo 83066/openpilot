@@ -4,6 +4,8 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import time
+
 import raylib_nb as rl
 
 from openpilot.cereal import log
@@ -25,12 +27,17 @@ class CircularAlertsRenderer:
     self._green_light_alert = False
     self._lead_depart_alert = False
     self._standstill_elapsed_time = 0.0
+    self._last_update_time = time.monotonic()
     self._is_standstill = False
     self._alert_text = ""
     self._alert_img = None
     self._allow_e2e_alerts = False
 
   def update(self) -> None:
+    now = time.monotonic()
+    elapsed = now - self._last_update_time
+    self._last_update_time = now
+
     sm = ui_state.sm
     lp_sp = sm['longitudinalPlanSP']
     car_state = sm['carState']
@@ -61,7 +68,7 @@ class CircularAlertsRenderer:
 
     elif ui_state.standstill_timer and self._is_standstill:
       self._alert_img = None
-      self._standstill_elapsed_time += 1.0 / gui_app.target_fps
+      self._standstill_elapsed_time += elapsed
       minute = int(self._standstill_elapsed_time / 60)
       second = int(self._standstill_elapsed_time - (minute * 60))
       self._alert_text = f"{minute:01d}:{second:02d}"

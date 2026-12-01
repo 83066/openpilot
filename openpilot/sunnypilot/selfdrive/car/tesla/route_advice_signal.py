@@ -44,7 +44,7 @@ class RouteAdviceLatch:
       self.candidate = 0
       return 0
     key = (advice.pathId, advice.groupId, advice.segment, advice.link)
-    if min(key) < 0 or advice.pathId == 0:
+    if min(advice.segment, advice.link) < 0 or advice.pathId <= 0 or advice.groupId < -1:  # group -1: ordinary road
       self.candidate = 0
       return 0
     if key != self.key:

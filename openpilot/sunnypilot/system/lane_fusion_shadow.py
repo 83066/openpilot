@@ -1,6 +1,11 @@
 """Read-only lane hypotheses. Lane numbers here are 1-based from the left of the same carriageway."""
 
 import math
+from collections import deque
+from statistics import median
+
+FORK_SELECTED = 2  # 0x239 DAS_{left,right}Fork; real HW4 reports 3 (SNA) when no fork is selected
+EDGE_WINDOW = 7  # rolling median of SP road edges against single-frame jitter
 
 
 class LaneTracker:
@@ -52,9 +57,9 @@ class LaneTracker:
       dl, dr = s["edges"]
       w = s["width"]
       # Only narrow candidates when both edges independently agree with the known lane count.
-      if 2.5 <= w <= 4.5 and all(math.isfinite(d) and d > 0 for d in (dl, dr)) and abs(dl + dr - n * w) <= 0.3 * w:
+      if 2.5 <= w <= 4.5 and all(math.isfinite(d) and d > 0 for d in (dl, dr)) and abs(dl + dr - n * w) <= 0.35 * w:
         left_idx, right_idx = dl / w + 0.5, n + 0.5 - dr / w
-        if round(left_idx) == round(right_idx) and max(abs(left_idx - round(left_idx)), abs(right_idx - round(right_idx))) <= 0.25 and round(left_idx) in lanes:
+        if round(left_idx) == round(right_idx) and max(abs(left_idx - round(left_idx)), abs(right_idx - round(right_idx))) <= 0.30 and round(left_idx) in lanes:
           lanes = {round(left_idx)}
           source = "edges"
     actions = set()
@@ -104,21 +109,32 @@ class LaneShadow:
     self.edge_since = self.last_ns = self.tesla_jump = self.cross_confirmed = 0
     self.c0 = None
     self.context = None
+    self.edge_window = deque(maxlen=EDGE_WINDOW)
+
+  def _drop_transient(self):
+    # A stale or empty report is a dropout, not a new drive: keep the lane-numbering calibration.
+    self.edge = self.center = self.cross = self.c0 = self.context = None
+    self.last_ns = self.tesla_jump = 0
+    self.tracker.last = None
+    self.edge_window.clear()
 
   def observe(self, report, now, gate, car, model, left_open, right_open):
     stamp, m = report
     n, group, path = (m.get(k) for k in ("count", "group", "path"))
     front = m.get("front")
     valid_front = isinstance(front, list) and 1 <= len(front) <= 32 and all(type(v) is int and 0 <= v <= 255 for v in front)
-    same_link = all(type(m.get(k)) is int and m[k] >= 0 for k in ("segment", "link", "rec_segment", "rec_link")) and (
-      m["segment"] == m["rec_segment"] and m["link"] == m["rec_link"]
-    )
+    links = all(type(m.get(k)) is int and m[k] >= 0 for k in ("segment", "link", "rec_segment", "rec_link"))
+    same_link = links and m["segment"] == m["rec_segment"] and m["link"] == m["rec_link"]
+    # Lane info arrives once on entering a link, so it may describe the link just ahead on the same segment.
+    link_match = same_link or links and m["segment"] == m["rec_segment"] and 0 <= m["rec_link"] - m["link"] <= 1
     has_group = type(n) is int and 1 <= n <= 32 and type(group) is int and group >= 0
-    if not (0 <= now - stamp < 2_000_000_000 and type(path) is int and path > 0 and (has_group or valid_front and same_link)):
-      self.__init__()
+    if not (0 <= now - stamp < 2_000_000_000 and type(path) is int and path > 0 and (has_group or valid_front and link_match)):
+      self._drop_transient()
       return None
     if not has_group:
       n, group = len(front), -1
+    link_lanes = m.get("link_lanes")
+    lanes_match = not (type(link_lanes) is int and 1 <= link_lanes <= 32) or valid_front and link_lanes == len(front)
     context = path, group, n, m.get("segment"), m.get("link") if not has_group else None
     gap = not self.last_ns or now - self.last_ns > 500_000_000
     if context != self.context or gap:
@@ -127,6 +143,7 @@ class LaneShadow:
       self.c0 = None
       self.tesla_jump = self.cross_confirmed = 0
       self.tracker.last = None
+      self.edge_window.clear()
     self.context, self.last_ns = context, now
     age_ms = (now - stamp) // 1_000_000
 
@@ -138,7 +155,8 @@ class LaneShadow:
     if type(raw) is not int or not 0 <= raw <= n:
       raw = None
     width = gate.virtualLaneWidth
-    geometry = bool(gate.chEnabled and gate.lanesFresh and gate.virtualLaneViewRange > 0 and 2.5 <= width <= 4.5 and gate.leftFork == 0 and gate.rightFork == 0)
+    geometry = bool(gate.chEnabled and gate.lanesFresh and gate.virtualLaneViewRange > 0 and 2.5 <= width <= 4.5 and
+                    gate.leftFork != FORK_SELECTED and gate.rightFork != FORK_SELECTED)
     edge = (gate.leftLaneExists, gate.rightLaneExists) if geometry else None
     if edge != self.edge:
       self.edge_since, self.edge = now, edge
@@ -161,7 +179,9 @@ class LaneShadow:
         self.formats = agree or {(b, r) for b in (0, 1) for r in (False, True)}
       lane_candidates = {decode(fmt) for fmt in self.formats if 1 <= decode(fmt) <= n}
 
-    aligned = bool(valid_front and same_link and len(front) == n and fresh("rec_age_ms", 2000))
+    # onShowNaviLaneInfo is event-driven (once per link), not periodic.
+    rec_fresh = m.get("rec_active") is True or fresh("rec_age_ms", 60_000)
+    aligned = bool(valid_front and link_match and lanes_match and len(front) == n and rec_fresh)
     # Foreground lane actions are ordered across the junction. Exclude NULL and special-use lane types.
     goals = [i + 1 for i, v in enumerate(front) if 0 <= v <= 20 and v != 15] if valid_front else []
     edges = None
@@ -170,7 +190,7 @@ class LaneShadow:
       geometry
       and len(model.laneLines) == 4
       and len(model.laneLineProbs) == 4
-      and min(model.laneLineProbs[1], model.laneLineProbs[2]) >= 0.8
+      and min(model.laneLineProbs[1], model.laneLineProbs[2]) >= 0.55  # real HW4 SP: ~0.72-0.75
       and all(len(model.laneLines[i].y) > 0 for i in (1, 2))
     )
     if quality:
@@ -199,10 +219,17 @@ class LaneShadow:
           lane_candidates.clear()
           self.cross = None
       self.center = center
-      if len(model.roadEdges) == 2 and len(model.roadEdgeStds) == 2 and max(model.roadEdgeStds) < 0.25 and all(len(e.y) > 0 for e in model.roadEdges):
-        edges = (-model.roadEdges[0].y[0], model.roadEdges[1].y[0])
+      # Real HW4 SP road-edge stds are ~0.9-1.05 m; the median and the width-sum check carry the precision.
+      if (len(model.roadEdges) == 2 and len(model.roadEdgeStds) == 2 and max(model.roadEdgeStds) < 1.3 and
+          all(len(e.y) > 0 and math.isfinite(e.y[0]) for e in model.roadEdges)):
+        self.edge_window.append((-model.roadEdges[0].y[0], model.roadEdges[1].y[0]))
+        if len(self.edge_window) >= 5:
+          edges = tuple(median(e[i] for e in self.edge_window) for i in (0, 1))
+      else:
+        self.edge_window.clear()
     else:
       self.center = self.cross = self.c0 = None
+      self.edge_window.clear()
       if not lane_candidates:
         self.tracker.last = None
 
@@ -231,9 +258,14 @@ class LaneShadow:
     optimal = m.get("optimal")
     if isinstance(optimal, list) and len(optimal) <= 32 and all(type(v) is int for v in optimal):
       result["map_optimal_raw"] = optimal
+    source = result["source"]
+    # Map numbering needs full dual-edge calibration. Tesla edges, a confirmed crossing from an anchor, and SP road edges
+    # (width sum agreeing with n lanes inside the Tesla candidates) are independent of the SDK numbering.
+    calibrated_map = (source == "map" and has_group and len(self.calibrated_edges) == 2 and len(self.formats) == 1 and
+                      bool(lane_candidates.intersection(result["lanes"])))
     return dict(
       result,
-      signal_qualified=bool(stable and aligned and has_group and len(self.calibrated_edges)==2 and len(self.formats)==1 and lane_candidates.intersection(result["lanes"])),
+      signal_qualified=bool(stable and aligned and (calibrated_map or source in ("tesla", "tracked", "edges"))),
       scheme=sorted([list(v) for v in self.formats]),
       path=path,
       group=group,

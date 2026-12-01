@@ -24,8 +24,8 @@ def scenario(direction, veto=None):
     lanesFresh=True,
     leftLaneExists=True,
     rightLaneExists=True,
-    leftFork=0,
-    rightFork=0,
+    leftFork=3,  # real HW4 0x239: SNA when no fork is selected
+    rightFork=3,
     laneStatusFresh=True,
     laneStatus=10,
     requestStatus=0,
@@ -35,13 +35,13 @@ def scenario(direction, veto=None):
     blindSpotClearRight=True,
   )
 
-  def tick(now, stamp, move):
+  def tick(now, stamp, move, status=0):
     for k in ('modelV2', 'navStateSP', 'routeLaneAdvice', 'modelDataV2SP'):
       s.valid[k] = True
       s.logMonoTime[k] = now
     s['routeLaneAdvice'] = S(sampleMonoTime=stamp, direction=move, confirmedCrossing=0, pathId=3, groupId=4, segment=1, link=2)
     a.observe_frame(now, 0x249, stock(counter=(now // 10000000) % 8), 1)
-    a.observe_frame(now, 0x311, warning(3 if veto=="lamps" else 0), 0)
+    a.observe_frame(now, 0x311, warning(3 if veto=="lamps" else status), 0)
     return a.update(t.cs, t.cc, now, lambda *_: True, now, g)
 
   assert not tick(BASE, BASE, direction)
@@ -50,7 +50,7 @@ def scenario(direction, veto=None):
   if veto == 'edge':
     setattr(g, "leftLaneExists" if direction < 0 else "rightLaneExists", False)
   if veto == 'fork':
-    g.leftFork = 1
+    g.leftFork = 2  # FORK_SELECTED
   if veto == 'view':
     g.virtualLaneViewRange = 0
   if veto == 'slow':
@@ -71,8 +71,14 @@ def scenario(direction, veto=None):
     assert not out and not a.advice_pulse, veto
     return
   assert out and a.advice_pulse and a.nav_turn == direction
+  # The car lights our own blinker mid-pulse: that is the pulse working, not a conflict.
+  own = "leftBlinker" if direction < 0 else "rightBlinker"
+  setattr(t.cs, own, True)
+  assert tick(second + 60000000, second, direction, 1 if direction < 0 else 4) and a.advice_pulse and a.nav_turn == direction
   setattr(g, "blindSpotClearLeft" if direction < 0 else "blindSpotClearRight", False)
-  assert not tick(second + 50000000, second, direction) and not a.nav_turn
+  assert not tick(second + 120000000, second, direction) and not a.nav_turn
+  assert not a.advice_pulse  # a cancelled advice pulse never leaks into a later model lane change
+  setattr(t.cs, own, False)
   setattr(g, "blindSpotClearLeft" if direction < 0 else "blindSpotClearRight", True)
   assert not tick(second + 10000000000, second + 10000000000, direction)
 

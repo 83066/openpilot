@@ -1,7 +1,7 @@
 """Single owner of the C3 VEHICLE-bus 0x249 stalk: bus 1 CH 0x24A intent wins over navigation taps, which win over auto-overtake."""
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_confirmed, nav_state_fresh, sm_fresh
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, MIN_GAP_NS, PULSE_NS, StalkFrames, TeslaChTurnSignals, stalk_checksum
-from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import MODEL_FRESH_NS, TeslaAutoOvertake
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import FORK_SELECTED, MODEL_FRESH_NS, TeslaAutoOvertake
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT, MIN_SPEED, SPACING_NS, TURN_DISTANCE_M, TURN_MIN_SPEED, TURN_POSITION_MARGIN_M, TurnSignal
 from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import RouteLanePolicy
 from openpilot.sunnypilot.selfdrive.car.tesla.route_advice_signal import RouteAdviceLatch
@@ -99,6 +99,7 @@ class TurnSignalArbiter:
 
   def _start_nav(self, direction: int, now_ns: int, turn_signal: bool) -> None:
     self.nav_turn, self.nav_pulse_ns, self.nav_turn_signal_pulse = direction, now_ns, turn_signal
+    self.advice_pulse = False  # the caller sets it for a route-advice pulse
     self.nav_own_until, self.nav_owned_dir = now_ns + NAV_OWN_HOLD_NS, direction
     self.stalk.last_started_ns = now_ns
     self.nav_pulse_tx_count = 0
@@ -108,7 +109,7 @@ class TurnSignalArbiter:
   def _release_nav(self) -> None:
     # Every release is a driver, CH or obstruction cancel (or the ownership timeout after verification): never retried.
     self.nav_turn = self.nav_own_until = self.nav_owned_dir = self.nav_verify_ns = 0
-    self.nav_owned = self.nav_turn_signal_pulse = False
+    self.nav_owned = self.nav_turn_signal_pulse = self.advice_pulse = False
 
   def _retry_nav_turn(self) -> None:
     self.nav_verify_ns = 0
@@ -327,17 +328,20 @@ class TurnSignalArbiter:
     nav = self.sm['navStateSP'] if fresh_nav else None
     self.route_advice.advance(now_ns, turn_speed, nav, advice)
     suggested = self.route_advice.observe(advice, now_ns)
-    def advice_allowed(d):
+    def advice_allowed(d, mid_pulse=False):
+      # Mid-pulse our own blinker lights up as intended: only the opposite side (or hazards) cancels here; a 0x311
+      # opposite/hazard status releases the pulse below.
+      left = d == LEFT
+      blinkers = (cs.rightBlinker if left else cs.leftBlinker) if mid_pulse else (cs.leftBlinker or cs.rightBlinker or self.stalk.blinkers)
       if not (self.route_advice_enabled and safe and car_control.enabled and fresh_nav and nav.routeOk and nav.phoneLocationOk and
               nav.hasNavState and nav.navState.onRoute and not nav.navState.navigationFed and not nav.rerouting and TURN_DISTANCE_M < nav.navState.distanceToManeuverM < 0xffffffff and
-              turn_speed >= MIN_SPEED and gate and gate.virtualLaneViewRange > 0 and not gate.leftFork and not gate.rightFork and
-              self.stalk.warning_fresh(now_ns) and self.stalk.template_fresh(now_ns) and not self.stalk.blinkers and
+              turn_speed >= MIN_SPEED and gate and gate.virtualLaneViewRange > 0 and gate.leftFork != FORK_SELECTED and gate.rightFork != FORK_SELECTED and
+              self.stalk.warning_fresh(now_ns) and self.stalk.template_fresh(now_ns) and not blinkers and
               self.sm.valid.get('modelV2', False) and sm_fresh(self.sm,'modelV2',sm_now_ns,MODEL_FRESH_NS,self.prefer_log_time)):
         return False
-      left = d == LEFT
       return (ch_side_confirmed(gate, 'Left' if left else 'Right') and ch_available(d, now_ns) and
               (gate.blindSpotClearLeft if left else gate.blindSpotClearRight) and not (gate.nearSideTargetLeft if left else gate.nearSideTargetRight) and
-              not (cs.leftBlinker or cs.rightBlinker or (cs.leftBlindspot if left else cs.rightBlindspot)) and
+              not (cs.leftBlindspot if left else cs.rightBlindspot) and
               str(self.sm['modelV2'].meta.laneChangeState) == 'off')
     if (safe and not driver_paused and direction in (LEFT, RIGHT) and direction != ch_conflict and not self.nav_turn and
         now_ns - self.nav_last_tap >= SPACING_NS and model.navigationActive and model.navigationModel and
@@ -381,7 +385,7 @@ class TurnSignalArbiter:
                           raw_blindspot_warn(gate, self.nav_turn) or not turn_available(self.nav_turn, now_ns))
         cancel = not self.nav_enabled or not car_control.enabled or driver_input(cs) or nav_obstructed
       elif self.advice_pulse:
-        nav_obstructed = not advice_allowed(self.nav_turn)
+        nav_obstructed = not advice_allowed(self.nav_turn, mid_pulse=True)
         cancel = (advice is None or advice.direction != self.nav_turn or nav_obstructed or driver_paused or
                   not 0 <= now_ns-advice.sampleMonoTime < 1_500_000_000 or
                   self.route_advice.spent != ((advice.pathId,advice.groupId,advice.segment,advice.link),self.nav_turn))

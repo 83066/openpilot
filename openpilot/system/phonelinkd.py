@@ -50,20 +50,21 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
         sample, raw = report
         advice = msg.routeLaneAdvice
         advice.pathId, advice.groupId = result["path"], result["group"]
-        advice.segment, advice.link = raw["segment"], raw["link"]
+        advice.segment, advice.link = (v if type(v := raw.get(k)) is int and v >= 0 else -1 for k in ("segment", "link"))
         advice.sampleMonoTime = sample
         advice.confirmedCrossing = result["crossed"]
         advice.crossingMonoTime = result["crossing_ns"]
-        # Do not promote a visual estimate or an uncalibrated map recommendation into a stalk request.
-        if result["signal_qualified"] and result["source"] in ("map", "tesla"):
+        # signal_qualified already excludes an uncalibrated map recommendation and an unanchored estimate.
+        if result["signal_qualified"]:
           advice.direction = result["move"]
       pm.send("routeLaneAdvice", msg)
       if result is None:
         if previous is not None:
-          tracker = LaneShadow()
           output.unlink(missing_ok=True)
           cloudlog.info("BYD lane shadow cleared")
         previous = None
+        if not sm["deviceState"].started:
+          tracker = LaneShadow()  # a new drive; an onroad dropout keeps the lane-numbering calibration
       elif result != previous or now-written >= 1_000_000_000:
         if result != previous:
           cloudlog.info("BYD lane shadow %s",result)

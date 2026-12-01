@@ -48,3 +48,6 @@ def test_edge_fusion():
   assert t.update(scene(count=5, edges=(5.25, 12.25), goals=[1]))["lanes"] == [2]
   assert t.update(scene(count=5, edges=(8.0, 14.0), goals=[2]))["move"] == 0
   assert t.update(scene(left=False, right=False))["move"] == 0
+  # Real HW4 road edges: width sum within 0.35 w, lane index within 0.30 of an integer.
+  assert t.update(scene(count=5, edges=(6.25, 12.25), goals=[1]))["lanes"] == [2]
+  assert t.update(scene(count=5, edges=(6.75, 12.25), goals=[1]))["lanes"] == [2, 3, 4]

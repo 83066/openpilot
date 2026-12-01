@@ -52,3 +52,49 @@ def test_companion_vehicle_state(monkeypatch, started, gear, speed, expected):
   with pytest.raises(StopIteration):
     phonelinkd.sample_loop(ChGpsBridge(), pusher)
   assert pusher.vehicle == (started, *expected)
+
+
+def test_lane_shadow_dropout_keeps_drive_calibration(monkeypatch, tmp_path):
+  # Real reports may lack segment/link; a transient None onroad must keep the drive's tracker, offroad starts a new one.
+  results = [{"path": 3, "group": -1, "crossed": 0, "crossing_ns": 0, "signal_qualified": True, "source": source, "move": -1}
+             for source in ("edges", "tracked", "map")]
+  steps = [(True, results[0]), (True, None), (True, results[1]), (True, dict(results[2], signal_qualified=False)), (False, None)]
+  trackers, sent = [], []
+
+  class Shadow:
+    def __init__(self):
+      trackers.append(self)
+
+    def observe(self, *args):
+      return steps[sm.step][1]
+
+  sm = Mock()
+  sm.step = -1
+
+  def update(_):
+    sm.step += 1
+    if sm.step == len(steps):
+      raise StopIteration
+    states["deviceState"].started = steps[sm.step][0]
+
+  sm.update.side_effect = update
+  sm.updated = {"modelV2": True, "deviceState": False, "carState": False, "carStateSP": False}
+  sm.all_checks.return_value = True
+  states = {"deviceState": SimpleNamespace(started=True), "carState": SimpleNamespace(canValid=True, leftBlindspot=False, rightBlindspot=False),
+            "carStateSP": SimpleNamespace(teslaLaneGate=SimpleNamespace(chEnabled=True, blindSpotClearLeft=True, blindSpotClearRight=True,
+                                                                          nearSideTargetLeft=False, nearSideTargetRight=False)),
+            "modelV2": None}
+  sm.__getitem__ = Mock(side_effect=states.__getitem__)
+  monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: sm)
+  monkeypatch.setattr(phonelinkd.messaging, "PubMaster", lambda *_: SimpleNamespace(send=lambda _, msg: sent.append(msg)))
+  monkeypatch.setattr(phonelinkd, "LaneShadow", Shadow)
+  monkeypatch.setattr(phonelinkd, "ch_side_open", lambda *_: True)
+  monkeypatch.setattr(phonelinkd.Paths, "shm_path", lambda: str(tmp_path))
+  pusher = SimpleNamespace(lane_observation=(5, {"path": 3, "segment": None}))
+  with pytest.raises(StopIteration):
+    phonelinkd.sample_loop(ChGpsBridge(), pusher)
+  advice = [m.routeLaneAdvice for m in sent]
+  assert [m.valid for m in sent] == [True, False, True, True, False]
+  assert (advice[0].segment, advice[0].link, advice[0].direction) == (-1, -1, -1)  # qualified SP edges
+  assert advice[2].direction == -1 and advice[3].direction == 0  # tracked qualifies; unqualified map never does
+  assert len(trackers) == 2  # onroad dropout kept the tracker; offroad started a new drive

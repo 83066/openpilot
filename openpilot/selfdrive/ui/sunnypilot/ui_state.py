@@ -21,6 +21,7 @@ OpenpilotState = log.SelfdriveState.OpenpilotState
 MADSState = custom.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState
 
 ONROAD_BRIGHTNESS_TIMER_PAUSED = -1
+AUTO_DARK_MAX_BRIGHTNESS = 30.0
 
 
 class OnroadTimerStatus(Enum):
@@ -292,19 +293,22 @@ class DeviceSP:
     if not awake or not _ui_state.started:
       return cur_brightness
 
+    auto_dark = _ui_state.onroad_brightness == OnroadBrightness.AUTO_DARK
+
     if _ui_state.sm['selfdriveState'].alertSize != log.SelfdriveState.AlertSize.none:
-      return max(auto_floor, cur_brightness)
+      brightness = max(auto_floor, cur_brightness)
+      return min(AUTO_DARK_MAX_BRIGHTNESS, brightness) if auto_dark else brightness
 
     if _ui_state.onroad_brightness_timer != 0:
-      if _ui_state.onroad_brightness == OnroadBrightness.AUTO_DARK:
-        return max(backlight_min, cur_brightness)
+      if auto_dark:
+        return min(AUTO_DARK_MAX_BRIGHTNESS, cur_brightness)
       return cur_brightness
 
     # 0: Auto (Default), 1: Auto (Dark), 2: Screen Off
     if _ui_state.onroad_brightness == OnroadBrightness.AUTO:
       return cur_brightness
-    if _ui_state.onroad_brightness == OnroadBrightness.AUTO_DARK:
-      return cur_brightness
+    if auto_dark:
+      return min(AUTO_DARK_MAX_BRIGHTNESS, cur_brightness)
     if _ui_state.onroad_brightness == OnroadBrightness.SCREEN_OFF:
       return 0.0
 
@@ -326,7 +330,7 @@ class DeviceSP:
   @staticmethod
   def set_min_onroad_brightness(_ui_state, min_brightness: float) -> float:
     if _ui_state.onroad_brightness == OnroadBrightness.AUTO_DARK:
-      min_brightness = 10
+      min_brightness = 5
 
     return min_brightness
 

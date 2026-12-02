@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from jeepney.wrappers import DBusErrorResponse
 from openpilot.common.params import Params
 
 
@@ -67,7 +68,7 @@ class LanLinkHandler(BaseHTTPRequestHandler):
         from openpilot.system.lanlink_settings import settings
 
         result = settings(request)
-    except (KeyError, ValueError, ArithmeticError, TypeError, OSError, subprocess.SubprocessError) as e:
+    except (KeyError, ValueError, ArithmeticError, TypeError, OSError, subprocess.SubprocessError, DBusErrorResponse) as e:
       result = {"error": str(e)}
     reply_nonce = secrets.token_bytes(12)
     self.respond(reply_nonce + cipher.encrypt(reply_nonce, json.dumps(result).encode(), b"reply" + packet[:12]))

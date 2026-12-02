@@ -60,20 +60,25 @@ def device_groups(params, offroad):
     rates,
     lambda v: params.put('BigmodelEncoderBitrate', v, block=True),
   )
-  saved = subprocess.check_output(['nmcli', '-t', '--escape', 'no', '-f', 'UUID,TYPE,NAME', 'connection', 'show'], text=True, timeout=4)
-  profiles = [(x[0], x[2]) for line in saved.splitlines() if len(x := line.split(':', 2)) == 3 and x[1] == '802-11-wireless']
-  active = subprocess.check_output(['nmcli', '-g', 'GENERAL.CON-UUID', 'device', 'show', 'wlan0'], text=True, timeout=4).strip()
-  row(
-    net,
-    '@wifi',
-    '切换已保存 Wi-Fi',
-    active,
-    profiles,
-    lambda v: subprocess.run(['nmcli', '-w', '20', 'connection', 'up', 'uuid', v], check=True),
-    '切换后手机可能需要连接同一网络。',
-  )
+  try:
+    saved = subprocess.check_output(['nmcli', '-t', '--escape', 'no', '-f', 'UUID,TYPE,NAME', 'connection', 'show'], text=True, timeout=4)
+    profiles = [(x[0], x[2]) for line in saved.splitlines() if len(x := line.split(':', 2)) == 3 and x[1] == '802-11-wireless']
+    active = subprocess.check_output(['nmcli', '-g', 'GENERAL.CON-UUID', 'device', 'show', 'wlan0'], text=True, timeout=4).strip()
+    visible = subprocess.check_output(['nmcli', '-g', 'SSID', '--escape', 'no', 'device', 'wifi', 'list', '--rescan', 'no'], text=True, timeout=5)
+  except (OSError, subprocess.SubprocessError):
+    profiles, visible = [], ''
+    row(net, '@wifi-state', 'Wi-Fi 状态', '网络管理暂不可用')
+  else:
+    row(
+      net,
+      '@wifi',
+      '切换已保存 Wi-Fi',
+      active,
+      profiles,
+      lambda v: subprocess.run(['nmcli', '-w', '20', 'connection', 'up', 'uuid', v], check=True),
+      '切换后手机可能需要连接同一网络。',
+    )
 
-  visible = subprocess.check_output(['nmcli', '-g', 'SSID', '--escape', 'no', 'device', 'wifi', 'list', '--rescan', 'no'], text=True, timeout=5)
   for ssid in dict.fromkeys(visible.splitlines()):
     if ssid and not any(name == 'sunnypilot connection ' + ssid for _, name in profiles):
 

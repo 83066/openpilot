@@ -97,7 +97,10 @@ def settings(request):
     from openpilot.selfdrive.ui.sunnypilot.tesla_settings import BOOL_KEYS, CAN_CHECK_KEYS, CAN_ROWS, CHOICES, TITLES
     from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import NEAR_SIDE_MIN_M, NEAR_SIDE_MAX_M
 
-    items = next(g['items'] for g in groups if g['id'] == 'vehicle')
+    items = next((g['items'] for g in groups if g['id'] == 'vehicle'), None)
+    if items is None:  # the schema loop skips an empty vehicle panel
+      items = []
+      groups.append({"id": 'vehicle', "title": tr('Vehicle'), "items": items})
     seen = {i['key'] for i in items}
     ch = params.get_bool("TeslaChCan")
     stalk = ch and params.get_bool("TeslaChTurnSignal")

@@ -7,6 +7,9 @@ from openpilot.common.realtime import Priority, config_realtime_process
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib.ldw import LaneDepartureWarning
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+from openpilot.sunnypilot.selfdrive.traffic_control.final_plan_arbitrator import (
+  create_final_plan_arbitrator,
+)
 import openpilot.cereal.messaging as messaging
 
 
@@ -23,13 +26,14 @@ def main():
   cloudlog.info("plannerd got CarParamsSP")
 
   gps_location_service = get_gps_location_service(params)
-  ignore_services = ["liveMapDataSP", "carStateSP", "selfdriveStateSP", gps_location_service]
+  ignore_services = ["liveMapDataSP", "carStateSP", "selfdriveStateSP", "trafficRadarState", gps_location_service]
 
   ldw = LaneDepartureWarning()
   longitudinal_planner = LongitudinalPlanner(CP, CP_SP)
+  traffic_arbitrator = create_final_plan_arbitrator(CP, params)
   pm = messaging.PubMaster(['longitudinalPlan', 'driverAssistance', 'longitudinalPlanSP'])
   sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters',
-                            'liveMapDataSP', 'carStateSP', 'selfdriveStateSP', gps_location_service],
+                            'liveMapDataSP', 'carStateSP', 'selfdriveStateSP', 'trafficRadarState', gps_location_service],
                            poll='modelV2', ignore_alive=ignore_services, ignore_avg_freq=ignore_services, ignore_valid=ignore_services)
 
   while True:
@@ -37,7 +41,10 @@ def main():
     longitudinal_planner.sla.update_buttons(sm['selfdriveStateSP'].buttonsReleaseToggle)
     if sm.updated['modelV2']:
       longitudinal_planner.update(sm)
-      longitudinal_planner.publish(sm, pm)
+      # Disabled sessions retain the exact original publish path. Enabled
+      # sessions constrain only the emitted plan; no planner or MPC is wrapped.
+      publish_sink = pm if traffic_arbitrator is None else traffic_arbitrator.publisher(pm, sm)
+      longitudinal_planner.publish(sm, publish_sink)
 
       ldw.update(sm.frame, sm['modelV2'], sm['carState'], sm['carControl'])
       msg = messaging.new_message('driverAssistance')

@@ -144,6 +144,7 @@ class Plant:
           'controlsState': control.controlsState,
           'selfdriveState': ss.selfdriveState,
           'modelV2': model.modelV2,
+          'vehicleParameters': messaging.new_message('vehicleParameters').vehicleParameters,
           'carStateSP': car_state_sp.carStateSP,
           'liveMapDataSP': live_map_data_sp.liveMapDataSP,
           'gpsLocation': gps_data.gpsLocation})

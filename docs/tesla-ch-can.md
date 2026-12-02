@@ -7,7 +7,9 @@ Vehicle 总线自带的 1 字节 `0x24A`、3 字节 `0x399` 会原样出现在 `
 ## 蓝牙链路
 
 - 设置 → 蓝牙：先连上一台 ESP32，再打开「CH CAN Bluetooth device」，把地址写入 `TeslaChBleDevice`（字符串，默认空）。下次驾驶生效。
-- `ch_can_bled`（manager 进程，Tesla、onroad 且 `TeslaChBleDevice` 非空时运行，崩溃或断连后由 manager 重启）订阅 Nordic UART
+  只接受已连接且暴露 Nordic UART 服务的设备；旧版本存下的手机/耳机等地址，在 BlueZ 完成该设备服务发现（`ServicesResolved`）后仍不含该服务时，打开蓝牙页会清除。
+- `ch_can_bled`（manager 进程，非 PC、Tesla、onroad、`TeslaChCan` 开且 `TeslaChBleDevice` 非空时运行；蓝牙未开、找不到 ESP32、
+  BlueZ 返回错误或断连时在进程内按 1→30 s 指数退避重连，收到过帧后退避复位，每次断开都发一条 invalid 让 card 解除 0x24A 意图）订阅 Nordic UART
   服务 `6e400001-b5a3-f393-e0a9-e50e54dccaec` 的通知特征 `6e400003-…`，每条通知一帧：ID uint32 LE、DLC、flags（bit 0 扩展帧、
   bit 1 RTR）、8 字节数据，之后是 2 个零字节（16 字节旧格式）或 recordType、status、源 millis uint32 LE（20 字节）。
   recordType 0 接收帧、1 TX 诊断（忽略）、2 BOOT、3 BUS_OFF。格式错误的单条通知直接丢弃。
@@ -190,9 +192,10 @@ CH GPS: 等待报文
 用 1 Hz 的 `0x5D9 mux 4` 本车道前车 `leadTargetDx` / `leadTargetVxRel` 给出保守限速包络；不替代大模型和雷达前车识别，也不替代原车 AEB。
 它由 SP 层 `LongitudinalPlannerSP.update_targets` 作为巡航目标的候选限速并入（`v_target <= v_cruise`），同时通过 `LongitudinalPlannerSP.cruise_decel_limit`（上游 `longitudinal_planner.py` 仅 1 行调用）和 legacy/Experimental/TN-NoDEC 后端的 `cruise_min_accel` 将巡航减速度下限按所需减速度放宽至 `[-2.0, -3.0] m/s²`（保守低于紧急 AEB 以限制 1 Hz 误报冲击）。参数每约 1 s 刷新，需 `TeslaChLongSafety` 与 `TeslaChCan` 同时开启。
 
-- 输入与时间戳：`carStateSP.teslaLaneGate` 的 `chEnabled`、`carLogMux4Fresh`、`carLogMux4MonoTime`（@59，`CLOCK_BOOTTIME`）、`leadTargetDx`、`leadTargetVxRel(Valid)`、`autoOvertakeState`；以 `sm.logMonoTime['carState']` 计算帧龄（进入 ≤ 1.8 s、保持 ≤ 2.2 s），确保实车与 `process_replay` 一致；旧日志无时间戳时降级为读数变化检测。
+- 输入与时间戳：`carStateSP.teslaLaneGate` 的 `chEnabled`、`carLogMux4Fresh`、`carLogMux4MonoTime`（@59，`CLOCK_BOOTTIME`）、`leadTargetDx`、`leadTargetVxRel(Valid)`、`autoOvertakeState`；以 `sm.logMonoTime['carState']` 计算帧龄（进入 ≤ 1.8 s、保持 ≤ 2.2 s），确保实车与 `process_replay` 一致；card 先发 `carStateSP` 后发 `carState`，SubMaster 可能拿到本周期闸门与上周期 carState，50 ms 内的负帧龄按 0 处理；旧日志无时间戳时降级为读数变化检测。
 - 视觉已看到则让行：`radarState.leadOne.present` 且 `dRel ≤ leadTargetDx + 12 m`；未激活且 `radarState` 无效时也让行。
 - 进入与保持分离：进入要求 `vEgo ≥ 3 m/s`、接近速度 `≥ 0.5 m/s`、`0 < Dx ≤ 80 m`、`v_lead < vCruise − 1 m/s`、危险判定（`ttc ≤ 6 s` 或 `Dx ≤ max(18, 1.8·vEgo)`）且连续两帧不同样本确认（`Dx ≤ 30 m` 且 `ttc ≤ 3 s` 时单帧快通道）。一旦激活即持续保持（含低速 `< 3 m/s`、跟停静止前车与匹配前车速度，静止前车包络单调不反弹防二次蠕行），仅在驾驶员接管/退出、转向灯/变道/超车、急弯（`|desiredCurvature| > 0.005`）、过期、视觉接管、目标消失，或 `v_safe ≥ vCruise` 且目标明显远离/拉远时释放。
+  例外：`v_cap = 0` 且已静止或低于 3 m/s（正在停或已停在目标后）时无法重新进入，释放会让车朝目标起步，所以 0x5D9 过期/丢失、`carStateSP` 无效、转向灯、弯道、变道和超车状态都不释放，只有驾驶员（油门、override、退出）或目标本身（视觉看到、消失、远离）结束；此时交通灯绿灯起步也被否决（`FinalPlanArbitrator.start_veto`，起步阻断原因 physicalLead）。
 - 物理边界说明：`0x5D9` 只有 1 Hz 刷新与 80 m 触发量程，帧间前车急刹可带来约 `0.5·a·1² m` 推算偏差，高速对静止目标只能起碰撞缓解/降速兜底作用，无法保证高速全停。
 - 包络：`d_margin = max(8, 1.5·v_lead)`，`d_avail = max(0, Dx − d_margin)`，`v_safe = sqrt(v_lead² + 2·2.0·d_avail)`，限制在 `[v_lead, vCruise]`，仅当 `v_safe < vCruise` 才输出。
 
@@ -209,7 +212,7 @@ CH GPS: 等待报文
 - 曲率 `|modelV2.action.desiredCurvature| < 0.0035`；没有导航变道请求 / 导航打灯 / 导航占用转向灯，没有新鲜的 `0x24A` 左右意图或待发请求。
 - 输入都是有限值，`modelV2` 有效且 200 ms 内新鲜，曲率有限。
 - 交通控制（Layer A）：Tesla 交通控制观测 `available` 且类型为停车标志/红绿灯/让行/人行横道/行人过街/全向停车（2、3、4、5、9、14）、
-  距离在 `0–200 m`（过滤 254/255 哨兵）内有效，任意类型（含红/黄灯）在 100 m 内否决（原因 11）并锁存距离；
+  距离在 `0–200 m`（过滤 254/255 哨兵）内有效，任意类型（含红/黄灯）在 `max(100 m, 5 s × vEgo)` 内否决（原因 11）并锁存距离（100 km/h 约 139 m）；减速使范围缩小时，同一停止线的重复观测不会清除锁存；
   信号短时消失或无效时按 `vEgo` 推算剩余距离继续否决，直到驶过路口 30 m 或锁存超过 30 s。更远的新鲜有效控制会清除锁存。
 - 前车停车（Layer B）：`modelV2.action.shouldStop` 否决（原因 11）；新鲜 `radarState.leadOne` 与 `0x5D9` 前车距离差 ≤ 5 m 时，
   雷达前车速度（`vLeadK`，缺失时 `vLead` 或 `vEgo + vRel`）< 1 m/s 否决（原因 12），避免 1 Hz `0x5D9` 滞后时超已停的车。

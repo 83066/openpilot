@@ -7,7 +7,7 @@ from jeepney import DBusAddress, new_method_call
 from jeepney.bus_messages import MatchRule, message_bus
 from jeepney.io.blocking import open_dbus_connection
 from jeepney.low_level import HeaderFields
-from jeepney.wrappers import Properties
+from jeepney.wrappers import Properties, unwrap_msg  # jeepney returns D-Bus error replies; unwrap_msg raises them
 
 BLUEZ = "org.bluez"
 ADAPTER = "org.bluez.Adapter1"
@@ -21,6 +21,8 @@ class BluetoothDevice:
   address: str
   connected: bool
   rssi: int | None
+  uuids: tuple[str, ...] = ()  # lowercase service UUIDs BlueZ knows for the device
+  services_resolved: bool = False  # GATT discovery finished: uuids is complete, not only what was advertised
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,15 @@ class BluetoothState:
   address: str = ""
   scanning: bool = False
   devices: tuple[BluetoothDevice, ...] = ()
+
+
+def connected_with_service(devices, service_uuid: str) -> list[BluetoothDevice]:
+  return [d for d in devices if d.connected and service_uuid.lower() in d.uuids]
+
+
+def known_without_service(devices, address: str, service_uuid: str) -> bool:
+  """BlueZ finished this device's service discovery and the given service is not among them (anything less proves nothing)."""
+  return any(d.address.upper() == address.upper() and d.services_resolved and service_uuid.lower() not in d.uuids for d in devices)
 
 
 class BluetoothManager:
@@ -42,8 +53,8 @@ class BluetoothManager:
     return open_dbus_connection(bus="SYSTEM")
 
   def _objects(self):
-    return self._bus.send_and_get_reply(new_method_call(
-      DBusAddress("/", bus_name=BLUEZ, interface="org.freedesktop.DBus.ObjectManager"), "GetManagedObjects"), timeout=10).body[0]
+    return unwrap_msg(self._bus.send_and_get_reply(new_method_call(
+      DBusAddress("/", bus_name=BLUEZ, interface="org.freedesktop.DBus.ObjectManager"), "GetManagedObjects"), timeout=10))[0]
 
   def refresh(self) -> BluetoothState:
     objects = self._objects()
@@ -65,7 +76,9 @@ class BluetoothManager:
       if device["Adapter"][1] != self._adapter_path:
         continue
       devices.append(BluetoothDevice(path, device["Alias"][1], device["Address"][1], device["Connected"][1],
-                                     device.get("RSSI", ("n", None))[1]))
+                                     device.get("RSSI", ("n", None))[1],
+                                     tuple(uuid.lower() for uuid in device.get("UUIDs", ("as", []))[1]),
+                                     bool(device.get("ServicesResolved", ("b", False))[1])))
     devices.sort(key=lambda device: (not device.connected, device.name.casefold(), device.address))
     return BluetoothState(True, powered, props["Address"][1], self._scanning, tuple(devices))
 
@@ -73,13 +86,13 @@ class BluetoothManager:
     if not powered and self._scanning:
       self.stop_scan()
     adapter = DBusAddress(self._adapter_path, bus_name=BLUEZ, interface=ADAPTER)
-    self._bus.send_and_get_reply(Properties(adapter).set("Powered", "b", powered), timeout=10)
+    unwrap_msg(self._bus.send_and_get_reply(Properties(adapter).set("Powered", "b", powered), timeout=10))
     return self.refresh()
 
   def start_scan(self) -> BluetoothState:
     adapter = DBusAddress(self._adapter_path, bus_name=BLUEZ, interface=ADAPTER)
-    self._bus.send_and_get_reply(new_method_call(adapter, "SetDiscoveryFilter", "a{sv}", ({"Transport": ("s", "le")},)), timeout=10)
-    self._bus.send_and_get_reply(new_method_call(adapter, "StartDiscovery"), timeout=10)
+    unwrap_msg(self._bus.send_and_get_reply(new_method_call(adapter, "SetDiscoveryFilter", "a{sv}", ({"Transport": ("s", "le")},)), timeout=10))
+    unwrap_msg(self._bus.send_and_get_reply(new_method_call(adapter, "StartDiscovery"), timeout=10))
     self._scanning = True
     return self.refresh()
 
@@ -87,7 +100,7 @@ class BluetoothManager:
     # Discovery sessions belong to each D-Bus client; leave other clients' scans alone.
     if self._scanning:
       adapter = DBusAddress(self._adapter_path, bus_name=BLUEZ, interface=ADAPTER)
-      self._bus.send_and_get_reply(new_method_call(adapter, "StopDiscovery"), timeout=10)
+      unwrap_msg(self._bus.send_and_get_reply(new_method_call(adapter, "StopDiscovery"), timeout=10))
       self._scanning = False
     return self.refresh()
 
@@ -95,7 +108,7 @@ class BluetoothManager:
     if connected and self._scanning:
       self.stop_scan()
     device = DBusAddress(path, bus_name=BLUEZ, interface=DEVICE)
-    self._bus.send_and_get_reply(new_method_call(device, "Connect" if connected else "Disconnect"), timeout=25)
+    unwrap_msg(self._bus.send_and_get_reply(new_method_call(device, "Connect" if connected else "Disconnect"), timeout=25))
     return self.refresh()
 
   def notifications(self, address: str, service_uuid: str, characteristic_uuid: str, seconds: float | None = None):
@@ -147,10 +160,10 @@ class BluetoothManager:
     characteristic = characteristics[0]
     rule = MatchRule(type="signal", interface="org.freedesktop.DBus.Properties", member="PropertiesChanged", path_namespace=peer)
     with open_dbus_connection(bus="SYSTEM") as monitor:
-      monitor.send_and_get_reply(message_bus.AddMatch(rule), timeout=10)
+      unwrap_msg(monitor.send_and_get_reply(message_bus.AddMatch(rule), timeout=10))
       with monitor.filter(rule, bufsize=128) as signals:
-        monitor.send_and_get_reply(new_method_call(
-          DBusAddress(characteristic, bus_name=BLUEZ, interface=characteristic_interface), "StartNotify"), timeout=10)
+        unwrap_msg(monitor.send_and_get_reply(new_method_call(
+          DBusAddress(characteristic, bus_name=BLUEZ, interface=characteristic_interface), "StartNotify"), timeout=10))
         deadline = time.monotonic() + seconds if seconds is not None else float("inf")
         while time.monotonic() < deadline:
           while signals:

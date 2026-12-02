@@ -13,6 +13,7 @@ class LaneTracker:
   def __init__(self):
     self.group = None
     self.last = None
+    self.last_trusted = False  # last came from Tesla edges, the only lane, or calibrated map numbering
     self.cancelled = False
 
   def update(self, s):
@@ -38,21 +39,24 @@ class LaneTracker:
         lanes &= {1} if not left else set(range(2, n + 1))
         lanes &= {n} if not right else set(range(1, n))
       source = "tesla"
+    map_trusted = bool(s.get("map_trusted"))
     if len(lanes) == 1 and s["stable"] and not s["uncertain"]:
-      self.last = next(iter(lanes))
+      self.last, self.last_trusted = next(iter(lanes)), True
     elif s.get("map_candidates") and (overlap := lanes.intersection(s["map_candidates"])):
       lanes = overlap
       self.last = next(iter(lanes)) if len(lanes) == 1 else None
+      self.last_trusted = map_trusted
       source = "map"
     elif s["lane"] in lanes:
-      self.last = s["lane"]
+      self.last, self.last_trusted = s["lane"], map_trusted
       lanes = {self.last}
       source = "map"
     elif self.last is not None:
       self.last += s["crossed"]
       if self.last in lanes:
         lanes = {self.last}
-        source = "tracked"
+        # Tracking keeps the anchor's provenance: a lane counted from uncalibrated map numbering is still a map lane.
+        source = "tracked" if self.last_trusted else "map"
       else:
         self.last = None
     if len(lanes) > 1 and s["edges"] and s["width"] and s["stable"]:
@@ -250,6 +254,7 @@ class LaneShadow:
       "count": n,
       "lane": None,
       "map_candidates": lane_candidates,
+      "map_trusted": has_group and len(self.calibrated_edges) == 2 and len(self.formats) == 1,
       "goals": goals,
       "aligned": aligned,
       "left": edge[0] if edge else None,

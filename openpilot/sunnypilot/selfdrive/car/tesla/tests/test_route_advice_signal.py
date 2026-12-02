@@ -1,10 +1,36 @@
+import pytest
 from types import SimpleNamespace as S
 
 from openpilot.sunnypilot.selfdrive.car.tesla.route_advice_signal import RouteAdviceLatch
 
 
-def obs(t, move=-1, crossing=0, segment=4, group=7):
-  return S(sampleMonoTime=t, direction=move, pathId=8, groupId=group, segment=segment, link=3, confirmedCrossing=crossing, crossingMonoTime=t)
+def obs(t, move=-1, crossing=0, segment=4, group=7, path=8):
+  return S(sampleMonoTime=t, direction=move, pathId=path, groupId=group, segment=segment, link=3, confirmedCrossing=crossing,
+           crossingMonoTime=t)
+
+
+def nav(distance):
+  return S(hasNavState=True, phoneLocationOk=True, routeOk=True, rerouting=False,
+           navState=S(onRoute=True, navigationFed=False, distanceToManeuverM=distance))
+
+
+def drive(latch, t, seconds, speed, distance, advice_fn):
+  """advance() at 10 Hz like the arbiter; advice_fn(t) gives the advice for each step."""
+  for _ in range(int(seconds * 10)):
+    t += 100_000_000
+    latch.advance(t, speed, nav(distance), advice_fn(t))
+  return t
+
+
+def paused_on_path_8():
+  latch = RouteAdviceLatch()
+  t = 10_000_000_000
+  for dt in (0, 1_000_000_000):
+    latch.advance(t + dt, 15.0, nav(100), obs(t + dt))
+    latch.observe(obs(t + dt), t + dt)
+  latch.cancel()  # driver touched the stalk on the candidate
+  assert latch.paused is not None
+  return latch, t + 1_000_000_000
 
 
 def test_one_step_and_manual_takeover():
@@ -39,3 +65,76 @@ def test_ordinary_road_without_group():
   assert not latch.observe(obs(t, group=-1), t)
   assert latch.observe(obs(t + 1_000_000_000, group=-1), t + 1_000_000_000) == -1
   assert not latch.observe(obs(t + 2_000_000_000, group=-1, segment=-1), t + 2_000_000_000)
+
+
+def test_reroute_after_the_paused_junction_releases_the_latch():
+  # The driver vetoed path 8's advice, missed that maneuver and AMap rerouted (path 9): the veto must not outlive the junction.
+  latch, t = paused_on_path_8()
+  t = drive(latch, t, 10.0, 15.0, 400, lambda now: obs(now, path=9, segment=0))
+  assert latch.paused is None and latch.spent is None
+  assert not latch.observe(obs(t, path=9, segment=0), t)
+  assert latch.observe(obs(t + 1_000_000_000, path=9, segment=0), t + 1_000_000_000) == -1
+
+
+def test_reroute_before_the_paused_junction_keeps_the_veto():
+  latch, t = paused_on_path_8()
+  t = drive(latch, t, 5.0, 15.0, 400, lambda now: obs(now, path=9, segment=0))  # 75 m of the 100 m: not past it yet
+  assert latch.paused is not None
+  assert not latch.observe(obs(t, path=9, segment=0), t)
+
+
+def test_pause_during_a_nav_gap_still_counts_down():
+  latch = RouteAdviceLatch()
+  t = 10_000_000_000
+  for dt in (0, 1_000_000_000):
+    latch.observe(obs(t + dt), t + dt)
+  latch.advance(t + 1_000_000_000, 15.0, None, None)  # nav gap: no distance known
+  latch.cancel()
+  assert latch.paused is not None and latch.remaining is None
+  t = drive(latch, t + 1_000_000_000, 10.0, 15.0, 100, lambda now: obs(now, segment=4))
+  t = drive(latch, t, 1.0, 15.0, 300, lambda now: obs(now, segment=5))
+  assert latch.paused is None
+
+
+def test_pause_in_a_nav_gap_counts_from_the_locked_junction_not_the_new_route():
+  # Locked during a nav gap 1 s after the last 100 m sample, then the first sample is a new route's 400 m maneuver:
+  # the lock must count down from the old junction (dead-reckoned ~85 m), not from 400 m.
+  latch = RouteAdviceLatch()
+  t = 10_000_000_000
+  for dt in (0, 1_000_000_000):
+    latch.advance(t + dt, 15.0, nav(100), obs(t + dt))
+    latch.observe(obs(t + dt), t + dt)
+  t = drive(latch, t + 1_000_000_000, 1.0, 15.0, 100, lambda now: None)  # nav gap
+  latch.cancel()
+  assert latch.paused is not None and latch.remaining == pytest.approx(85.0)
+  drive(latch, t, 9.0, 15.0, 400, lambda now: obs(now, path=9, segment=0))  # 135 m: 50 m past the old junction
+  assert latch.paused is None
+
+
+def test_ch_pulse_gap_keeps_the_locked_junction_distance():
+  # A 350 ms CH pulse skips advance(); nav drops meanwhile and the driver vetoes. The 300 m anchor must survive, so a
+  # reroute's 40 m maneuver cannot unlock the veto ~230 m before the old junction.
+  latch = RouteAdviceLatch()
+  t = 10_000_000_000
+  for dt in (0, 1_000_000_000):
+    latch.advance(t + dt, 15.0, nav(300), obs(t + dt))
+    latch.observe(obs(t + dt), t + dt)
+  t += 1_350_000_000
+  latch.advance(t, 15.0, None, None)
+  latch.cancel()
+  assert latch.remaining == pytest.approx(300 - 15.0 * 0.35, abs=0.5)
+  t = drive(latch, t, 6.0, 15.0, 40, lambda now: obs(now, path=9, segment=0))  # 90 m
+  assert latch.paused is not None
+  drive(latch, t, 16.0, 15.0, 40, lambda now: obs(now, path=9, segment=0))  # 330 m in all: past the old junction
+  assert latch.paused is None
+
+
+def test_unknown_distance_lock_is_not_seeded_from_a_new_route():
+  # Locked with no distance ever known: a new route's maneuver is another junction and could unlock the veto early.
+  latch = RouteAdviceLatch()
+  t = 10_000_000_000
+  for dt in (0, 1_000_000_000):
+    latch.observe(obs(t + dt), t + dt)
+  latch.cancel()
+  drive(latch, t + 1_000_000_000, 20.0, 15.0, 40, lambda now: obs(now, path=9, segment=0))
+  assert latch.paused is not None

@@ -81,7 +81,8 @@ DIRECTION_CODES = {0: 0, LEFT: 1, RIGHT: 2}
 # Traffic control (Layer A): STOP_SIGN, TRAFFIC_LIGHT, YIELD, CROSSWALK, PEDESTRIAN_CROSSING, ALL_WAY_STOP_SIGN.
 # 0 INVALID, 1 UNKNOWN, 17 NO_STOP and the implicit-geometry types 20 / 22 never veto.
 TC_VETO_TYPES = frozenset((2, 3, 4, 5, 9, 14))
-TC_VETO_DIST_M = 100.0  # any stop-type control (red / yellow lights included) vetoes only this close
+TC_VETO_DIST_M = 100.0  # any stop-type control (red / yellow lights included) vetoes this close ...
+TC_VETO_TIME_S = 5.0  # ... or within this much travel at highway speed (100 m is only 3.6 s at 100 km/h)
 TC_MAX_VALID_DIST_M = 200.0  # real rlogs carry 254 / 255 distance sentinels
 TC_LATCH_MAX_AGE_NS = 30_000_000_000
 TC_LATCH_CLEAR_PAST_M = -30.0
@@ -226,21 +227,20 @@ class TeslaAutoOvertake:
     return out
 
   def _traffic_control_blocked(self, traffic_control, v_ego: float, now_ns: int) -> bool:
-    """A fresh stop-type control within TC_VETO_DIST_M vetoes and latches its distance; an unavailable or invalid
-    reading (occluded, passing the intersection) holds the latch."""
+    """A fresh stop-type control within max(TC_VETO_DIST_M, TC_VETO_TIME_S of travel) vetoes and latches its distance; an
+    unavailable or invalid reading (occluded, passing the intersection) holds the latch."""
     if (traffic_control is not None and traffic_control.available and traffic_control.control_type in TC_VETO_TYPES and
         0.0 <= traffic_control.distance <= TC_MAX_VALID_DIST_M):
-      limit_m = TC_VETO_DIST_M
+      limit_m = max(TC_VETO_DIST_M, TC_VETO_TIME_S * v_ego)
       frame_ns = int(getattr(traffic_control, "frame_mono_time", 0) or 0)
       sample_id = frame_ns if frame_ns > 0 else None
-      if traffic_control.distance <= limit_m:
+      # A latched stop line stays latched when the speed-scaled range shrinks under a repeated observation of it.
+      if traffic_control.distance <= limit_m or self._tc_latch.active:
+        # A fresh signal farther than the latch must not erase a closer latched stop line ego has not cleared yet.
         if self._tc_latch.active and traffic_control.distance > self._tc_latch.remaining_m + 30.0:
           return self._tc_latch.step(v_ego, now_ns, max_age_ns=TC_LATCH_MAX_AGE_NS, clear_past_m=TC_LATCH_CLEAR_PAST_M)
         return self._tc_latch.observe(traffic_control.distance, now_ns, sample_id=sample_id, v_ego=v_ego,
                                       max_age_ns=TC_LATCH_MAX_AGE_NS, clear_past_m=TC_LATCH_CLEAR_PAST_M)
-      # A fresh signal farther than the veto range must not erase a closer latched stop line ego has not cleared yet.
-      if self._tc_latch.active and traffic_control.distance > self._tc_latch.remaining_m + 30.0:
-        return self._tc_latch.step(v_ego, now_ns, max_age_ns=TC_LATCH_MAX_AGE_NS, clear_past_m=TC_LATCH_CLEAR_PAST_M)
       self._tc_latch.reset()
       return False
     return self._tc_latch.step(v_ego, now_ns, max_age_ns=TC_LATCH_MAX_AGE_NS, clear_past_m=TC_LATCH_CLEAR_PAST_M)

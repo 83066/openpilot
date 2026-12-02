@@ -35,6 +35,7 @@ TERMINAL_MAX_SPEED = 1.5
 TERMINAL_LOOKAHEAD_S = 0.05
 PLANNER_TRAFFIC_STALE_NS = 350_000_000
 MAX_TRAFFIC_STOP_BRAKE = 3.0
+FIRM_STOP_JERK = 1.0  # a red reassessed after a rejected yellow is admitted and executed with at least this jerk and a 3 m/s^2 ceiling
 YELLOW_MARGIN_BASE = 1.0
 YELLOW_MARGIN_TIME = 0.15
 YELLOW_MARGIN_MIN = 2.0
@@ -131,6 +132,7 @@ class FinalPlanArbitrator:
   """Explicit post-planner Traffic constraint; never wraps or mutates a planner backend."""
 
   def __init__(self, CP) -> None:
+    self.start_veto = None  # () -> bool: another planner layer holds a stop for a physical target radar does not see
     self._actuator_delay = float(CP.longitudinalActuatorDelay)
     self._profile = StopProfileGenerator(
       actuator_delay=self._actuator_delay,
@@ -311,7 +313,7 @@ class FinalPlanArbitrator:
   def _speed_jerk_scale(v_ego: float) -> float:
     return float(np.interp(v_ego * 3.6, [0.0, 30.0, 60.0, 90.0], [0.70, 0.85, 1.10, 1.25]))
 
-  def _traffic_stop_style(self, sm, *, remaining_distance: float, terminal: bool) -> _TrafficStopStyle:
+  def _traffic_stop_style(self, sm, *, remaining_distance: float, terminal: bool, firm: bool = False) -> _TrafficStopStyle:
     base = self._base_stop_style(sm)
 
     v_ego = max(0.0, float(sm["carState"].vEgo))
@@ -330,6 +332,10 @@ class FinalPlanArbitrator:
     # faster. Terminal catch keeps a safety floor independent of preference.
     jerk_limit = base.jerk_limit * self._speed_jerk_scale(v_ego)
     decel_margin = base.decel_margin
+    if firm:
+      # Execute on the envelope admission assumed: build_stop still targets only the decel it needs, up to this ceiling.
+      comfort_brake = MAX_TRAFFIC_STOP_BRAKE
+      jerk_limit = max(jerk_limit, FIRM_STOP_JERK)
     if terminal:
       comfort_brake = MAX_TRAFFIC_STOP_BRAKE
       jerk_limit = max(jerk_limit, 1.0)
@@ -374,10 +380,9 @@ class FinalPlanArbitrator:
       max_brake = MAX_TRAFFIC_STOP_BRAKE
       jerk_limit = 1.1
       if red_reassess:
-        # The selected driving style can brake or ramp more slowly than the hard envelope.
-        style = self._traffic_stop_style(sm, remaining_distance=remaining_distance, terminal=False)
-        max_brake = style.comfort_brake
-        jerk_limit = min(jerk_limit, style.jerk_limit)
+        # Admit on the envelope _apply_stop executes it with (FIRM_STOP_JERK floor), not the hard 1.1 jerk: Relaxed's own
+        # 0.55 jerk stopped 4.8 m past the line. Rejecting on the style envelope instead ran confirmed reds a 3 m/s^2 stop fits.
+        jerk_limit = FIRM_STOP_JERK
     # Keep the yellow distance margin when reassessing a rejected yellow as red.
     uncertainty_margin = float(np.clip(
       YELLOW_MARGIN_BASE + YELLOW_MARGIN_TIME * v_ego,
@@ -392,12 +397,12 @@ class FinalPlanArbitrator:
     return remaining_distance >= required_distance + uncertainty_margin
 
   def _apply_stop_constraint(self, plan, sm, *, remaining_distance: float,
-                             hold: bool, terminal: bool) -> float:
+                             hold: bool, terminal: bool, firm: bool = False) -> float:
     base_speeds = np.asarray(plan.speeds, dtype=float)
     base_accels = np.asarray(plan.accels, dtype=float)
     times = self._times(len(base_speeds))
     v_ego = float(sm["carState"].vEgo)
-    style = self._traffic_stop_style(sm, remaining_distance=remaining_distance, terminal=terminal)
+    style = self._traffic_stop_style(sm, remaining_distance=remaining_distance, terminal=terminal, firm=firm)
     stop_speeds, stop_accels, _ = self._profile.build_stop(
       v_ego=v_ego,
       a_ego=float(sm["carState"].aEgo),
@@ -442,6 +447,7 @@ class FinalPlanArbitrator:
       remaining_distance=remaining_distance,
       hold=hold,
       terminal=hold or terminal_stop,
+      firm=0 != int(traffic.stopSessionId) == self._red_reassess_session_id,
     )
 
     if hold or terminal_stop:
@@ -549,6 +555,7 @@ class FinalPlanArbitrator:
       not healthy
       or self._lead_delegated_session_id == session_id
       or self._near_lead_blocked_session_id == session_id
+      or (self.start_veto is not None and self.start_veto())
     )
 
   def _queue_stop_guard_distance(self, sm) -> float:

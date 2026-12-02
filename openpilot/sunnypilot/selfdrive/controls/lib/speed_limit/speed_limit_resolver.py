@@ -9,7 +9,6 @@ import time
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import custom
 from openpilot.common.constants import CV
-from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
@@ -40,7 +39,6 @@ class SpeedLimitResolver:
     self.params = Params()
     self.frame = -1
 
-    self._gps_location_service = get_gps_location_service(self.params)
     self.limit_solutions = {}  # Store for speed limit solutions from different sources
     self.distance_solutions = {}  # Store for distance to current speed limit start for different sources
 
@@ -132,7 +130,8 @@ class SpeedLimitResolver:
     if not (0. <= elapsed <= NAV_STATE_MAX_AGE and nav.phoneLocationOk and nav.hasRoadAttributes):
       return False
     road = nav.roadAttributes
-    if road.ageMs > NAV_ROAD_MAX_AGE_MS:
+    # An untrusted map match may be a parallel or frontage road: its limit would replace liveMapDataSP.
+    if road.ageMs > NAV_ROAD_MAX_AGE_MS or not road.matchTrusted:
       return False
     # 0 is unknown, 254 is no limit.
     speed_limit = road.speedLimitKph * CV.KPH_TO_MS if 1 <= road.speedLimitKph <= 250 else 0.
@@ -147,8 +146,15 @@ class SpeedLimitResolver:
     self._set_map_limits(speed_limit, next_speed_limit, max(0., distance))
     return True
 
+  @staticmethod
+  def _map_data_age(sm: messaging.SubMaster) -> float:
+    """Seconds since liveMapDataSP arrived: mapd measures its distances from the position at publish time.
+    (gps unixTimestampMillis is wall time and never comparable with time.monotonic().)"""
+    return time.monotonic() - sm.recv_time.get('liveMapDataSP', 0.)
+
   def _map_data_fresh(self, sm: messaging.SubMaster) -> bool:
-    return time.monotonic() - sm[self._gps_location_service].unixTimestampMillis * 1e-3 <= LIMIT_MAX_MAP_DATA_AGE
+    valid = getattr(sm, 'valid', None)  # mapd publishes valid = gpsOK
+    return isinstance(valid, dict) and valid.get('liveMapDataSP', False) and self._map_data_age(sm) <= LIMIT_MAX_MAP_DATA_AGE
 
   def _map_data_speed_limit(self, sm: messaging.SubMaster) -> float:
     map_data = sm['liveMapDataSP']
@@ -165,10 +171,9 @@ class SpeedLimitResolver:
     self._calculate_map_data_limits(sm, speed_limit, next_speed_limit)
 
   def _calculate_map_data_limits(self, sm: messaging.SubMaster, speed_limit: float, next_speed_limit: float) -> None:
-    gps_data = sm[self._gps_location_service]
     map_data = sm['liveMapDataSP']
 
-    distance_since_fix = self.v_ego * (time.monotonic() - gps_data.unixTimestampMillis * 1e-3)
+    distance_since_fix = self.v_ego * self._map_data_age(sm)
     distance_to_speed_limit_ahead = max(0., map_data.speedLimitAheadDistance - distance_since_fix)
     self._set_map_limits(speed_limit, next_speed_limit, distance_to_speed_limit_ahead)
 

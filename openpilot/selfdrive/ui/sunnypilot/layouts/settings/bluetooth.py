@@ -7,7 +7,8 @@ from jeepney.wrappers import DBusErrorResponse
 from openpilot.common.params import Params
 
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.system.ui.lib.bluetooth_manager import BluetoothManager, BluetoothState
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_can_bled import SERVICE_UUID as CH_SERVICE_UUID
+from openpilot.system.ui.lib.bluetooth_manager import BluetoothManager, BluetoothState, connected_with_service, known_without_service
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.sunnypilot.widgets.list_view import ButtonActionSP, ListItemSP, ToggleActionSP
 from openpilot.system.ui.widgets import Widget
@@ -45,8 +46,7 @@ class BluetoothLayout(Widget):
     unavailable.set_visible(lambda: not self._state.available and self._future is None)
     empty = ListItemSP(lambda: tr("Scanning...") if self._state.scanning else tr("No devices found"))
     empty.set_visible(lambda: self._state.powered and not self._devices)
-    self._turn_action = ToggleActionSP(enabled=lambda: self._future is None and
-                                     (bool(self._peer) or sum(d.connected for d in self._state.devices) == 1))
+    self._turn_action = ToggleActionSP(enabled=lambda: self._future is None and (bool(self._peer) or len(self._ch_devices()) == 1))
     self._turn_action.set_state(bool(self._peer))
     turn = ListItemSP(lambda: tr("CH CAN Bluetooth device"), action_item=self._turn_action,
                      description=lambda: self._peer or tr("Connect one ESP32 CH CAN device, then enable to receive CH CAN frames over Bluetooth. Takes effect on the next drive."),  # noqa: E501
@@ -59,8 +59,13 @@ class BluetoothLayout(Widget):
     self._error = ""
     self._future = self._executor.submit(operation)
 
+  def _ch_devices(self):
+    # Only a connected device exposing the ESP32's Nordic UART service: never a phone or headset that is also connected.
+    return connected_with_service(self._state.devices, CH_SERVICE_UUID)
+
   def _set_turn_peer(self):
-    self._peer = next((d.address for d in self._state.devices if d.connected), "") if self._turn_action.get_state() else ""
+    ch = self._ch_devices()
+    self._peer = ch[0].address if self._turn_action.get_state() and len(ch) == 1 else ""
     self._turn_action.set_state(bool(self._peer))
     self._params.put("TeslaChBleDevice", self._peer, block=True)
 
@@ -84,6 +89,10 @@ class BluetoothLayout(Widget):
       self._future = None
       self._last_refresh = time.monotonic()
       self._power_action.set_state(self._state.powered)
+      if self._peer and known_without_service(self._state.devices, self._peer, CH_SERVICE_UUID):
+        self._peer = ""  # saved by the old picker (a phone or headset): it can never stream CH CAN
+        self._turn_action.set_state(False)
+        self._params.put("TeslaChBleDevice", "", block=True)
       self._update_devices()
     if self._visible and self._future is None and time.monotonic() - self._last_refresh >= 1:
       self._future = self._executor.submit(self._manager.refresh)

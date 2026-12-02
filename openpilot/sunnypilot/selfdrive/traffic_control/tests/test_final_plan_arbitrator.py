@@ -8,6 +8,8 @@ from openpilot.cereal import log
 from openpilot.sunnypilot.selfdrive.traffic_control.controller import TrafficControlConfig, TrafficControlMode, TrafficControlPhase
 from openpilot.sunnypilot.selfdrive.traffic_control.final_plan_arbitrator import (
   FinalPlanArbitrator,
+  FIRM_STOP_JERK,
+  MAX_TRAFFIC_STOP_BRAKE,
   MOVING_GREEN_SPEED,
   START_JERK_LIMIT,
   START_MAX_ACCEL,
@@ -65,6 +67,30 @@ def test_go_constants_and_first_cycle_numerics_are_frozen():
     1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
     0.7936000000000004, 0.0, 0.0, 0.0, 0.0,
   ])
+
+
+def test_start_veto_holds_a_green_start():
+  # TeslaChLongSafety holds a full stop behind a car only 0x5D9 sees: a same-session green must not launch into it.
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.2))
+  veto = [True]
+  arbitrator.start_veto = lambda: veto[0]
+  hold = fake_sm(
+    phase=TrafficControlPhase.hold, light_state=1, target=True,
+    allowed=True, event_id=100, session_id=100, distance=0.0, v_ego=0.0,
+  )
+  arbitrator.apply(base_plan(a_target=0.0, should_stop=True), hold, NOW_NS)
+  green = fake_sm(
+    phase=TrafficControlPhase.release, light_state=2, allowed=True, start=True,
+    event_id=101, session_id=100, distance=0.0, v_ego=0.0,
+  )
+  plan = base_plan(a_target=0.0, should_stop=True)
+  arbitrator.apply(plan, green, NOW_NS + 50_000_000)
+  assert plan.aTarget <= 0.0 and plan.shouldStop
+  assert arbitrator.diagnostics.start_block_reason == TrafficStartBlockReason.physicalLead
+  veto[0] = False  # the 0x5D9 target pulled away: the same green may start now
+  plan = base_plan(a_target=0.1)
+  arbitrator.apply(plan, green, NOW_NS + 100_000_000)
+  assert plan.aTarget == pytest.approx(0.25) and not plan.shouldStop
 
 
 def test_moving_green_release_leaves_the_base_plan_unchanged():
@@ -621,7 +647,7 @@ def test_infeasible_red_after_rejected_yellow_remains_rejected():
 @pytest.mark.parametrize(("red_distance", "red_accel", "personality", "arms"), [
   (24.6, 0.0, log.LongitudinalPersonality.aggressive, False),
   (26.0, -0.2, log.LongitudinalPersonality.aggressive, True),
-  (26.0, 0.0, log.LongitudinalPersonality.relaxed, False),
+  (26.0, 0.0, log.LongitudinalPersonality.relaxed, True),
 ])
 def test_red_after_rejected_yellow_requires_margin_and_executable_stop(red_distance, red_accel, personality, arms):
   arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.2))
@@ -635,9 +661,8 @@ def test_red_after_rejected_yellow_requires_margin_and_executable_stop(red_dista
   assert plan_output(yellow) == original
   assert arbitrator._rejected_stop_session_id == 212
 
-  # At 8 m/s with no decel, the hard and aggressive envelopes need about
-  # 22.65 m and 24.43 m respectively. The 2.2 m margin rules out 24.6 m.
-  # The relaxed envelope needs over 33 m even before adding the margin.
+  # A confirmed red is admitted on the firm envelope (3 m/s^2, FIRM_STOP_JERK) it is then executed with, whatever the
+  # personality: about 22.7 m at 8 m/s with no decel. The 2.2 m margin rules out 24.6 m.
   traffic = sm["trafficRadarState"]
   traffic.phase = int(TrafficControlPhase.braking)
   traffic.lightState = 1
@@ -654,6 +679,48 @@ def test_red_after_rejected_yellow_requires_margin_and_executable_stop(red_dista
     assert arbitrator._rejected_stop_session_id == 212
     assert arbitrator.diagnostics.action == TrafficPlanAction.none
     assert plan_output(red) == original
+
+
+@pytest.mark.parametrize("personality", [
+  log.LongitudinalPersonality.relaxed, log.LongitudinalPersonality.standard, log.LongitudinalPersonality.aggressive,
+])
+@pytest.mark.parametrize("red_distance", [26.0, 27.0, 28.0])
+def test_red_after_rejected_yellow_stops_at_the_line(personality, red_distance):
+  # Device: Relaxed admitted on the hard envelope but braked with its own 0.55 jerk and stopped 4.8 m past the line.
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.2))
+  sm = fake_sm(
+    phase=TrafficControlPhase.yellowStop, light_state=3, target=True, allowed=True,
+    session_id=212, distance=red_distance + 1.0, v_ego=8.0, personality=personality,
+  )
+  arbitrator.apply(base_plan(), sm, NOW_NS)
+  assert arbitrator._rejected_stop_session_id == 212
+  traffic = sm["trafficRadarState"]
+  traffic.phase = int(TrafficControlPhase.braking)
+  traffic.lightState = 1
+  now, v, a, distance = NOW_NS + 500_000_000, 8.0, 0.0, red_distance
+  actuator = [0.0] * 4  # 0.2 s actuator delay at 20 Hz
+  while v >= 0.3:
+    traffic.distanceToStopPoint, traffic.rawDistance, traffic.publishMonoTime = max(distance, 0.0), max(distance, 0.0) + 5.0, now
+    sm["carState"].vEgo, sm["carState"].aEgo = v, a
+    plan = base_plan(a_target=0.0)
+    plan.speeds = [v] * 17
+    arbitrator.apply(plan, sm, now)
+    assert arbitrator._armed_stop_session_id == 212
+    actuator.append(plan.aTarget)
+    a = actuator.pop(0)
+    v = max(0.0, v + a * 0.05)
+    distance -= v * 0.05
+    now += 50_000_000
+  assert distance > -0.5
+
+
+def test_firm_red_stop_executes_with_the_admission_brake_ceiling():
+  # Admission assumes MAX_TRAFFIC_STOP_BRAKE; a Relaxed style capped at ~2.3 m/s^2 would execute a weaker envelope.
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.2))
+  sm = fake_sm(v_ego=20.0, distance=104.54, personality=log.LongitudinalPersonality.relaxed)
+  style = arbitrator._traffic_stop_style(sm, remaining_distance=104.54, terminal=False, firm=True)
+  assert style.comfort_brake == MAX_TRAFFIC_STOP_BRAKE and style.jerk_limit >= FIRM_STOP_JERK
+  assert arbitrator._traffic_stop_style(sm, remaining_distance=104.54, terminal=False).comfort_brake < MAX_TRAFFIC_STOP_BRAKE
 
 
 def test_driver_pass_clears_latched_hold_even_if_planner_missed_gas():

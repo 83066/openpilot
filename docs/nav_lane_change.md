@@ -16,7 +16,9 @@ Navigation turn signal (xpilot `TurnSignal`): with `NavLaneChange` on, when the
 phone's `navStateSP` (fresh within 500 ms, location and route valid, not
 rerouting) has a turn (Valhalla 10–15) within 80 m and the car is below
 20 mph − 3 km/h, the adapter taps the stalk once per approach. It never taps
-while stopped (below 1 km/h); a stop holds the tap without spending or re-arming it. It does not use
+while stopped (below 1 km/h); a stop holds the tap without spending or re-arming it. When the car stops with
+our lit junction lamp, a stop cancel turns it off and, once the lamp is confirmed off, re-arms one restart tap
+(up to 4 per approach, separate from the one failed-tap retry); with no re-arm left the lamp stays on. It does not use
 the model, lateral control or driver-input gates; it needs openpilot engaged
 (Panda only accepts the clone while controls are allowed) and is skipped when a
 blinker is already on.

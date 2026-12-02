@@ -31,6 +31,9 @@ def main():
   ldw = LaneDepartureWarning()
   longitudinal_planner = create_longitudinal_planner(CP, CP_SP, params=params)
   traffic_arbitrator = create_final_plan_arbitrator(CP, params)
+  ch_long_safety = getattr(longitudinal_planner, "tesla_ch_long_safety", None)
+  if traffic_arbitrator is not None and ch_long_safety is not None:
+    traffic_arbitrator.start_veto = ch_long_safety.stop_held  # a 0x5D9-only stopped car blocks a traffic-light GO
   pm = messaging.PubMaster(['longitudinalPlan', 'driverAssistance', 'longitudinalPlanSP'])
   sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'vehicleParameters', 'radarState', 'modelV2', 'selfdriveState',
                             'liveMapDataSP', 'carStateSP', 'selfdriveStateSP', 'trafficRadarState', 'navStateSP', gps_location_service],

@@ -77,7 +77,8 @@ def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started
 
 def ch_can_ble(started: bool, params: Params, CP: car.CarParams) -> bool:
-  return started and CP.brand == "tesla" and bool(params.get("TeslaChBleDevice", return_default=True))
+  return (started and CP.brand == "tesla" and params.get_bool("TeslaChCan") and
+          bool(params.get("TeslaChBleDevice", return_default=True)))
 
 def navigation(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and params.get_bool("NavigationEnabled")
@@ -185,7 +186,7 @@ procs = [
 
 # sunnypilot
 procs += [
-  PythonProcess("ch_can_bled", "openpilot.sunnypilot.selfdrive.car.tesla.ch_can_bled", ch_can_ble, restart_if_crash=True),
+  PythonProcess("ch_can_bled", "openpilot.sunnypilot.selfdrive.car.tesla.ch_can_bled", ch_can_ble, enabled=not PC, restart_if_crash=True),
   PythonProcess("trafficcontrold", "openpilot.sunnypilot.selfdrive.traffic_control.trafficcontrold", only_onroad),
   PythonProcess("alert_output", "openpilot.sunnypilot.system.alert_output",
                 lambda started, params, CP: not PC and get_hardware_profile() == HardwareProfile.C3XL),

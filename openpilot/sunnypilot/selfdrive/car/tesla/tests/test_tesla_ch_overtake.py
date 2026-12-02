@@ -329,19 +329,36 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual((self.ot.state, self.ot.reason), (S.OFF, R.DISABLED))
 
   def test_traffic_control_and_route_veto_ranges(self):
-    # Any stop-type control (a red light included) vetoes only within 100 m; a farther one lets the dwell run.
-    def tc_update(t, distance, light_state=1):
+    # Any stop-type control (a red light included) vetoes within max(100 m, 5 s of travel); a farther one lets the dwell run.
+    def tc_update(t, distance, v_ego, light_state=1):
       tc = SimpleNamespace(available=True, control_type=3, distance=distance, light_state=light_state, frame_mono_time=t)
       sm = model_sm()
       sm.logMonoTime['modelV2'] = t
-      return self.ot.update(car_state(), CC, good_gate(), sm, t, lambda d, t: True, 0, False, traffic_control=tc)
-    tc_update(BASE, 120.0)
-    self.assertEqual((self.ot.state, self.ot.reason), (S.EVALUATING, R.NONE))
-    tc_update(BASE + STEP, 99.0)
-    self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.TRAFFIC_CONTROL))
+      return self.ot.update(car_state(vEgo=v_ego, vCruise=v_ego * 3.6 + 15.0), CC, good_gate(), sm, t, lambda d, t: True, 0, False,
+                            traffic_control=tc)
+    for v_ego, clear_m, veto_m in ((15.0, 101.0, 99.0), (20.0, 101.0, 99.0), (100.0 / 3.6, 140.0, 138.0)):
+      self.ot = TeslaAutoOvertake()
+      self.ot.set_enabled(True)
+      tc_update(BASE, clear_m, v_ego)
+      self.assertEqual((self.ot.state, self.ot.reason), (S.EVALUATING, R.NONE), v_ego)
+      tc_update(BASE + STEP, veto_m, v_ego)
+      self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.TRAFFIC_CONTROL), v_ego)
     # Navigation: the turn-side restriction starts 300 m out; the both-sides block never reaches beyond 300 m.
     self.assertEqual(_zones(10.0), (150.0, 300.0))
     self.assertEqual(_zones(40.0), (300.0, 300.0))
+
+  def test_latched_red_survives_a_shrinking_speed_scaled_range(self):
+    # A red at 138.5 m latches at 27.8 m/s (range 139 m). Braking to 27.55 m/s shrinks the range to 137.75 m: the repeated
+    # observation of the same stop line must keep the latch, and so must the signal dropping out afterwards.
+    def tc_update(t, v_ego, available=True):
+      tc = SimpleNamespace(available=available, control_type=3, distance=138.5, light_state=1, frame_mono_time=BASE)
+      sm = model_sm()
+      sm.logMonoTime['modelV2'] = t
+      self.ot.update(car_state(vEgo=v_ego, vCruise=115.0), CC, good_gate(), sm, t, lambda d, t: True, 0, False, traffic_control=tc)
+      return (self.ot.state, self.ot.reason)
+    self.assertEqual(tc_update(BASE, 27.8), (S.BLOCKED, R.TRAFFIC_CONTROL))
+    self.assertEqual(tc_update(BASE + STEP, 27.55), (S.BLOCKED, R.TRAFFIC_CONTROL))
+    self.assertEqual(tc_update(BASE + 2 * STEP, 27.55, available=False), (S.BLOCKED, R.TRAFFIC_CONTROL))
 
   def test_overtake_side_block_diagnostics(self):
     gate = good_gate(laneStatus=3, autoLaneStatus=1, virtualLaneViewRange=22, rightLaneExists=False)

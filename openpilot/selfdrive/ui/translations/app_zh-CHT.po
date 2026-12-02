@@ -1881,6 +1881,12 @@ msgstr "綠燈閃爍時停車"
 msgid "When on, a confirmed flashing green light is treated like an early yellow and stops the vehicle if it can stop comfortably. When off, flashing green is ignored. Tip: pressing the accelerator with a turn signal on below 29 km/h within 60 m of a red or yellow light skips that light; without a turn signal, the accelerator only overrides while pressed."
 msgstr "開啟時，確認的綠燈閃爍視同提前黃燈，能舒適停下時會停車。關閉時忽略綠燈閃爍。提示：車速低於 29 km/h、距紅燈或黃燈 60 m 內打方向燈並踩油門，會跳過該燈；不打方向燈時，油門只在踩下期間暫時接管。"
 
+msgid "BYD Map Lane Recommendation Signals"
+msgstr "按高德推薦車道打燈"
+
+msgid "Requires Nav Model Turn Signals, a matched map lane and fresh Tesla side clearance."
+msgstr "需開啟導航模型自動打燈，且地圖車道匹配、Tesla 確認相鄰車道可變道。"
+
 msgid "Route: Move left"
 msgstr "選道：向左併一條"
 

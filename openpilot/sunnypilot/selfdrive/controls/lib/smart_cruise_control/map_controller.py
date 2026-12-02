@@ -33,6 +33,7 @@ JUNCTION_SPEEDS = {TURN_LEFT[2]: 20 / 3.6, TURN_RIGHT[0]: 16 / 3.6, **dict.fromk
 JUNCTION_MAX_M = 180  # start the turn slowdown no farther out than this
 JUNCTION_HOLD_NS = 3_000_000_000  # dead-reckon a latched junction through a nav dropout this long
 JUNCTION_PAST_M = -15.0  # ... or until this far past it
+JUNCTION_MAX_AGE_MS = 2000  # bigmodeld drops navState this old (host_io.h); 0xFFFE saturated / 0xFFFF unknown are older
 TARGET_MATCH_M = 20.0  # a coordinate-less (curvature / junction) target is the same point within this distance
 MOTORWAY = 0  # navStateSP roadAttributes.roadClass (Valhalla): 0 motorway ... 7 service_other, 255 invalid
 
@@ -262,14 +263,14 @@ class SmartCruiseControlMap:
       state, road = nav.navState, nav.roadAttributes
       # A motorway mainline "turn" is a lane split or interchange, never an urban junction; its exit ramp still slows.
       motorway = nav.hasRoadAttributes and road.roadClass == MOTORWAY and not road.ramp
-      on_route = nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and state.onRoute
+      on_route = (nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and state.onRoute and
+                  state.ageMs < JUNCTION_MAX_AGE_MS)
       if (new and on_route and not motorway and
           state.maneuverType in JUNCTION_SPEEDS and 0 < state.distanceToManeuverM <= JUNCTION_MAX_M):
         key = (state.distanceToManeuverM, state.maneuverType)
         if key != self.junction_key:
           # The phone updates the distance at ~1 Hz; navStateSP repeats it at 20 Hz. Only a new distance re-latches.
-          age_s = state.ageMs / 1000.0 if state.ageMs < 0xFFFF else 0.0
-          remaining = max(0.0, state.distanceToManeuverM - max(self.v_ego, 0.0) * age_s)
+          remaining = max(0.0, state.distanceToManeuverM - max(self.v_ego, 0.0) * state.ageMs / 1000.0)
           self.junction_key, self.junction = key, [remaining, JUNCTION_SPEEDS[state.maneuverType], now_ns, state.maneuverType]
         elif self.junction is not None:
           self.junction[2] = now_ns  # a fresh repeat keeps the latch alive without undoing the dead reckoning

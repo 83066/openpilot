@@ -301,3 +301,17 @@ def test_category_probs_split_desire_classes():
       assert probs(index) == {'lane_change': lane_change, 'keep': keep, 'all': everything}, (cls, index)
     assert probs(desire_pred + 2 * 8 + cls)['lane_change'] == (False, False)  # third row is outside the horizon
   assert probs(833)['all'] == (True, False) and probs(833)['lane_change'] == (False, False)  # meta blinker: 'all' only
+
+
+def test_turn_signal_stop_rearm_keeps_the_retry_and_is_bounded():
+  from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import TurnSignal, TURN_MAX_STOP_REARMS
+  t = TurnSignal()
+  assert t.update(nav_state(), 5., False) == LEFT
+  assert t.rearm()  # the first tap never reached the car
+  assert t.update(nav_state(), 5., False) == LEFT
+  for _ in range(TURN_MAX_STOP_REARMS):  # each stop cancelled a lamp this tap lit: the creep restart signals again
+    assert t.rearm_after_stop()
+    assert t.update(nav_state(), 5., False) == LEFT
+  assert not t.rearm_after_stop()
+  assert t.update(nav_state(), 5., False) == 0
+  assert not t.rearm()  # the failed-tap retry was spent before the stops

@@ -9,6 +9,7 @@ from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import intent_frame, lane_frame, auto_frame
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, controller, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import TeslaChTurnSignals
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import TURN_MAX_STOP_REARMS
 
 
 class State(dict):
@@ -476,12 +477,25 @@ class TestTurnSignalPriority(TestCase):
     self.assertEqual(self.junction_tick(13, maneuver=10), [])
     self.assertEqual(self.junction_tick(14, valid=False), [])
     self.assertEqual(self.junction_tick(15), [6])
-    # The restart is the approach's last start: a second stop cancels it, creeping on never signals again.
-    for k in range(16, 27):
-      self.junction_tick(k, left=True, bits=1)
-    self.assertEqual(self.junction_tick(27, speed=0., left=True, bits=1), [6])
-    for k in range(28, 60):
-      self.assertEqual(self.junction_tick(k, speed=0. if k < 30 else 1.), [])
+    # Stop-and-go in the junction queue. Each stop cancel is a 3-frame pulse with the lamp lit throughout and charges one stop
+    # re-arm when the lamp goes off; each restart signals the turn again, so the car never turns without a blinker.
+    k = 16
+    for _ in range(TURN_MAX_STOP_REARMS - 1):  # the first stop above already spent one
+      for _ in range(11):  # creeping on with our lamp lit
+        self.junction_tick(k, speed=1., left=True, bits=1)
+        k += 1
+      self.assertEqual([self.junction_tick(k + i, speed=0., left=True, bits=1) for i in range(3)], [[6]] * 3)
+      k += 3
+      self.assertEqual(self.junction_tick(k, speed=0.), [])
+      self.assertEqual(self.junction_tick(k + 1, speed=1.), [6])
+      k += 2
+    # Re-arms spent: the next stop leaves our lamp on rather than cancel a turn signal it could not restore.
+    for _ in range(11):
+      self.junction_tick(k, speed=1., left=True, bits=1)
+      k += 1
+    for _ in range(20):
+      self.assertEqual(self.junction_tick(k, speed=0., left=True, bits=1), [])
+      k += 1
 
   def stopped_nav_lamp(self, steer_touch=True):
     """C3 R20 seg 5-6: a 48 m junction tap lights the left lamp (echoed on 0x81), the driver briefly touches the wheel, the car stops."""

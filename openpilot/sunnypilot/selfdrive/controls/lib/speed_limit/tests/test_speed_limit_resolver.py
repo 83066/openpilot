@@ -21,6 +21,8 @@ from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
+WALL_MS = 1_764_600_000_000.  # gpsLocation.unixTimestampMillis is wall time, never comparable with time.monotonic()
+GPS_SERVICES = ("gpsLocation", "gpsLocationExternal")
 
 
 def create_mock(properties, mocker):
@@ -50,9 +52,11 @@ def setup_sm_mock(mocker):
     'speedLimitAheadDistance': 0.,
   }, mocker)
   gps_data = create_mock({
-    'unixTimestampMillis': time.monotonic() * 1e3,
+    'unixTimestampMillis': WALL_MS,
   }, mocker)
   sm_mock = mocker.MagicMock()
+  sm_mock.recv_time = {"liveMapDataSP": time.monotonic(), **dict.fromkeys(GPS_SERVICES, time.monotonic())}
+  sm_mock.valid = {"liveMapDataSP": True}
   sm_mock.__getitem__.side_effect = lambda key: {
     'carState': car_state,
     'liveMapDataSP': live_map_data,
@@ -187,7 +191,9 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
     resolver = resolver_class()
     resolver.policy = policy
     sm_mock = mocker.MagicMock()
-    sm_mock['gpsLocation'].unixTimestampMillis = (time.monotonic() - 2 * LIMIT_MAX_MAP_DATA_AGE) * 1e3
+    sm_mock['gpsLocation'].unixTimestampMillis = WALL_MS
+    sm_mock.recv_time = {"liveMapDataSP": time.monotonic() - 2 * LIMIT_MAX_MAP_DATA_AGE}
+    sm_mock.valid = {"liveMapDataSP": True}
     resolver._get_from_map_data(sm_mock)
     assert resolver.limit_solutions[SpeedLimitSource.map] == 0.
     assert resolver.distance_solutions[SpeedLimitSource.map] == 0.
@@ -195,19 +201,22 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
 
 class NavSM(dict):
   """navStateSP road attributes from the phone, plus a liveMapDataSP fallback of 80 km/h."""
-  def __init__(self, kph=60, ahead_kph=0, ahead_m=0xFFFF, age_ms=200, recv_age_s=0.1, **flags):
+  def __init__(self, kph=60, ahead_kph=0, ahead_m=0xFFFF, age_ms=200, recv_age_s=0.1, trusted=True, gps_age_s=0.1, map_age_s=0.1,
+               map_valid=True, **flags):
     from types import SimpleNamespace
     super().__init__()
-    road = SimpleNamespace(speedLimitKph=kph, speedLimitAheadKph=ahead_kph, speedLimitAheadDistanceM=ahead_m, ageMs=age_ms)
+    road = SimpleNamespace(speedLimitKph=kph, speedLimitAheadKph=ahead_kph, speedLimitAheadDistanceM=ahead_m, ageMs=age_ms,
+                           matchTrusted=trusted)
     self["navStateSP"] = SimpleNamespace(phoneLocationOk=True, routeOk=True, hasRoadAttributes=True, roadAttributes=road)
     for k, v in flags.items():
       setattr(self["navStateSP"], k, v)
     self["liveMapDataSP"] = SimpleNamespace(speedLimit=80 / 3.6, speedLimitValid=True, speedLimitAhead=0., speedLimitAheadValid=False,
                                             speedLimitAheadDistance=0.)
-    self["gpsLocation"] = self["gpsLocationExternal"] = SimpleNamespace(unixTimestampMillis=time.monotonic() * 1e3)
+    self["gpsLocation"] = self["gpsLocationExternal"] = SimpleNamespace(unixTimestampMillis=WALL_MS)
     self["carStateSP"] = SimpleNamespace(speedLimit=0.)
-    self.valid = {"navStateSP": True}
-    self.recv_time = {"navStateSP": time.monotonic() - recv_age_s}
+    self.valid = {"navStateSP": True, "liveMapDataSP": map_valid}
+    self.recv_time = {"navStateSP": time.monotonic() - recv_age_s, "liveMapDataSP": time.monotonic() - map_age_s,
+                      **dict.fromkeys(GPS_SERVICES, time.monotonic() - gps_age_s)}
 
 
 def map_limit(sm, v_ego=20.):
@@ -222,19 +231,21 @@ def test_nav_state_current_limit_wins_over_live_map_data():
   assert resolver.speed_limit == 60 * CV.KPH_TO_MS and resolver.source == SpeedLimitSource.map
 
 
-@pytest.mark.parametrize("sm", [NavSM(0), NavSM(254), NavSM(251), NavSM(60, recv_age_s=3.5), NavSM(60, age_ms=3001),
-                                NavSM(60, hasRoadAttributes=False), NavSM(60, phoneLocationOk=False), NavSM(0, ahead_kph=40)],
+@pytest.mark.parametrize("kw", [{"kph": 0}, {"kph": 254}, {"kph": 251}, {"recv_age_s": 3.5}, {"age_ms": 3001},
+                                {"hasRoadAttributes": False}, {"phoneLocationOk": False}, {"kph": 0, "ahead_kph": 40},
+                                {"trusted": False}],
                          ids=["unknown", "no_limit", "out_of_range", "stale", "old_attributes", "no_attributes", "no_location",
-                              "ahead_without_distance"])
-def test_nav_state_falls_back_to_live_map_data(sm):
-  assert map_limit(sm).speed_limit == pytest.approx(80 / 3.6)
+                              "ahead_without_distance", "untrusted_match"])
+def test_nav_state_falls_back_to_live_map_data(kw):
+  # Built per case: fixture clocks taken at collection time would age out while the suite runs.
+  assert map_limit(NavSM(**{"kph": 60, **kw})).speed_limit == pytest.approx(80 / 3.6)
 
 
 def test_nav_state_absent_or_invalid_falls_back():
   sm = NavSM(60)
   sm.valid["navStateSP"] = False
   assert map_limit(sm).speed_limit == pytest.approx(80 / 3.6)
-  sm.valid = {}
+  sm.valid = {"liveMapDataSP": True}  # navStateSP missing from valid
   assert map_limit(sm).speed_limit == pytest.approx(80 / 3.6)
 
 
@@ -257,3 +268,21 @@ def test_nav_state_ahead_only_keeps_live_map_current_limit():
 def test_nav_state_limit_ahead_needs_a_route():
   assert map_limit(NavSM(60, ahead_kph=40, ahead_m=50, routeOk=False)).speed_limit == pytest.approx(60 * CV.KPH_TO_MS)
   assert map_limit(NavSM(0, ahead_kph=40, ahead_m=50, routeOk=False)).speed_limit == pytest.approx(80 / 3.6)
+
+
+def test_live_map_ahead_limit_dead_reckons_from_its_receive_time():
+  # mapd measured 40 km/h at 100 m when it published 0.5 s ago; 20 m/s since: 90 m left, inside the adapt distance.
+  sm = NavSM(0, map_age_s=0.5)
+  sm["liveMapDataSP"].speedLimitAhead, sm["liveMapDataSP"].speedLimitAheadValid = 40 / 3.6, True
+  sm["liveMapDataSP"].speedLimitAheadDistance = 100.
+  resolver = map_limit(sm)
+  assert resolver.speed_limit == pytest.approx(40 / 3.6) and resolver.distance == pytest.approx(90., abs=0.5)
+
+
+@pytest.mark.parametrize("kw", [{"map_age_s": 2 * LIMIT_MAX_MAP_DATA_AGE}, {"map_valid": False}], ids=["mapd_stalled", "invalid"])
+def test_stale_or_invalid_live_map_data_is_ignored(kw):
+  # Raw GPS keeps arriving (0.1 s old) while mapd stalls or reports gpsOK false: its limits and distances are not usable.
+  sm = NavSM(0, **kw)
+  sm["liveMapDataSP"].speedLimitAhead, sm["liveMapDataSP"].speedLimitAheadValid = 40 / 3.6, True
+  sm["liveMapDataSP"].speedLimitAheadDistance = 50.
+  assert map_limit(sm).speed_limit == 0.

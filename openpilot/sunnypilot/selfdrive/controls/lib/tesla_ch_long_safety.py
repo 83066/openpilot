@@ -10,7 +10,10 @@ Entry and hold are different. Entry needs speed >= MIN_EGO_SPEED, a closing spee
 Once active the envelope is held through low speed, a matched lead speed and a full stop behind a stopped lead, so the car never
 releases back to v_cruise and accelerates at the target it just braked for. Hold ends only on: driver override / disengage,
 blinker, lane change, auto-overtake, tight curve, stale frame (ACTIVE_MAX_AGE_NS), vision or radar seeing the same or a closer
-car, target gone, target pulling away, or the target far away with no cap needed.
+car, target gone, target pulling away, or the target far away with no cap needed. A zero cap below MIN_EGO_SPEED (stopping or
+stopped behind the target) is the exception: re-entry is impossible there and a release would launch the car at it, so only the
+driver (gas, override, disengage) or the target itself (vision sees it, gone, pulling away) ends it; 0x5D9 loss, blinker, curve,
+lane change and overtake do not.
 """
 import math
 import time
@@ -45,6 +48,7 @@ JERK_LAG_MAX_M = 45.0
 AUTO_OVERTAKE_ACTIVE = (2, 3)  # OvertakeState.OVERTAKING_LEFT / RIGHT
 RATCHET_DX_JUMP_M = 5.0  # a stopped-lead dx this far beyond the last dead-reckoned dx is a different target: re-evaluate the cap
 OVERRULED_COOLDOWN_NS = 10_000_000_000  # driver gas out of a full-stop hold: no new entry for this long
+AGE_SKEW_NS = 50_000_000  # card sends carStateSP first: SubMaster may pair this cycle's gate with the previous carState
 
 
 class TeslaChLongSafety:
@@ -123,11 +127,27 @@ class TeslaChLongSafety:
       ns = 0
     return ns if ns > 0 else self._now_ns()
 
+  def stop_held(self) -> bool:
+    """The envelope holds a full stop (v_cap 0) for a target only 0x5D9 sees: a traffic-light GO must not override it."""
+    return self.active and self.v_cap == 0.0
+
+  def _full_stop(self, cs) -> bool:
+    """Zero cap where re-entry is impossible: decided from this cycle's carState, not last cycle's _stopped_hold."""
+    return self.active and self.v_cap == 0.0 and (bool(cs.standstill) or float(cs.vEgo) < MIN_EGO_SPEED)
+
+  def _stopped_hold_kept(self, cs, long_enabled: bool, long_override: bool, v_cruise: float) -> bool:
+    """Keep a full-stop hold through 0x5D9 loss; only the driver (gas, override, disengage) ends it then."""
+    if not (self._full_stop(cs) and long_enabled and not long_override and not cs.gasPressed):
+      return False
+    self.reason, self._binding = "hold_no_frame", 0.0 < v_cruise
+    return True
+
   def _sample(self, gate, now_ns: int) -> tuple[int, int]:
     """(frame id, frame age ns). carLogMux4MonoTime is the can stamp; without it (older card) a changed reading is a new frame."""
     frame_ns = int(getattr(gate, "carLogMux4MonoTime", 0) or 0)
     if frame_ns > 0:
-      return frame_ns, now_ns - frame_ns
+      age_ns = now_ns - frame_ns
+      return frame_ns, 0 if -AGE_SKEW_NS <= age_ns < 0 else age_ns
     key = (float(gate.leadTargetDx), float(gate.leadTargetVxRel))
     if key != self._fb_key and (self._fb_key is None or now_ns - self._fb_ns >= FALLBACK_MIN_GAP_NS):
       self._fb_key, self._fb_seq, self._fb_ns = key, self._fb_seq + 1, now_ns
@@ -155,21 +175,25 @@ class TeslaChLongSafety:
 
     if not (sm.seen['carStateSP'] and sm.valid['carStateSP']):
       self._fb_key, self._last_stamp_ns = None, 0
-      return self._release("no_gate", v_cruise)
+      return 0.0 if self._stopped_hold_kept(cs, long_enabled, long_override, v_cruise) else self._release("no_gate", v_cruise)
     gate = sm['carStateSP'].teslaLaneGate
     if not (gate.chEnabled and gate.carLogMux4Fresh):
       self._fb_key, self._last_stamp_ns = None, 0
-      return self._release("stale", v_cruise)
+      return 0.0 if self._stopped_hold_kept(cs, long_enabled, long_override, v_cruise) else self._release("stale", v_cruise)
     # Sample before any early return, so a frame that arrived during a blinker or curve is never aged as new afterwards.
-    if now_ns < self._last_stamp_ns:
+    if now_ns + AGE_SKEW_NS < self._last_stamp_ns:
       self._last_stamp_ns = 0
     frame_ns = int(getattr(gate, "carLogMux4MonoTime", 0) or 0)
     yield_reason = self._yield_reason(sm, cs, gate, long_enabled, long_override)
+    if yield_reason not in (None, "driver") and self._full_stop(cs):
+      yield_reason = None  # a blinker, curve, lane change or overtake state would launch the car at the target
     if 0 < frame_ns < self._last_stamp_ns:
       # Out-of-order older timestamp: never accept stale dx/vx_rel to loosen an active cap, but still yield to the driver.
-      if yield_reason is None and self.active and 0 <= now_ns - self._last_stamp_ns <= ACTIVE_MAX_AGE_NS:
+      if yield_reason is None and self.active and -AGE_SKEW_NS <= now_ns - self._last_stamp_ns <= ACTIVE_MAX_AGE_NS:
         self._binding = self.v_cap < v_cruise
         return min(self.v_cap, v_cruise)
+      if yield_reason is None and self._stopped_hold_kept(cs, long_enabled, long_override, v_cruise):
+        return 0.0
       return self._release(yield_reason or "stale", v_cruise)
     if frame_ns > self._last_stamp_ns:
       self._last_stamp_ns = frame_ns
@@ -181,7 +205,7 @@ class TeslaChLongSafety:
       return self._release("standstill", v_cruise)
 
     if not 0 <= age_ns <= (ACTIVE_MAX_AGE_NS if self.active else MAX_AGE_NS):
-      return self._release("stale", v_cruise)
+      return 0.0 if self._stopped_hold_kept(cs, long_enabled, long_override, v_cruise) else self._release("stale", v_cruise)
 
     lead_dx, vx_rel = float(gate.leadTargetDx), float(gate.leadTargetVxRel)
     if not (gate.leadTargetVxRelValid and math.isfinite(lead_dx) and math.isfinite(vx_rel)) or lead_dx <= 0.0:

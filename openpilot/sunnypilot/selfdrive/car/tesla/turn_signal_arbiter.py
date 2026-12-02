@@ -213,7 +213,6 @@ class TurnSignalArbiter:
     sends = self.stalk.send(name, now_ns)
     if sends and self.stop_cancel:
       self._release_nav()
-      self.nav_turn_signal.rearm()  # a creep restart stays within TURN_MAX_STARTS
     return sends
 
   def _track_nav_stop(self, cs) -> None:
@@ -226,12 +225,16 @@ class TurnSignalArbiter:
     if self.nav_stop_dir:
       own, opposite = (cs.leftBlinker, cs.rightBlinker) if self.nav_stop_dir == LEFT else (cs.rightBlinker, cs.leftBlinker)
       if not own or opposite:
+        if self.nav_stop_pulses and not opposite:
+          self.nav_turn_signal.rearm_after_stop()  # our stop cancel turned the lamp off: the creep restart signals again
         self.nav_stop_dir = 0
 
   def _arm_stop_cancel(self, cs, car_control, now_ns: int) -> None:
     """Start a bounded same-side cancel tap for the stopped nav lamp once every gate passes; a blocked cycle waits."""
     if self.cancel_turn or self.nav_stop_pulses >= STOP_CANCEL_MAX_PULSES:
       return
+    if not self.nav_stop_pulses and not self.nav_turn_signal.stop_rearm_available():
+      return  # no restart tap left this approach: a lit lamp beats turning without one
     if now_ns - self.stalk.last_started_ns < POST_START_CANCEL_GUARD_NS:
       return  # would merge into the start tap
     if self.nav_stop_pulses and now_ns - self.cancel_pulse_ns < POST_START_CANCEL_GUARD_NS:

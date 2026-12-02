@@ -6,9 +6,11 @@ ESP32 record (Nordic UART notify): ID uint32 LE, DLC, flags (bit 0 extended, bit
 1 TX diagnostic, 2 BOOT, 3 BUS_OFF.
 """
 import struct
+import time
 
 from openpilot.cereal import messaging
 from openpilot.common.params import Params
+from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.common.clock import boottime_ns
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_ADDRESSES
 
@@ -16,6 +18,7 @@ DEVICE_PARAM = "TeslaChBleDevice"
 SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e54dccaec"
 TX_UUID = "6e400003-b5a3-f393-e0a9-e50e54dccaec"
 RX, TX_DIAGNOSTIC, BOOT, BUS_OFF = range(4)
+RETRY_MIN_S, RETRY_MAX_S = 1.0, 30.0  # reconnect backoff; a link that delivered frames restarts it
 
 
 def decode_notification(packet: bytes) -> dict:
@@ -110,16 +113,29 @@ def relay(packets, publish, clock: ReceiveClock | None = None) -> None:
 def main():
   from openpilot.system.ui.lib.bluetooth_manager import BluetoothManager
 
-  address = Params().get(DEVICE_PARAM, return_default=True)
+  params = Params()
   pm = messaging.PubMaster(["bleTurnIntent"])
+  delay = RETRY_MIN_S
+  while True:
+    address = params.get(DEVICE_PARAM, return_default=True)
+    linked = False
 
-  def publish(frame, received_ns):
-    pm.send("bleTurnIntent", ble_message(address, frame, received_ns))
+    def publish(frame, received_ns, address=address):
+      nonlocal linked
+      linked |= frame is not None
+      pm.send("bleTurnIntent", ble_message(address, frame, received_ns))
 
-  try:
-    relay(BluetoothManager().notifications(address, SERVICE_UUID, TX_UUID), publish)
-  finally:
-    publish(None, 0)  # disconnect or error: card disarms the 0x24A intent; manager restarts this process
+    try:
+      relay(BluetoothManager().notifications(address, SERVICE_UUID, TX_UUID), publish)
+    except Exception:
+      # Bluetooth off, ESP32 unpowered or out of range: retry here instead of a Python restart and a 10 s rescan per crash.
+      cloudlog.exception("ch_can_bled: BLE link failed")
+    finally:
+      publish(None, 0)  # disconnect or error: card disarms the 0x24A intent
+    if linked:
+      delay = RETRY_MIN_S
+    time.sleep(delay)
+    delay = min(delay * 2, RETRY_MAX_S)
 
 
 if __name__ == "__main__":

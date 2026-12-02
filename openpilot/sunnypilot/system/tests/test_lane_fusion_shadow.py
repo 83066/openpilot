@@ -51,3 +51,20 @@ def test_edge_fusion():
   # Real HW4 road edges: width sum within 0.35 w, lane index within 0.30 of an integer.
   assert t.update(scene(count=5, edges=(6.25, 12.25), goals=[1]))["lanes"] == [2]
   assert t.update(scene(count=5, edges=(6.75, 12.25), goals=[1]))["lanes"] == [2, 3, 4]
+
+
+def test_tracking_keeps_the_anchor_provenance():
+  # An uncalibrated map lane must not become a qualifying "tracked" lane once the map candidates drop out.
+  for map_trusted, source in ((False, "map"), (True, "tracked")):
+    t = LaneTracker()
+    first = t.update(scene(left=None, right=None, map_candidates={3}, map_trusted=map_trusted))
+    assert first["source"] == "map" and first["lanes"] == [3]
+    tracked = t.update(scene(left=None, right=None, map_candidates=set(), crossed=-1, map_trusted=map_trusted))
+    assert tracked["lanes"] == [2] and tracked["source"] == source
+
+
+def test_tesla_anchor_tracks_as_tracked():
+  t = LaneTracker()
+  assert t.update(scene(left=False, right=True))["source"] == "tesla"  # leftmost lane
+  tracked = t.update(scene(left=None, right=None, crossed=1))
+  assert tracked["lanes"] == [2] and tracked["source"] == "tracked"

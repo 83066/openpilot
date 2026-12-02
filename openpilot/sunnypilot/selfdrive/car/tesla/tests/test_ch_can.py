@@ -23,6 +23,43 @@ AUTO_COUNTER = itertools.count()
 ALL_BITS = (1 << 64) - 1
 
 
+def test_ble_main_retries_in_process_with_backoff():
+  # Bluetooth off or the ESP32 unpowered: notifications() raises. main() retries with a bounded backoff (a crash would
+  # restart Python every 5 s and rescan for 10 s), re-reads the peer, and disarms card after every attempt.
+  packet = struct.pack("<IBB8sBBI", 0x399, 8, 0, bytes(8), ch_can_bled.RX, 0, 1000)
+  attempts = [TimeoutError("peer not found"), ConnectionError("Bluetooth is not powered"), [packet], TimeoutError("peer not found")]
+  peers = []
+
+  class Manager:
+    def notifications(self, address, service, characteristic):
+      peers.append(address)
+      outcome = attempts.pop(0)
+      if isinstance(outcome, Exception):
+        raise outcome
+      return iter(outcome)
+
+  sent, sleeps = [], []
+
+  def sleep(seconds):
+    sleeps.append(seconds)
+    if not attempts:
+      raise KeyboardInterrupt
+
+  pm = SimpleNamespace(send=lambda name, msg: sent.append(msg.valid))
+  with (patch("openpilot.system.ui.lib.bluetooth_manager.BluetoothManager", Manager),
+        patch.object(ch_can_bled, "Params", return_value=SimpleNamespace(get=lambda key, return_default=False: "AA:BB:CC:DD:EE:FF")),
+        patch.object(ch_can_bled.messaging, "PubMaster", return_value=pm),
+        patch.object(ch_can_bled.time, "sleep", side_effect=sleep)):
+    try:
+      ch_can_bled.main()
+      raise AssertionError("main() returned")
+    except KeyboardInterrupt:
+      pass
+  assert peers == ["AA:BB:CC:DD:EE:FF"] * 4
+  assert sleeps == [1.0, 2.0, 1.0, 2.0]  # a link that delivered frames restarts the backoff
+  assert sent == [False, False, True, False, False]
+
+
 def test_ble_clock_regression_disarms_and_relay_recovers():
   def packet(source_ms, counter):
     address, data, _ = auto_frame(8, counter=counter, blindspot=(0, 0))

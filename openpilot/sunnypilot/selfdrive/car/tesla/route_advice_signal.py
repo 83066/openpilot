@@ -1,5 +1,7 @@
 """Debounce independent map observations and spend a single adjacent-lane request."""
 
+ADVANCE_MAX_GAP_NS = 2_000_000_000  # dead-reckon across arbiter gaps up to this long (a CH pulse skips advance() for 350 ms)
+
 
 class RouteAdviceLatch:
   def __init__(self):
@@ -11,10 +13,15 @@ class RouteAdviceLatch:
     self.last_distance = None
 
   def advance(self, now, speed, nav, advice):
-    if self.clock is not None and self.remaining is not None and 0 <= now - self.clock <= 250_000_000:
-      self.remaining -= max(speed, 0.0) * (now - self.clock) / 1e9
+    if self.clock is not None and 0 <= now - self.clock <= ADVANCE_MAX_GAP_NS:
+      travelled = max(speed, 0.0) * (now - self.clock) / 1e9
+      if self.remaining is not None:
+        self.remaining -= travelled
+      if self.last_distance is not None:
+        self.last_distance -= travelled  # dead-reckon the last maneuver distance through a nav or advice gap
+    else:
+      self.last_distance = None
     self.clock = now
-    self.last_distance = None
     if (nav is None or advice is None or not 0 <= now-advice.sampleMonoTime < 1_500_000_000 or
         not (nav.hasNavState and nav.phoneLocationOk and nav.routeOk and nav.navState.onRoute) or nav.rerouting or nav.navState.navigationFed):
       return
@@ -23,7 +30,13 @@ class RouteAdviceLatch:
       return
     self.last_distance = distance
     locked = self.paused or (self.spent[0] if self.spent else None)
-    if locked and self.remaining is not None and self.remaining < -30 and distance > 30 and advice.pathId == locked[0] and advice.segment > locked[2]:
+    if locked and self.remaining is None and advice.pathId == locked[0]:
+      # Locked with no distance at all: count from the locked route's next sample. A new route's maneuver is another junction
+      # and could end the veto early, so such a lock waits (fail-safe: no advice) rather than guess.
+      self.remaining = distance
+    # Past the locked maneuver, the next segment of the same path or a new path (reroute / new route) proves passage.
+    if (locked and self.remaining is not None and self.remaining < -30 and distance > 30 and
+        (advice.pathId != locked[0] or advice.segment > locked[2])):
       self.spent = self.paused = self.remaining = None
       self.candidate = 0
 

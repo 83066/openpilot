@@ -603,13 +603,34 @@ def test_nav_junction_hold_refreshed_by_repeated_samples(distance_env):
   assert controller.junction is not None and controller.junction[0] == pytest.approx(30.)
 
 
-@pytest.mark.parametrize("age_ms,expected", [(1000, 85.), (0xFFFF, 100.), (20_000, 0.)])
+@pytest.mark.parametrize("age_ms,expected", [(0, 100.), (1000, 85.), (1999, 70.015)])
 def test_nav_junction_latch_compensates_phone_age(distance_env, age_ms, expected):
   controller, _, _ = distance_env
   sm = NavSM(15, 100)
   sm["navStateSP"].navState.ageMs = age_ms
   controller.update(sm.tick(), True, False, 15., 0., 30.)
   assert controller.junction[0] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("age_ms", [2000, 20_000, 0xFFFE, 0xFFFF])
+def test_nav_junction_ignores_stale_or_unknown_phone_age(distance_env, age_ms):
+  # A stale sample would dead-reckon a 100 m junction to 0 m (an instant 20 km/h target); 0xFFFF is unknown, not fresh.
+  controller, _, _ = distance_env
+  sm = NavSM(15, 100)
+  sm["navStateSP"].navState.ageMs = age_ms
+  controller.update(sm.tick(), True, False, 15., 0., 30.)
+  assert controller.junction is None and controller.v_target == 0
+
+
+def test_nav_junction_stale_sample_does_not_refresh_the_hold(distance_env):
+  controller, _, now = distance_env
+  sm = NavSM(15, 100)
+  controller.update(sm.tick(), True, False, 15., 0., 30.)
+  sm["navStateSP"].navState.ageMs = 0xFFFF
+  for _ in range(31):  # 3.1 s of repeated samples with an unknown age: the latch expires like a dropout
+    now[0] += 100_000_000
+    controller.update(sm.tick(), True, False, 5., 0., 30.)
+  assert controller.junction is None
 
 
 @pytest.mark.parametrize("road_class,ramp,slows", [(0, False, False), (0, True, True), (1, False, True), (255, False, True)])

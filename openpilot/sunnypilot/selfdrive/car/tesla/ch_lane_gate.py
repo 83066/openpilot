@@ -12,6 +12,7 @@ from opendbc.car.tesla.teslacan import tesla_checksum
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, TURN_LEFT, TURN_RIGHT
 
 CH_FRESH_NS = 750_000_000
+AUTO_LANE_FRESH_NS = 1_000_000_000  # 0x399 over BLE: R20 had a 978 ms gap between forward, checksum-valid frames
 SELFDRIVED_SP_FRESH_NS = 500_000_000  # selfdrived: max carState to carStateSP age for lane-change alerts
 CAR_LOG_FRESH_NS = 2_500_000_000  # 0x5D9 cycles 5 muxes at ~5 Hz, so each mux repeats at only ~1 Hz
 LANE_ADDRESS, AUTO_LANE_ADDRESS = 0x247, 0x399
@@ -78,9 +79,7 @@ REQUEST_LINE_TYPE_BLOCKS = {"Left": 11, "Right": 16}
 # Alert categories: solid-line vs no-lane codes, per source (0x247 laneStatus "availability", 0x399 autoLaneStatus "auto").
 SOLID_LINE_AVAILABILITY, SOLID_LINE_AUTO = (16,), (21, 26, 27)
 NO_LANE_AVAILABILITY, NO_LANE_AUTO = (3, 8, 9), (1, 6, 7)
-# Auto-overtake never crosses NO_LANES (3), lane-marking type (16 / request line type), 0x399 1/21 or its side's 26/27.
-OVERTAKE_LANE_BLOCKS = (3, *SOLID_LINE_AVAILABILITY)
-OVERTAKE_AUTO_BLOCKS = {"Left": (1, 21, 26), "Right": (1, 21, 27)}
+OVERTAKE_AUTO_SOLID = {"Left": (21, 26), "Right": (21, 27)}
 FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data received",
                  "nav": "Navigation lane change: 0x247 has not confirmed availability"}
 
@@ -184,12 +183,22 @@ def lane_change_block_category(gate, side: str) -> str | None:
   return next((category for category, match in matchers if any(match(code) for code in blocks)), "permission")
 
 
-def overtake_line_blocked(gate, side: str) -> bool:
-  """Fresh 0x247 / 0x399 lane-marking-type or NO_LANES states (Tesla steady-state signal when both sides are solid):
-  a self-initiated overtake never crosses them."""
-  return bool((gate.laneStatusFresh and (gate.laneStatus in OVERTAKE_LANE_BLOCKS or
-                                         gate.requestStatus == REQUEST_LINE_TYPE_BLOCKS[side])) or
-              (gate.autoLaneStatusFresh and gate.autoLaneStatus in OVERTAKE_AUTO_BLOCKS[side]))
+def overtake_side_blocks(gate, side: str, *, blindspot: bool = False) -> tuple[str, ...]:
+  """Hard overtake vetoes for 'Left'/'Right', independent of TeslaLanePermissionCheck and stalk readiness."""
+  blocks = []
+  lane_fresh, auto_fresh = gate.laneStatusFresh, gate.autoLaneStatusFresh
+  if (lane_fresh and gate.laneStatus == 3) or (auto_fresh and gate.autoLaneStatus == 1):
+    blocks.append("no_lanes")
+  if (lane_fresh and (gate.laneStatus in SOLID_LINE_AVAILABILITY or gate.requestStatus == REQUEST_LINE_TYPE_BLOCKS[side]) or
+      auto_fresh and gate.autoLaneStatus in OVERTAKE_AUTO_SOLID[side]):
+    blocks.append("solid_line")
+  if not auto_fresh:
+    blocks.append("blindspot_stale")
+  if blindspot or getattr(gate, f"blindSpotWarn{side}", False):
+    blocks.append("blindspot_occupied")
+  elif auto_fresh and not getattr(gate, f"blindSpotClear{side}"):
+    blocks.append("blindspot_unconfirmed")
+  return tuple(blocks)
 
 
 def describe_lane_gate(gate, side: str, *, tr_fn=None) -> tuple[list[str], list[str]]:
@@ -284,7 +293,7 @@ class TeslaChLaneGate:
       # modulo-16 step of 1..7 (normal +1, the 15 -> 0 wrap, up to 6 lost frames) is accepted; 0 is a repeat and 8..15 is
       # a frame from the past (4 -> 5 -> 4 is a step of 15). A stale gate resyncs on any frame with a valid checksum.
       counter = (data[6] >> 4) & 0xF
-      fresh = _fresh(self.auto_lane_status_ns, now_ns) and self.auto_lane_counter is not None
+      fresh = self._auto_lane_fresh(now_ns) and self.auto_lane_counter is not None
       if not valid_tesla_checksum(address, data) or (fresh and not 1 <= (counter - self.auto_lane_counter) & 0xF <= 7):
         self.rejected_frames += 1
         return
@@ -321,6 +330,9 @@ class TeslaChLaneGate:
   def _lane_fresh(self, now_ns: int) -> bool:
     return _fresh(self.lane_status_ns, now_ns)
 
+  def _auto_lane_fresh(self, now_ns: int) -> bool:
+    return _fresh(self.auto_lane_status_ns, now_ns, AUTO_LANE_FRESH_NS)
+
   def _gate_ns(self, now_ns: int) -> SimpleNamespace:
     """The teslaLaneGate fields _side_codes / _turn_blocked read, built without a carStateSP message."""
     return SimpleNamespace(
@@ -328,7 +340,7 @@ class TeslaChLaneGate:
       laneStatusSeen=self.lane_status_ns != 0,
       laneStatus=self.lane_status,
       requestStatus=self.request_status,
-      autoLaneStatusFresh=_fresh(self.auto_lane_status_ns, now_ns),
+      autoLaneStatusFresh=self._auto_lane_fresh(now_ns),
       autoLaneStatus=self.auto_lane_status,
       disabledChecksMask=sum(bit for key, bit in CHECK_BITS.items() if not self.checks[key]),
       navOwned=False,
@@ -372,7 +384,7 @@ class TeslaChLaneGate:
     gate.laneStatusSeen = self.lane_status_ns != 0
     gate.laneStatus = self.lane_status
     gate.requestStatus = self.request_status
-    gate.autoLaneStatusFresh = _fresh(self.auto_lane_status_ns, now_ns)
+    gate.autoLaneStatusFresh = self._auto_lane_fresh(now_ns)
     gate.autoLaneStatus = self.auto_lane_status
     gate.disabledChecksMask = sum(bit for key, bit in CHECK_BITS.items() if not self.checks[key])
     gate.navOwned = nav_owned
@@ -397,7 +409,7 @@ class TeslaChLaneGate:
   def snapshot(self, now_ns: int, cs_blindspot_levels: tuple = (None, None)) -> SimpleNamespace:
     """The decoded teslaLaneGate fields auto-overtake reads, built on the card thread without a carStateSP message.
     cs_blindspot_levels: CarState tesla_blindspot_{left,right}_level, None when the CarState has none."""
-    auto_fresh = _fresh(self.auto_lane_status_ns, now_ns)
+    auto_fresh = self._auto_lane_fresh(now_ns)
     raw_left = (self.auto_lane_value >> 4) & 3 if auto_fresh else None
     raw_right = (self.auto_lane_value >> 6) & 3 if auto_fresh else None
     road, fresh = self._diagnostic(0x238, now_ns, ROAD_CONTEXT_FRESH_NS)

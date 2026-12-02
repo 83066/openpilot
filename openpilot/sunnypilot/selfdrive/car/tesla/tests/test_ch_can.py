@@ -1,5 +1,6 @@
 """BLE CH CAN (0x24A / 0x247 / 0x399 / 0x5D9 / 0x389) -> TeslaCardAdapter -> 0x249 and the lane gate."""
 import itertools
+import struct
 import time
 from types import SimpleNamespace
 from unittest import TestCase
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 from openpilot.cereal import messaging
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter
+from openpilot.sunnypilot.selfdrive.car.tesla import ch_can_bled
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CH_BLE_SOURCE as CH, TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, sm_fresh, valid_tesla_checksum
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, STEP, stock, warning
@@ -19,6 +21,18 @@ AUTO_FIELD = 0x1F << 46
 AUTO_COUNTER_CHECKSUM = (0xF << 52) | (0xFF << 56)  # data[6] >> 4 rolling counter, data[7] checksum
 AUTO_COUNTER = itertools.count()
 ALL_BITS = (1 << 64) - 1
+
+
+def test_ble_clock_regression_disarms_and_relay_recovers():
+  def packet(source_ms, counter):
+    address, data, _ = auto_frame(8, counter=counter, blindspot=(0, 0))
+    return struct.pack("<IBB8sBBI", address, len(data), 0, data, ch_can_bled.RX, 0, source_ms)
+
+  published = []
+  packets = [packet(0xFFFFFFFF, 12), packet(0, 13), packet(100, 14), packet(10, 0), packet(11, 1)]
+  with patch.object(ch_can_bled, "boottime_ns", side_effect=[BASE + t * MS for t in (0, 1, 101, 102, 103)]):
+    ch_can_bled.relay(packets, lambda frame, stamp: published.append((frame["source_ms"] if frame else None, stamp)))
+  assert published == [(0xFFFFFFFF, BASE), (0, BASE + MS), (100, BASE + 101 * MS), (None, 0), (11, BASE + 103 * MS)]
 
 
 def intent_frame(direction, src=CH, dlc=8, noise=0xFC):
@@ -240,8 +254,8 @@ class TestChCan(TestCase):
         skipped = self.published(adapter, BASE + 1)
         self.assertTrue(skipped.laneChangeLeftAllowed and skipped.laneChangeRightAllowed)
         adapter.lane_gate.checks["TeslaLanePermissionCheck"] = True
-        adapter.observe_can([(BASE + 750 * MS, [intent_frame("right")])])
-        expired = self.published(adapter, BASE + 750 * MS + 1)
+        adapter.observe_can([(BASE + 1_000 * MS, [intent_frame("right")])])
+        expired = self.published(adapter, BASE + 1_000 * MS + 1)
         self.assertTrue(expired.laneChangeLeftAllowed and expired.laneChangeRightAllowed)
 
   def test_independent_timestamps_and_expiry(self):
@@ -252,7 +266,7 @@ class TestChCan(TestCase):
     gate = self.published(adapter, BASE + 760 * MS).teslaLaneGate
     self.assertEqual((gate.laneStatusFresh, gate.laneStatusSeen, gate.autoLaneStatusFresh), (False, True, True))
     self.assertEqual(gate.autoLaneStatus, 0)  # the 0x399 at +700 ms replaced the +500 ms sample
-    gate = self.published(adapter, BASE + 1_451 * MS).teslaLaneGate
+    gate = self.published(adapter, BASE + 1_701 * MS).teslaLaneGate
     self.assertFalse(gate.autoLaneStatusFresh)
     self.assertTrue(self.published(adapter, BASE + 2_699 * MS).teslaLaneGate.turnIntentFresh)
     self.assertFalse(self.published(adapter, BASE + 2_701 * MS).teslaLaneGate.turnIntentFresh)
@@ -474,13 +488,13 @@ class TestChCan(TestCase):
         self.assertEqual((state.teslaLaneGate.autoLaneStatus, state.teslaLaneGate.rejectedFrames), (11, k + 1))
         self.assertFalse(state.laneChangeLeftAllowed or adapter.lane_gate.ch_available(-1, now))
         self.assertEqual(adapter.lane_gate.auto_lane_status_ns, BASE)  # not renewed
-    self.assertFalse(self.published(adapter, BASE + 751 * MS).teslaLaneGate.autoLaneStatusFresh)
-    adapter.observe_can([(BASE + 800 * MS, [lane_frame(10), auto_frame(11, counter=5)])])  # stale: same counter is a new frame
-    state = self.published(adapter, BASE + 800 * MS)
+    self.assertFalse(self.published(adapter, BASE + 1_001 * MS).teslaLaneGate.autoLaneStatusFresh)
+    adapter.observe_can([(BASE + 1_050 * MS, [lane_frame(10), auto_frame(11, counter=5)])])  # stale: same counter is a new frame
+    state = self.published(adapter, BASE + 1_050 * MS)
     self.assertEqual((state.teslaLaneGate.autoLaneStatusFresh, state.laneChangeLeftAllowed, state.teslaLaneGate.rejectedFrames),
                      (True, False, 3))
-    adapter.observe_can([(BASE + 900 * MS, [lane_frame(10), auto_frame(0, counter=6)])])
-    state = self.published(adapter, BASE + 900 * MS)
+    adapter.observe_can([(BASE + 1_150 * MS, [lane_frame(10), auto_frame(0, counter=6)])])
+    state = self.published(adapter, BASE + 1_150 * MS)
     self.assertEqual((state.teslaLaneGate.autoLaneStatus, state.laneChangeLeftAllowed, adapter.lane_gate.auto_lane_counter), (0, True, 6))
     adapter.configure_ch(False, True)
     self.assertIsNone(adapter.lane_gate.auto_lane_counter)
@@ -517,8 +531,8 @@ class TestChCan(TestCase):
     # Once stale, any valid-checksum frame resyncs, even one that would read as a step back.
     adapter = make_adapter()
     adapter.observe_can([(BASE, [lane_frame(10), auto_frame(11, counter=5)])])
-    adapter.observe_can([(BASE + 800 * MS, [lane_frame(10), auto_frame(0, counter=4)])])
-    gate = self.published(adapter, BASE + 800 * MS).teslaLaneGate
+    adapter.observe_can([(BASE + 1_050 * MS, [lane_frame(10), auto_frame(0, counter=4)])])
+    gate = self.published(adapter, BASE + 1_050 * MS).teslaLaneGate
     self.assertEqual((gate.autoLaneStatus, gate.autoLaneStatusFresh, gate.rejectedFrames, adapter.lane_gate.auto_lane_counter),
                      (0, True, 0, 4))
 

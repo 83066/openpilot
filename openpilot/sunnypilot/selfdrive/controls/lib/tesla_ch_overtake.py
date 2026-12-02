@@ -19,7 +19,7 @@ from enum import IntEnum
 
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import overtake_line_blocked, sm_fresh
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import overtake_side_blocks, sm_fresh
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
 from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import DistanceLatch
 
@@ -278,7 +278,9 @@ class TeslaAutoOvertake:
 
   def mid_pulse_veto_reason(self, cs, gate, sm, now_ns: int, sm_now_ns: int, prefer_log_time: bool,
                             direction: int, traffic_control=None, route_decision=None) -> OvertakeReason:
-    """Recheck traffic-control, shouldStop, route-lane, and stopped/turn-slow lead vetoes before each active 0x249 frame."""
+    """Recheck hard CH, traffic-control, shouldStop, route-lane and stopped/turn-slow lead vetoes mid-pulse."""
+    if gate is not None and overtake_side_blocks(gate, "Left" if direction == LEFT else "Right"):
+      return OvertakeReason.LANE_BLOCKED
     v_ego = cs.vEgo if math.isfinite(cs.vEgo) else 0.0
     if self._traffic_control_blocked(traffic_control, v_ego, now_ns):
       return OvertakeReason.TRAFFIC_CONTROL
@@ -311,11 +313,9 @@ class TeslaAutoOvertake:
     reasons = []
     candidates = []
     route_blocked = False
-    for direction, exists, usage, fork, blindspot, clear, side_dx in (
-        (LEFT, gate.leftLaneExists, gate.leftLineUsage, gate.leftFork, cs.leftBlindspot, gate.blindSpotClearLeft,
-         gate.leftLaneTargetDx),
-        (RIGHT, gate.rightLaneExists, gate.rightLineUsage, gate.rightFork, cs.rightBlindspot, gate.blindSpotClearRight,
-         gate.rightLaneTargetDx)):
+    for direction, side, exists, usage, fork, blindspot, side_dx in (
+        (LEFT, "Left", gate.leftLaneExists, gate.leftLineUsage, gate.leftFork, cs.leftBlindspot, gate.leftLaneTargetDx),
+        (RIGHT, "Right", gate.rightLaneExists, gate.rightLineUsage, gate.rightFork, cs.rightBlindspot, gate.rightLaneTargetDx)):
       if route_lane_allowed is not None and not route_lane_allowed(direction):
         continue
       if not exists or usage not in LINE_USABLE or fork == FORK_SELECTED:
@@ -323,8 +323,7 @@ class TeslaAutoOvertake:
       if direction == route_forbidden_dir:
         route_blocked = True  # an existing passing lane the navigation route needs us to stay away from
         continue
-      side = "Left" if direction == LEFT else "Right"
-      if blindspot or not clear or overtake_line_blocked(gate, side) or not ch_available(direction, now_ns):
+      if overtake_side_blocks(gate, side, blindspot=blindspot) or not ch_available(direction, now_ns):
         reasons.append(OvertakeReason.LANE_BLOCKED)
         continue
       speeds = side_vrels.get(direction) if side_dx > 0.0 else None

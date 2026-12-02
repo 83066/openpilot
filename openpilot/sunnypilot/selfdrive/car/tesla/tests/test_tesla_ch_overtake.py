@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from openpilot.cereal import messaging
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import TeslaChLaneGate
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import TeslaChLaneGate, overtake_side_blocks
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import CH, auto_frame, intent_frame, lane_frame, make_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import PULSE_NS, create_stalk_frame
@@ -46,7 +46,7 @@ def good_gate(**kw):
   gate = {"chEnabled": True, "ordinaryRoad": True, "carLogMux4Fresh": True, "leadTargetDx": 40.0, "leadTargetVxRel": -5.0, "leadTargetVxRelValid": True,
               "lanesFresh": True, "virtualLaneViewRange": 60, "leftLaneExists": True, "rightLaneExists": True, "leftFork": 0, "rightFork": 0,
               "leftLaneTargetDx": 0.0, "rightLaneTargetDx": 0.0, "laneStatusFresh": True, "laneStatus": 10, "requestStatus": 0,
-              "autoLaneStatusFresh": False, "autoLaneStatus": 0, "leftLineUsage": 2, "rightLineUsage": 2,
+              "autoLaneStatusFresh": True, "autoLaneStatus": 0, "leftLineUsage": 2, "rightLineUsage": 2,
               "blindSpotClearLeft": True, "blindSpotClearRight": True}
   return SimpleNamespace(**{**gate, **kw})
 
@@ -343,6 +343,26 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual(_zones(10.0), (150.0, 300.0))
     self.assertEqual(_zones(40.0), (300.0, 300.0))
 
+  def test_overtake_side_block_diagnostics(self):
+    gate = good_gate(laneStatus=3, autoLaneStatus=1, virtualLaneViewRange=22, rightLaneExists=False)
+    self.assertEqual(overtake_side_blocks(gate, "Left"), ("no_lanes",))
+    self.assertEqual(self.run_for(4.0, gate=gate, cs=car_state(vEgo=17.0)), [])
+    self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.LANE_BLOCKED))
+
+    for fields, side, expected in (
+      ({"laneStatus": 16}, "Right", ("solid_line",)),
+      ({"requestStatus": 11}, "Left", ("solid_line",)),
+      ({"requestStatus": 16}, "Right", ("solid_line",)),
+      ({"autoLaneStatus": 21}, "Left", ("solid_line",)),
+      ({"autoLaneStatus": 26}, "Right", ()),
+      ({"autoLaneStatus": 27}, "Right", ("solid_line",)),
+      ({"autoLaneStatusFresh": False}, "Left", ("blindspot_stale",)),
+      ({"blindSpotClearRight": False, "blindSpotWarnRight": True}, "Right", ("blindspot_occupied",)),
+      ({"blindSpotClearLeft": False}, "Left", ("blindspot_unconfirmed",)),
+    ):
+      with self.subTest(fields=fields, side=side):
+        self.assertEqual(overtake_side_blocks(good_gate(disabledChecksMask=1, **fields), side), expected)
+
   def test_side_specific_vetoes_fall_back_right(self):
     for name, kwargs in {"0x399 left lane type": {"gate": good_gate(autoLaneStatusFresh=True, autoLaneStatus=26)},
                          "0x247 left line": {"gate": good_gate(laneStatusFresh=True, requestStatus=11)},
@@ -387,7 +407,7 @@ class TestRawBlindSpotClear(TestCase):
     self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(0, 0))), cs_levels=(2, 0)), (False, True))
     self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(0, 0))), cs_levels=(0, 0)), (True, True))
     self.assertEqual(self.snapshot(cs_levels=(0, 0)), (False, False))  # CarState 0 alone may be SNA: never clear
-    self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(0, 0))), now=BASE + 800 * MS), (False, False))  # stale
+    self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(0, 0))), now=BASE + 1_001 * MS), (False, False))  # stale
 
 
 class TestOvertakePulse(TestCase):
@@ -400,13 +420,14 @@ class TestOvertakePulse(TestCase):
     self.cs = car_state()
     self.counter = 0
 
-  def tick(self, t, *extra, mux4=True, blindspot=(0, 0)):
+  def tick(self, t, *extra, mux4=True, blindspot=(0, 0), auto=True):
     """blindspot: raw 0x399 (left, right) levels; None leaves the noise bits, raw 3 (SNA)."""
     self.counter += 1
     self.adapter.turn_signals.sm.logMonoTime['modelDataV2SP'] = t  # modelDataV2SP and modelV2 stay fresh
     self.adapter.turn_signals.sm.logMonoTime['modelV2'] = t
     # Matched ordinary road, map class 2, Tesla additive checksum.
-    frames = [(0x238, bytes.fromhex("100000100000005a"), CH), lanes_frame(), lane_frame(10), auto_frame(8, blindspot=blindspot),
+    frames = [(0x238, bytes.fromhex("100000100000005a"), CH), lanes_frame(), lane_frame(10),
+              *([auto_frame(8, blindspot=blindspot)] if auto else []),
               (0x249, stock(self.counter & 15), 1), (0x311, warning(), 0), *extra]
     if mux4:
       frames.append(mux4_frame(40.0, vx=-5.0))
@@ -473,6 +494,30 @@ class TestOvertakePulse(TestCase):
   def test_no_raw_blind_spot_reading_never_pulses(self):
     self.assertEqual(self.drive(4.0, blindspot=None), [])  # CarState reads raw SNA as no blind spot; overtake must not
     self.assertEqual(self.adapter.turn_signals.auto_overtake.reason, R.LANE_BLOCKED)
+
+  def test_ble_gap_during_right_overtake_pulse(self):
+    pulse_start = BASE + OVERTAKE_CONFIRM_NS
+    first = pulse_start - 694 * MS
+    right_only = lanes_frame(left=False)
+    for next_sample in (True, False):
+      with self.subTest(next_sample=next_sample):
+        self.setUp()
+        self.adapter.observe_can([(first, [auto_frame(8, counter=12, blindspot=(0, 0))])])
+        sends = [t for t in range(BASE, pulse_start + 1, STEP) if self.tick(t, right_only, auto=False)]
+        self.assertEqual(sends, [pulse_start])
+        self.assertEqual(self.adapter.turn_signals.auto_overtake.direction, RIGHT)
+        self.assertEqual(self.tick(pulse_start + 57 * MS, right_only, auto=False), [2])
+        if next_sample:
+          self.assertEqual(self.tick(first + 978 * MS, right_only, auto_frame(8, counter=14, blindspot=(0, 0)), auto=False), [2])
+          self.assertEqual(self.tick(first + 978 * MS + STEP, right_only, auto=False), [2])
+        else:
+          self.assertEqual(self.tick(first + 1_001 * MS, right_only, auto=False), [])
+          self.assertEqual(self.adapter.turn_signals.auto_overtake.reason, R.LANE_BLOCKED)
+
+  def test_solid_line_aborts_pulse_even_with_permission_check_off(self):
+    self.adapter.lane_gate.checks["TeslaLanePermissionCheck"] = False
+    t0 = self.start_pulse()
+    self.assert_aborted(t0, lane_frame(16))
 
   def assert_aborted(self, start, *extra):
     """0 frames at +50 / +100 ms and the HUD no longer shows the overtake."""

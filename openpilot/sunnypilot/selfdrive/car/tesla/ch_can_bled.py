@@ -83,7 +83,7 @@ def ble_message(device: str, frame: dict | None, received_ns: int):
 
 
 def relay(packets, publish, clock: ReceiveClock | None = None) -> None:
-  """publish(frame | None, received_ns) for each relayed CH frame; None marks BOOT / BUS_OFF."""
+  """publish(frame | None, received_ns) for each relayed CH frame; None marks a link reset."""
   clock = ReceiveClock() if clock is None else clock
   for packet in packets:
     try:
@@ -96,7 +96,13 @@ def relay(packets, publish, clock: ReceiveClock | None = None) -> None:
       clock.reset()
       publish(None, 0)
       continue
-    received_ns = clock.stamp(frame["source_ms"], boottime_ns())
+    try:
+      received_ns = clock.stamp(frame["source_ms"], boottime_ns())
+    except ValueError:
+      # A regressed record may be delayed data. Re-anchor on the next record, not this one.
+      clock.reset()
+      publish(None, 0)
+      continue
     if frame["flags"] == 0 and frame["id"] in CH_ADDRESSES:
       publish(frame, received_ns)
 

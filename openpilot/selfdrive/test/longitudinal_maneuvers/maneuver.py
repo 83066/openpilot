@@ -1,4 +1,6 @@
 import numpy as np
+from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.test.longitudinal_maneuvers.plant import Plant
 
 
@@ -13,6 +15,9 @@ class Maneuver:
     self.speed_lead_values = kwargs.get("speed_lead_values", [0.0 for i in range(len(self.breakpoints))])
     self.prob_lead_values = kwargs.get("prob_lead_values", [1.0 for i in range(len(self.breakpoints))])
     self.cruise_values = kwargs.get("cruise_values", [50.0 for i in range(len(self.breakpoints))])
+    # the model's predicted lead speed; defaults to the true lead speed (a perfect model)
+    self.model_speed_lead_values = kwargs.get("model_speed_lead_values", None)
+    self.model_breakpoints = kwargs.get("model_breakpoints", self.breakpoints)
 
     self.only_lead2 = kwargs.get("only_lead2", False)
     self.only_radar = kwargs.get("only_radar", False)
@@ -41,9 +46,9 @@ class Maneuver:
     not_starting_t = 0.0
     while plant.current_time < self.duration:
       speed_lead = np.interp(plant.current_time, self.breakpoints, self.speed_lead_values)
-      prob_lead = np.interp(plant.current_time, self.breakpoints, self.prob_lead_values)
+      prob_lead = 0.0 if self.only_radar else np.interp(plant.current_time, self.breakpoints, self.prob_lead_values)
       cruise = np.interp(plant.current_time, self.breakpoints, self.cruise_values)
-      log = plant.step(speed_lead, prob_lead, cruise)
+      log = plant.step(speed_lead, prob_lead, cruise, *self.model_lead(plant.current_time))
 
       d_rel = log['distance_lead'] - log['distance'] if self.lead_relevancy else 200.
       v_rel = speed_lead - log['speed'] if self.lead_relevancy else 0.
@@ -77,3 +82,14 @@ class Maneuver:
 
     print("maneuver end", valid)
     return valid, np.array(logs)
+
+  def model_lead(self, t):
+    """Predicted lead speed and backward-difference accel at ModelConstants.LEAD_T_IDXS from time t."""
+    if self.model_speed_lead_values is None:
+      breakpoints, values = self.breakpoints, self.speed_lead_values
+    else:
+      breakpoints, values = self.model_breakpoints, self.model_speed_lead_values
+    future_t = t + np.array(ModelConstants.LEAD_T_IDXS)
+    v = np.interp(future_t, breakpoints, values)
+    a = (v - np.interp(future_t - DT_MDL, breakpoints, values)) / DT_MDL
+    return v, a

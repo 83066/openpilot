@@ -8,7 +8,13 @@ from openpilot.common.realtime import Ratekeeper, DT_MDL
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
-from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
+from openpilot.selfdrive.controls.radard import KalmanParams, RADAR_TO_CAMERA, Track
+
+
+class SimSubMaster(dict):
+  """The planner indexes sm[...] and SCC calls sm.all_checks(); every simulated service is valid."""
+  def all_checks(self, service_list=None):
+    return True
 
 
 class Plant:
@@ -26,7 +32,7 @@ class Plant:
       Plant.plan = messaging.sub_sock('longitudinalPlan')
       Plant.messaging_initialized = True
 
-    self.v_lead_prev = 0.0
+    self.track = None
 
     self.distance = 0.
     self.speed = speed
@@ -58,7 +64,8 @@ class Plant:
   def current_time(self):
     return float(self.rk.frame) / self.rate
 
-  def step(self, v_lead=0.0, prob_lead=1.0, v_cruise=50.):
+  def step(self, v_lead=0.0, prob_lead=1.0, v_cruise=50., model_lead_v=None, model_lead_a=None):
+    """model_lead_v / model_lead_a: the model's predicted lead speed and accel at ModelConstants.LEAD_T_IDXS."""
     # ******** publish a fake model going straight and fake calibration ********
     # note that this is worst case for MPC, since model will delay long mpc by one time step
     radar = messaging.new_message('radarState')
@@ -70,8 +77,6 @@ class Plant:
     live_map_data_sp = messaging.new_message('liveMapDataSP')
     gps_data = messaging.new_message('gpsLocation')
     car_control = messaging.new_message('carControl')
-    a_lead = (v_lead - self.v_lead_prev)/self.ts
-    self.v_lead_prev = v_lead
 
     if self.lead_relevancy:
       d_rel = np.maximum(0., self.distance_lead - self.distance)
@@ -88,21 +93,27 @@ class Plant:
       prob_lead = 0.0
       status = False
 
-    lead = log.RadarState.LeadData.new_message()
-    lead.dRel = float(d_rel)
-    lead.yRel = 0.0
-    lead.vRel = float(v_rel)
-    lead.vLead = float(v_lead)
-    lead.vLeadK = float(v_lead)
-    lead.aLeadK = float(a_lead)
-    # TODO use real radard logic for this
-    lead.aLeadTau = float(_LEAD_ACCEL_TAU)
-    lead.present = status
-    lead.modelProb = float(prob_lead)
-    lead.radar = True
+    # radard's lead Kalman filter estimates aLeadK and aLeadTau
+    if self.track is None:
+      self.track = Track(0, float(v_lead), KalmanParams(DT_MDL))
+    self.track.update(float(d_rel), 0.0, float(v_rel), float(v_lead))
+    lead = log.RadarState.LeadData(**(self.track.get_RadarState(float(prob_lead)) | {'present': status}))
     if not self.only_lead2:
       radar.radarState.leadOne = lead
     radar.radarState.leadTwo = lead
+
+    # model lead prediction, relative to the camera; a perfect model unless the maneuver says otherwise
+    lead_t = np.array(ModelConstants.LEAD_T_IDXS)
+    future_v = np.full_like(lead_t, v_lead) if model_lead_v is None else np.asarray(model_lead_v, dtype=float)
+    future_a = np.zeros_like(lead_t) if model_lead_a is None else np.asarray(model_lead_a, dtype=float)
+    future_x = d_rel + RADAR_TO_CAMERA + np.r_[0., np.cumsum(np.diff(lead_t) * (future_v[1:] + future_v[:-1]) / 2.)]
+    for j, model_lead in enumerate(model.modelV2.init('leadsV3', len(ModelConstants.LEAD_T_OFFSETS))):
+      model_lead.prob = 0.0 if self.only_lead2 and j != 1 else float(prob_lead)
+      model_lead.probTime = ModelConstants.LEAD_T_OFFSETS[j]
+      model_lead.t = ModelConstants.LEAD_T_IDXS
+      model_lead.x = future_x.tolist()
+      model_lead.v = future_v.tolist()
+      model_lead.a = future_a.tolist()
 
     # Simulate model predicting slightly faster speed
     # this is to ensure lead policy is effective when model
@@ -127,7 +138,7 @@ class Plant:
     car_state.carState.vCruise = float(v_cruise * 3.6)
 
     # ******** get controlsState messages for plotting ***
-    sm = {'radarState': radar.radarState,
+    sm = SimSubMaster({'radarState': radar.radarState,
           'carState': car_state.carState,
           'carControl': car_control.carControl,
           'controlsState': control.controlsState,
@@ -135,7 +146,7 @@ class Plant:
           'modelV2': model.modelV2,
           'carStateSP': car_state_sp.carStateSP,
           'liveMapDataSP': live_map_data_sp.liveMapDataSP,
-          'gpsLocation': gps_data.gpsLocation}
+          'gpsLocation': gps_data.gpsLocation})
     self.planner.update(sm)
     self.acceleration = self.planner.output_a_target
     if self.planner.output_should_stop:

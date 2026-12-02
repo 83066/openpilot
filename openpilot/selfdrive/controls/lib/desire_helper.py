@@ -12,7 +12,7 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 1.0
-# Point of no return: past this much laneChangeStarting the obstacle recheck and the CH phone-model veto stop aborting
+# Point of no return: past this much laneChangeStarting the obstacle recheck stops aborting
 # the active side, so the car finishes the lane change instead of reversing mid-straddle.
 LANE_CHANGE_RECHECK_TIME_MAX = LANE_CHANGE_START_TIME
 
@@ -62,8 +62,7 @@ class DesireHelper:
 
   @property
   def in_abortable_lane_change(self) -> bool:
-    """laneChangeStarting with mid-maneuver recheck enabled and before the point of no return. modeld reads it before
-    update(), which evaluates it before advancing lane_change_timer, so both agree on the cutoff frame."""
+    """laneChangeStarting with mid-maneuver recheck enabled and before the point of no return."""
     return (self.lane_change_state == LaneChangeState.laneChangeStarting and
             self.alc.lane_change_recheck and
             self.lane_change_timer < LANE_CHANGE_RECHECK_TIME_MAX)

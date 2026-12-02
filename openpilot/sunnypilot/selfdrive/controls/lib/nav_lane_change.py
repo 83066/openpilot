@@ -24,16 +24,6 @@ def intent_probs(output):
                for blinker, desires in ((Meta.LEFT_BLINKER, LEFT_DESIRES), (Meta.RIGHT_BLINKER, RIGHT_DESIRES)))
 
 
-def category_probs(output):
-  """(left, right) candidate probabilities per desire category: 'lane_change' (laneChange* 3/4) and 'keep' (keep* 5/6)
-  read that class of desire_state and of the first two desire_pred rows; 'all' is intent_probs."""
-  state, pred = output['desire_state'][0], output['desire_pred'][0][:2]
-  probs = {kind: tuple([state[cls], *pred[:, cls]] for cls in classes)
-           for kind, classes in (('lane_change', (3, 4)), ('keep', (5, 6)))}
-  probs['all'] = intent_probs(output)
-  return probs
-
-
 class Decider:
   def __init__(self):
     self.direction = 0

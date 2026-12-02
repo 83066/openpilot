@@ -230,8 +230,7 @@ def select_frame(small_output: dict[str, np.ndarray], *, latch, enabled: bool, r
                  timestamp_eof: int, deadline_after_eof_ms: float, warmup_frames: int,
                  current_time_ns: Callable[[], int],
                  blender: SourceBlender, action_for: Callable, action_t: tuple[float, float],
-                 parse_outputs: Callable[[np.ndarray], dict[str, np.ndarray]] = parse_big_outputs,
-                 reject_big: Callable[[dict[str, np.ndarray]], bool] | None = None) -> FrameSelection:
+                 parse_outputs: Callable[[np.ndarray], dict[str, np.ndarray]] = parse_big_outputs) -> FrameSelection:
   """Choose, blend, and derive this frame's action through one host-testable seam.
 
   ``latch`` and ``action_for`` are the runtime adapters; the policy needs no
@@ -256,10 +255,6 @@ def select_frame(small_output: dict[str, np.ndarray], *, latch, enabled: bool, r
     latch.clear_navigation(timestamp_eof)
 
   big_output = parse_outputs(raw) if raw is not None else None
-  if big_output is not None and reject_big is not None and reject_big(big_output):
-    big_output = None
-    source = 'off'
-    latch.clear_navigation(timestamp_eof)
   model_output = blender.step(small_output, big_output)
   big_leg = big_output if big_output is not None else blender.big_last
   action = action_for(big_leg, *action_t) if big_leg is not None and blender.w >= 1.0 else action_for(small_output, *action_t)

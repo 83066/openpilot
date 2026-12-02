@@ -3,7 +3,6 @@ import inspect
 # 跑法：pytest openpilot/selfdrive/modeld/tests/test_big_model.py
 import threading
 import time
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -410,6 +409,7 @@ def test_modeld_c3_wiring_source():
   assert "deadline_after_eof_ms=BIG_REPLY_DEADLINE_MS" in src
   assert "select_frame(" in src
   assert "BigReplyLatch(lambda: SubMaster([\"bigModelReply\"]), warmup_replies=BIG_WARMUP_FRAMES)" in src
+  assert "reject_big" not in src and "ChBigGate" not in src
   assert "frame_delay = frame_delay_estimator.value / 1e3 if phone_enabled else DT_MDL" in src
   assert "inputs['action_t'] = np.array(action_t, dtype=np.float32)" in src
   assert "action_t=action_t" in src
@@ -469,133 +469,6 @@ def _ch_state(lane=10, request=0, auto=0):
   return state
 
 
-class _ChFrames:
-  """modeld's per-frame CH wiring around the real BigReplyLatch -> select_frame -> SourceBlender -> Blendful."""
-
-  def __init__(self, monkeypatch):
-    from openpilot.sunnypilot.modeld_v2.blendful import Blendful
-    from openpilot.sunnypilot.modeld_v2.ch_big_gate import ChBigGate
-    monkeypatch.setattr(threading.Thread, 'start', lambda self: None)
-    self.latch = BigReplyLatch(_FakeSM)
-    self.blender = SourceBlender(fade_frames=1)
-    self.ch_gate = ChBigGate()
-    self.blendful = Blendful()
-    self.blendful_active = []
-    update = self.blendful.update
-
-    def recording_update(output, v_ego, active, k, **kw):
-      self.blendful_active.append(active)
-      return update(output, v_ego, active, k, **kw)
-    self.blendful.update = recording_update
-    self.small = parse_big_outputs(_big_raw())
-    self.t_eof = nanos_since_boot() - 5_000_000_000
-
-  def step(self, state, raw=None, flags=12, blinkers=(False, False), classify=True, sides=None):
-    """sides: ch_blocked_sides(...) output ((left, right), gate) as modeld wires it; None derives it from laneChange*Allowed."""
-    self.t_eof += 50_000_000
-    if raw is not None:
-      # parse_big_outputs normalizes in place; BigReplyLatch builds a fresh array per reply, so copy shared cases
-      self.latch._on_reply(self.t_eof, raw.copy(), self.t_eof + 12_000_000, flags=flags)
-    if sides is None:
-      sides = ((not state.laneChangeLeftAllowed, not state.laneChangeRightAllowed), state.teslaLaneGate if classify else None)
-    blocked, classify_gate = sides
-    reject = self.ch_gate.frame(blocked, blinkers, lambda: bool(self.latch.navigation_flags(self.t_eof) & 8), classify_gate)
-
-    def blendful_for(output):
-      return (partial(self.blendful.update, output, 20., not self.ch_gate.nav_active, enabled=True, obstacle_avoid=False)
-              if (self.blender.w >= .5) != (output is self.small) else None)
-
-    def action_for(output, lat_t, long_t):
-      fn = blendful_for(output)
-      return SimpleNamespace(desiredCurvature=fn(0.) if fn else 0., desiredAcceleration=0., shouldStop=False)
-
-    self.blendful_active.clear()
-    frame = select_frame(self.small, latch=self.latch, enabled=True, run_count=10, timestamp_eof=self.t_eof,
-                         deadline_after_eof_ms=70., warmup_frames=4, current_time_ns=nanos_since_boot,
-                         blender=self.blender, action_for=action_for, action_t=(0., 0.), reject_big=reject)
-    assert len(self.blendful_active) == 1  # Blendful is stateful: exactly one update per frame
-    return frame.source, self.blendful_active[0]
-
-
-def test_ch_big_gate_rejects_by_block_category(monkeypatch):
-  # Right side blocked by each CH category; probabilities: lane change 4, keep 6, turn 2, meta right blinker.
-  obstacle, solid, no_lane, slow = _ch_state(lane=30), _ch_state(auto=27), _ch_state(lane=8), _ch_state(request=21)
-  from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import lane_change_block_category
-  assert [lane_change_block_category(s.teslaLaneGate, "Right") for s in (obstacle, solid, no_lane, slow)] == \
-         ["obstacle", "solid_line", "no_lane", "slow_target"]
-  assert all(s.laneChangeLeftAllowed and not s.laneChangeRightAllowed for s in (obstacle, solid, no_lane, slow))
-  lane_change, keep, turn, blinker = _big_raw({4: .9}), _big_raw({6: .9}), _big_raw({2: .9}), _big_raw(blinker=834)
-  cases = (  # (state, raw, nav flags, right blinker, rejected)
-    (obstacle, lane_change, 12, False, True), (obstacle, keep, 12, False, True), (obstacle, turn, 12, False, True),
-    (obstacle, blinker, 12, False, True), (obstacle, _big_raw(), 0, True, True),
-    (obstacle, lane_change, 0, False, False), (solid, lane_change, 12, False, True), (solid, keep, 12, False, True),
-    (solid, turn, 12, False, False), (solid, blinker, 12, False, False), (solid, _big_raw(), 12, True, False),
-    (solid, lane_change, 0, False, False), (no_lane, lane_change, 12, False, True), (no_lane, keep, 12, False, False),
-    (no_lane, turn, 12, False, False), (no_lane, blinker, 12, False, False), (no_lane, _big_raw(), 12, True, False),
-    (no_lane, lane_change, 0, True, False), (slow, lane_change, 12, False, True), (slow, keep, 12, False, False),
-    (slow, turn, 12, True, False),
-  )
-  for state, raw, flags, right_blinker, rejected in cases:
-    frames = _ChFrames(monkeypatch)
-    source, _ = frames.step(state, raw, flags, (False, right_blinker))
-    assert source == ('off' if rejected else 'big'), (state.teslaLaneGate.laneStatus, state.teslaLaneGate.autoLaneStatus,
-                                                      state.teslaLaneGate.requestStatus, flags, right_blinker)
-  # The unblocked left side never rejects, whatever the model wants there.
-  frames = _ChFrames(monkeypatch)
-  assert frames.step(no_lane, _big_raw({3: .9}), 12, (True, False))[0] == 'big'
-
-
-def test_ch_big_gate_turn_band_and_lane_change_veto_is_unchanged(monkeypatch):
-  # Unclassified (turn band / lane change in progress): any blocked-side intent or same-side blinker rejects at > 0.6.
-  state = _ch_state(lane=8)
-  for raw, flags, blinkers, rejected in ((_big_raw({2: .9}), 12, (False, False), True), (_big_raw(), 0, (False, True), True),
-                                         (_big_raw({6: .9}), 12, (False, False), True), (_big_raw({4: .4}), 12, (False, False), False),
-                                         (_big_raw({2: .9}), 0, (False, False), False)):
-    frames = _ChFrames(monkeypatch)
-    assert frames.step(state, raw, flags, blinkers, classify=False)[0] == ('off' if rejected else 'big')
-
-
-def test_ch_big_gate_hysteresis_and_resets(monkeypatch):
-  no_lanes, clear = _ch_state(lane=3), _ch_state(lane=10)
-  assert not (no_lanes.laneChangeLeftAllowed or no_lanes.laneChangeRightAllowed)
-  frames = _ChFrames(monkeypatch)
-  sources = [frames.step(no_lanes, _big_raw({4: p}))[0] for p in (.5, .7, .5, .41, .39, .5)]
-  assert sources == ['big', 'off', 'off', 'off', 'big', 'big']  # enter above 0.6, release only below 0.4
-
-  def latched(frames):
-    assert frames.step(no_lanes, _big_raw({4: .7}))[0] == 'off'
-
-  for reset in ("unblocked", "nav_inactive", "no_reply"):
-    frames = _ChFrames(monkeypatch)
-    latched(frames)
-    if reset == "unblocked":
-      assert frames.step(clear, _big_raw({4: .5}))[0] == 'big'
-    elif reset == "nav_inactive":
-      assert frames.step(no_lanes, _big_raw({4: .5}), flags=0)[0] == 'big'
-    else:
-      assert frames.step(no_lanes)[0] == 'timeout'  # no big output to evaluate
-    assert frames.step(no_lanes, _big_raw({4: .5}))[0] == 'big', reset  # the latch was reset
-
-
-def test_ch_big_gate_keeps_blendful_yielded_on_rejected_navigation_frames(monkeypatch):
-  # Junction approach with phone navigation active: a CH-rejected big frame must not turn Blendful back on.
-  no_lanes = _ch_state(lane=3)
-  frames = _ChFrames(monkeypatch)
-  assert frames.step(no_lanes, _big_raw({2: .9})) == ('big', False)  # turn intent under NO_LANES: accepted, yielded
-  assert frames.step(no_lanes, _big_raw({4: .9})) == ('off', False)  # rejected: nav is still active, still yielded
-  assert frames.latch.navigation_flags(frames.t_eof) == 0  # the rejection cleared the latch's flags
-  assert frames.step(no_lanes, _big_raw({2: .9}), flags=0) == ('big', True)  # navigation over: Blendful may center
-  assert frames.step(no_lanes) == ('timeout', True)
-
-
-def test_modeld_ch_big_gate_wiring_source():
-  from pathlib import Path
-  src = (Path(__file__).parents[1] / "modeld.py").read_text()
-  assert "reject_big=ch_gate.frame(" in src
-  assert "blendful_active and not ch_gate.nav_active" in src
-  assert "latch.navigation_flags(meta_main.timestamp_eof) & 8) if latch is not None else False" in src
-
-
 def _started_lane_change(right=True):
   from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
   from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
@@ -614,93 +487,34 @@ def _started_lane_change(right=True):
   raise AssertionError("lane change never started")
 
 
-def _modeld_lane_change_frame(frames, dh, cs, state, raw, flags=0):
-  """One modeld frame: CH sides from DH state BEFORE update_desire_helper, the phone big-model gate, then DH.update."""
-  from openpilot.sunnypilot.modeld_v2.ch_big_gate import ch_blocked_sides
-  sides = ch_blocked_sides(True, state, dh, cs.vEgo, dh.desire)
-  source, _ = frames.step(state, raw, flags, (cs.leftBlinker, cs.rightBlinker), sides=sides)
-  dh.update(cs, True, 1., lane_change_speed_min=0., left_obstacle=state.laneChangeLeftObstacle,
-            right_obstacle=state.laneChangeRightObstacle)
-  return sides, source
-
-
-def test_ch_big_gate_lane_change_point_of_no_return_matches_desire_helper(monkeypatch):
-  """modeld + DesireHelper + ChBigGate agree on the exact cutoff frame: before it a same-side obstacle rejects the phone
-  model and aborts the lane change on the same frame; from it on neither happens."""
-  from openpilot.common.realtime import DT_MDL
-  from openpilot.selfdrive.controls.lib.desire_helper import LANE_CHANGE_RECHECK_TIME_MAX
-  right_obstacle = _ch_state(lane=30)
-  assert right_obstacle.laneChangeRightObstacle and not right_obstacle.laneChangeLeftObstacle
-  outcomes = []
-  for clean in range(int(LANE_CHANGE_RECHECK_TIME_MAX / DT_MDL) + 5):
-    dh, cs = _started_lane_change()
-    frames = _ChFrames(monkeypatch)
-    for _ in range(clean):  # clear frames: phone model drives
-      assert _modeld_lane_change_frame(frames, dh, cs, _ch_state(), _big_raw())[1] == 'big'
-    abortable = dh.in_abortable_lane_change
-    sides, source = _modeld_lane_change_frame(frames, dh, cs, right_obstacle, _big_raw())
-    aborted = dh.lane_change_state == log.LaneChangeState.preLaneChange
-    assert sides[1] is None  # a lane change in progress keeps the strict (unclassified) veto
-    assert (source == 'off') == aborted == abortable, (clean, source, dh.lane_change_state)
-    outcomes.append(abortable)
-    if not abortable:
-      # Committed: the obstacle persists, the phone model keeps driving the active side and the lane change continues.
-      for _ in range(10):
-        sides, source = _modeld_lane_change_frame(frames, dh, cs, right_obstacle, _big_raw())
-        assert sides[0] == (False, False) and source == 'big'
-        assert dh.lane_change_state == log.LaneChangeState.laneChangeStarting
-  assert True in outcomes and False in outcomes
-  assert outcomes == sorted(outcomes, reverse=True)  # one cutoff: abortable frames, then committed frames
-
-
-def test_ch_blocked_sides_past_cutoff_guards_opposite_side_and_never_uses_permission(monkeypatch):
-  from openpilot.common.realtime import DT_MDL
-  from openpilot.selfdrive.controls.lib.desire_helper import LANE_CHANGE_RECHECK_TIME_MAX
-  from openpilot.sunnypilot.modeld_v2.ch_big_gate import ch_blocked_sides
-  left_obstacle, both_obstacle, slow_right, solid = _ch_state(lane=29), _ch_state(lane=14), _ch_state(request=21), _ch_state(auto=27)
-  assert not (slow_right.laneChangeRightAllowed or slow_right.laneChangeRightObstacle)
-  for right in (True, False):
-    dh, cs = _started_lane_change(right)
-    assert dh.in_abortable_lane_change
-    # Before the cutoff every physical obstacle side is guarded; permission-only blocks never are mid-lane-change.
-    assert ch_blocked_sides(True, both_obstacle, dh, cs.vEgo, dh.desire) == ((True, True), None)
-    assert ch_blocked_sides(True, slow_right, dh, cs.vEgo, dh.desire) == ((False, False), None)
-    assert ch_blocked_sides(True, solid, dh, cs.vEgo, dh.desire) == ((False, False), None)
-    assert ch_blocked_sides(False, both_obstacle, dh, cs.vEgo, dh.desire) == ((False, False), None)
+@pytest.mark.parametrize("right", (False, True))
+@pytest.mark.parametrize("recheck", (False, True))
+@pytest.mark.parametrize("committed", (False, True))
+def test_ch_obstacle_only_affects_lane_change_state(monkeypatch, right, recheck, committed):
+  monkeypatch.setattr(threading.Thread, "start", lambda self: None)
+  dh, cs = _started_lane_change(right)
+  if committed:
     while dh.in_abortable_lane_change:
       dh.update(cs, True, 1., lane_change_speed_min=0.)
-    assert dh.lane_change_state == log.LaneChangeState.laneChangeStarting
-    assert dh.lane_change_timer >= LANE_CHANGE_RECHECK_TIME_MAX - DT_MDL
-    # Committed: only the active side is released; the opposite side stays guarded, and no laneChange*Allowed fallback.
-    assert ch_blocked_sides(True, both_obstacle, dh, cs.vEgo, dh.desire) == (((False, True) if not right else (True, False)), None)
-    assert ch_blocked_sides(True, slow_right, dh, cs.vEgo, dh.desire) == ((False, False), None)
-    assert ch_blocked_sides(True, solid, dh, cs.vEgo, dh.desire) == ((False, False), None)
-  # Committed right lane change: a left obstacle still rejects a phone frame that wants to go left (nav intent > 0.6).
-  dh, cs = _started_lane_change(True)
-  while dh.in_abortable_lane_change:
-    dh.update(cs, True, 1., lane_change_speed_min=0.)
-  frames = _ChFrames(monkeypatch)
-  sides = ch_blocked_sides(True, left_obstacle, dh, cs.vEgo, dh.desire)
-  assert sides == ((True, False), None)
-  assert frames.step(left_obstacle, _big_raw({3: .9}), 12, (False, True), sides=sides)[0] == 'off'
-  frames = _ChFrames(monkeypatch)
-  assert frames.step(left_obstacle, _big_raw(), 0, (False, True), sides=sides)[0] == 'big'
-  # Outside a lane change the classified laneChange*Allowed veto is unchanged.
-  from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
-  idle = DesireHelper()
-  idle.lane_turn_controller.enabled = False
-  sides = ch_blocked_sides(True, slow_right, idle, 15., log.Desire.none)
-  assert sides[0] == (False, True) and sides[1] is not None and sides[1].requestStatus == 21
+  dh.alc.lane_change_recheck = recheck
+  state = _ch_state(lane=30 if right else 29)
+  eof = nanos_since_boot()
+  latch = BigReplyLatch(_FakeSM)
+  raw = _big_raw({4 if right else 3: .95})
+  latch._on_reply(eof, raw.copy(), eof + 1_000_000, flags=12)
+  action = Mock(return_value=SimpleNamespace(desiredCurvature=.01, desiredAcceleration=-.4, shouldStop=False))
+  frame = select_frame(parse_big_outputs(_big_raw()), latch=latch, enabled=True, run_count=20,
+                       timestamp_eof=eof, deadline_after_eof_ms=60., warmup_frames=5, current_time_ns=nanos_since_boot,
+                       blender=SourceBlender(fade_frames=1), action_for=action, action_t=(.1, .2))
+  assert frame.source == 'big' and frame.model_output is frame.big_output
+  assert frame.desired_curvature == .01 and frame.desired_acceleration == -.4
+  assert latch.navigation_flags(eof) == 12
+  dh.update(cs, True, 1., lane_change_speed_min=0., left_obstacle=state.laneChangeLeftObstacle,
+            right_obstacle=state.laneChangeRightObstacle)
+  assert (dh.lane_change_state == log.LaneChangeState.preLaneChange) == (recheck and not committed)
 
 
-def test_modeld_uses_ch_blocked_sides_source():
-  from pathlib import Path
-  src = (Path(__file__).parents[1] / "modeld.py").read_text()
-  assert "ch_blocked_sides(sp_fresh, sp_state, DH, cs.vEgo, desire)" in src
-  assert "elif in_lane_change:" not in src
-
-
-def test_committed_lane_change_survives_turn_band_dip(monkeypatch):
+def test_committed_lane_change_survives_turn_band_dip():
   """Slowing into the junction-turn speed band after the 1.0 s cutoff must not reject the phone model or abort the lane change."""
   from openpilot.selfdrive.controls.lib.desire_helper import LANE_CHANGE_TIME_MAX
   right_obstacle = _ch_state(lane=30)
@@ -708,16 +522,13 @@ def test_committed_lane_change_survives_turn_band_dip(monkeypatch):
   dh, cs = _started_lane_change(right=True)
   dh.lane_turn_controller.enabled = True
   dh.lane_turn_controller.lane_turn_value = 8.5
-  frames = _ChFrames(monkeypatch)
   while dh.in_abortable_lane_change:
-    assert _modeld_lane_change_frame(frames, dh, cs, _ch_state(), _big_raw())[1] == 'big'
+    dh.update(cs, True, 1., lane_change_speed_min=0.)
   assert dh.in_committed_lane_change
   # Dip below the turn speed threshold with a fresh right obstacle: the committed lane change finishes without a turn or source swap.
   cs.vEgo = 5.0
   for _ in range(5):
-    sides, source = _modeld_lane_change_frame(frames, dh, cs, right_obstacle, _big_raw())
-    assert sides == ((False, False), None)
-    assert source == 'big'
+    dh.update(cs, True, 1., lane_change_speed_min=0., right_obstacle=True)
     assert dh.lane_change_state == log.LaneChangeState.laneChangeStarting
     assert dh.desire == log.Desire.laneChangeRight
   # Normal completion (prob drops below 0.02) still exits laneChangeStarting cleanly.
@@ -743,31 +554,5 @@ def test_committed_lane_change_survives_turn_band_dip(monkeypatch):
   dh.lane_turn_controller.lane_turn_value = 8.5
   assert dh.in_abortable_lane_change and not dh.in_committed_lane_change
   cs.vEgo = 5.0
-  sides, source = _modeld_lane_change_frame(frames, dh, cs, right_obstacle, _big_raw())
-  assert sides == ((False, True), None) and source == 'off'
+  dh.update(cs, True, 1., lane_change_speed_min=0., right_obstacle=True)
   assert dh.lane_change_state == log.LaneChangeState.off
-
-
-def test_recheck_off_disables_early_active_side_big_model_veto(monkeypatch):
-  """With LaneChangeRecheck off, an early same-side CH obstacle neither aborts DesireHelper nor vetoes the phone model."""
-  from openpilot.sunnypilot.modeld_v2.ch_big_gate import ch_blocked_sides
-  both_obstacle = _ch_state(lane=14)
-  for right in (True, False):
-    dh, cs = _started_lane_change(right=right)
-    dh.alc.lane_change_recheck = False
-    assert not dh.in_abortable_lane_change and not dh.in_committed_lane_change
-    # Active side is not vetoed; opposite side stays guarded.
-    assert ch_blocked_sides(True, both_obstacle, dh, cs.vEgo, dh.desire) == (((True, False) if right else (False, True)), None)
-    frames = _ChFrames(monkeypatch)
-    same_obstacle = _ch_state(lane=30 if right else 29)
-    sides, source = _modeld_lane_change_frame(frames, dh, cs, same_obstacle, _big_raw())
-    assert sides == ((False, False), None) and source == 'big'
-    assert dh.lane_change_state == log.LaneChangeState.laneChangeStarting
-    # With LaneChangeRecheck on, the same early obstacle aborts DesireHelper and vetoes the phone model on the same frame.
-    dh_on, cs_on = _started_lane_change(right=right)
-    dh_on.alc.lane_change_recheck = True
-    assert dh_on.in_abortable_lane_change
-    frames_on = _ChFrames(monkeypatch)
-    sides_on, source_on = _modeld_lane_change_frame(frames_on, dh_on, cs_on, same_obstacle, _big_raw())
-    assert sides_on[0][1 if right else 0] and source_on == 'off'
-    assert dh_on.lane_change_state == log.LaneChangeState.preLaneChange

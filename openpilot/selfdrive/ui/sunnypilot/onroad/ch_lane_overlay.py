@@ -41,6 +41,7 @@ OVERTAKE_REASON_LABELS = {2: tr_noop("Speed too low"), 3: tr_noop("No slow lead"
 SHADOW_STALE_NS, SHADOW_READ_NS = 2_000_000_000, 250_000_000
 NAV_FRESH_S = 2.0
 ROUTE_TITLES = {-1: tr_noop("Route: Move left"), 0: tr_noop("Route: Keep"), 1: tr_noop("Route: Move right")}
+LINK_ONLY_TITLE = tr_noop("Road lanes")  # lane_fusion_shadow "link lanes only": the strip without a junction lane guide
 ROUTE_REASON_LABELS = {"different link or lane count, or guide unavailable": tr_noop("Guide unavailable"),
                        "driver cancelled": tr_noop("Driver paused"), "geometry uncertain or crossing in progress": tr_noop("Lane uncertain"),
                        "insufficient lane evidence": tr_noop("Lane unknown"), "candidates disagree": tr_noop("Candidates disagree"),
@@ -109,12 +110,8 @@ def _nav(sm):
   return nav if sm.valid.get('navStateSP', False) and recv > 0 and time.monotonic() - recv <= NAV_FRESH_S else None
 
 
-def _route_state(shadow: dict, nav) -> dict:
-  lanes, goals = shadow["lanes"], shadow["goals"]
-  actions = shadow["actions"]
-  direction = actions[0] if len(actions) == 1 and actions[0] in (-1, 1) else 0
-  reason = ROUTE_REASON_LABELS.get(shadow["reason"])
-  source = ROUTE_SOURCE_LABELS.get(shadow["source"], shadow["source"])
+def _nav_badge(nav) -> dict:
+  """The road speed limit and upcoming turn from fresh navStateSP; each None when unknown."""
   limit_kph = turn = turn_m = None
   if nav is not None and nav.phoneLocationOk:
     kph = nav.roadAttributes.speedLimitKph
@@ -122,12 +119,28 @@ def _route_state(shadow: dict, nav) -> dict:
     distance = nav.navState.distanceToManeuverM
     if nav.hasNavState and nav.navState.maneuverType in TURN_LABELS and 0 < distance < 0xFFFFFFFF:
       turn, turn_m = TURN_LABELS[nav.navState.maneuverType], int(distance)
+  return {'limit_kph': limit_kph, 'turn': turn, 'turn_m': turn_m}
+
+
+def _route_state(shadow: dict, nav) -> dict:
+  lanes, goals = shadow["lanes"], shadow["goals"]
+  actions = shadow["actions"]
+  direction = actions[0] if len(actions) == 1 and actions[0] in (-1, 1) else 0
+  link_only = shadow["reason"] == "link lanes only"
+  reason = ROUTE_REASON_LABELS.get(shadow["reason"])
+  source = ROUTE_SOURCE_LABELS.get(shadow["source"], shadow["source"])
+  if link_only:
+    detail = f"{','.join(map(str, lanes)) or '?'} · {tr(source)}"
+  elif reason:
+    detail = tr(reason)
+  else:
+    detail = f"{','.join(map(str, lanes)) or '?'} -> {','.join(map(str, goals)) or '?'} · {tr(source)}"
   return {
     'count': shadow["count"], 'lanes': lanes, 'goals': goals, 'direction': direction,
     'qualified': bool(shadow.get("signal_qualified")) and shadow["move"] != 0,
-    'title': ROUTE_TITLES[direction],
-    'detail': tr(reason) if reason else f"{','.join(map(str, lanes)) or '?'} -> {','.join(map(str, goals)) or '?'} · {tr(source)}",
-    'limit_kph': limit_kph, 'turn': turn, 'turn_m': turn_m,
+    'title': LINK_ONLY_TITLE if link_only else ROUTE_TITLES[direction],
+    'detail': detail,
+    **_nav_badge(nav),
   }
 
 
@@ -138,6 +151,8 @@ def build_lane_strip_state(sm, is_tesla: bool, started_frame: int, shadow: dict 
   left, right = _changeable(sm, gate)
   lanes, targets = bool(gate.lanesFresh), bool(gate.carLogMux4Fresh)
   car_state = sm['carState']
+  nav = _nav(sm)
+  badge = None if shadow else _nav_badge(nav)
 
   def target(value: float) -> float:
     return float(value) if targets else 0.0  # stale 0x5D9 targets are hidden, never drawn at their last position
@@ -164,7 +179,8 @@ def build_lane_strip_state(sm, is_tesla: bool, started_frame: int, shadow: dict 
     'overtake_state': int(gate.autoOvertakeState),
     'overtake_dir': int(gate.autoOvertakeDirection),
     'overtake_reason': int(gate.autoOvertakeReason),
-    'route': _route_state(shadow, _nav(sm)) if shadow else None,
+    'route': _route_state(shadow, nav) if shadow else None,
+    'nav_badge': badge if badge and (badge['limit_kph'] or badge['turn']) else None,  # without a shadow: badge row only
   }
 
 
@@ -212,8 +228,8 @@ class ChLaneOverlayRenderer:
     if state is not None:
       self._draw(rect, state)
 
-  def route_extra(self, route: bool) -> int:
-    return self.STRIP_H + 8 + self.BADGE_H + self.ROUTE_H if route else 0
+  def route_extra(self, route: bool, badge: bool = False) -> int:
+    return self.STRIP_H + 8 + self.BADGE_H + self.ROUTE_H if route else self.BADGE_H + 8 if badge else 0
 
   def card_rect(self, rect: rl.Rectangle, extra: int = 0) -> rl.Rectangle:
     width = min(380, int(rect.width * 0.19))
@@ -250,11 +266,14 @@ class ChLaneOverlayRenderer:
         marker = min(box.width * 0.5, 18)
         rl.draw_rectangle_rounded(rl.Rectangle(box.x + (box.width - marker) / 2, top + self.STRIP_H - 12, marker, 8), 0.5, 4,
                                   rl.Color(80, 160, 255, 255))
-    badge = [f"{route['limit_kph']} {tr('km/h')}"] if route['limit_kph'] else []
-    if route['turn']:
-      badge.append(f"{tr(route['turn'])} {route['turn_m']} m")
+    self._draw_badge(card, top + self.STRIP_H + 4, route)
+
+  def _draw_badge(self, card: rl.Rectangle, y: float, info: dict) -> None:
+    badge = [f"{info['limit_kph']} {tr('km/h')}"] if info['limit_kph'] else []
+    if info['turn']:
+      badge.append(f"{tr(info['turn'])} {info['turn_m']} m")
     if badge:
-      self._fit_text(" · ".join(badge), card.x + card.width / 2, top + self.STRIP_H + 4, 28, card.width - 2 * pad, WHITE)
+      self._fit_text(" · ".join(badge), card.x + card.width / 2, y, 28, card.width - 2 * self.PAD, WHITE)
 
   def _draw_route_strategy(self, card: rl.Rectangle, y: float, route: dict) -> None:
     rgb = GREEN if route['qualified'] else WHITE if route['direction'] == 0 else AMBER
@@ -263,8 +282,8 @@ class ChLaneOverlayRenderer:
     self._fit_text(route['detail'], center, y + 36, 28, width, WHITE)
 
   def _draw(self, rect: rl.Rectangle, s: dict) -> None:
-    route = s.get('route')
-    card = self.card_rect(rect, self.route_extra(route is not None))
+    route, nav_badge = s.get('route'), s.get('nav_badge')
+    card = self.card_rect(rect, self.route_extra(route is not None, nav_badge is not None))
     rl.draw_rectangle_rounded(card, 0.12, 8, rl.Color(0, 0, 0, 120))
     pad = self.PAD
     top, bottom = card.y + pad, card.y + card.height - pad - self.PILL_H - 8
@@ -273,6 +292,9 @@ class ChLaneOverlayRenderer:
       top += self.STRIP_H + 8 + self.BADGE_H
       bottom -= self.ROUTE_H
       self._draw_route_strategy(card, bottom + 4, route)
+    elif nav_badge is not None:
+      self._draw_badge(card, top, nav_badge)
+      top += self.BADGE_H + 8
     col_w = (card.width - 2 * pad) / 3
     left_x = card.x + pad
     cols = [left_x + col_w * i for i in range(4)]  # lane boundaries

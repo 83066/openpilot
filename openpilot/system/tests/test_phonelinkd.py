@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -126,3 +127,46 @@ def test_lane_shadow_resets_on_offroad_without_model_frames(monkeypatch):
   with pytest.raises(StopIteration):
     phonelinkd.sample_loop(ChGpsBridge(), SimpleNamespace())
   assert len(trackers) == 2  # the drive's tracker, then one fresh tracker per offroad transition
+
+
+def test_lane_shadow_steady_state_logs_once(monkeypatch, tmp_path):
+  # Discrete diagnostics must not defeat deduplication: one swaglog line per state change, and a link-lanes-only
+  # shadow keeps the file (the AMap strip) instead of unlinking it.
+  link_only = {"path": 3, "group": -1, "count": 5, "crossed": 0, "crossing_ns": 0, "signal_qualified": False, "move": 0,
+               "reason": "link lanes only", "link_lanes": 5, "link_match": False, "lanes_match": False, "rec_fresh": False}
+  steps = [dict(link_only, uncertain_flags=[]) for _ in range(3)] + [dict(link_only, uncertain_flags=["blinker"]) for _ in range(2)]
+  sent, logs = [], []
+
+  class Shadow:
+    def observe(self, *args):
+      return steps[sm.step]
+
+  sm = Mock()
+  sm.step = -1
+
+  def update(_):
+    sm.step += 1
+    if sm.step == len(steps):
+      raise StopIteration
+
+  sm.update.side_effect = update
+  sm.updated = {"modelV2": True, "deviceState": False, "carState": False, "carStateSP": False}
+  sm.all_checks.return_value = True
+  states = {"deviceState": SimpleNamespace(started=True), "carState": SimpleNamespace(canValid=True, leftBlindspot=False, rightBlindspot=False),
+            "carStateSP": SimpleNamespace(teslaLaneGate=SimpleNamespace(chEnabled=True, blindSpotClearLeft=True, blindSpotClearRight=True,
+                                                                          nearSideTargetLeft=False, nearSideTargetRight=False)),
+            "modelV2": None}
+  sm.__getitem__ = Mock(side_effect=states.__getitem__)
+  monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: sm)
+  monkeypatch.setattr(phonelinkd.messaging, "PubMaster", lambda *_: SimpleNamespace(send=lambda _, msg: sent.append(msg)))
+  monkeypatch.setattr(phonelinkd, "LaneShadow", Shadow)
+  monkeypatch.setattr(phonelinkd, "ch_side_open", lambda *_: True)
+  monkeypatch.setattr(phonelinkd.Paths, "shm_path", lambda: str(tmp_path))
+  monkeypatch.setattr(phonelinkd.cloudlog, "info", lambda fmt, *args: logs.append(fmt % args if args else fmt))
+  pusher = SimpleNamespace(lane_observation=(5, {"path": 3, "segment": 5, "link": 10}))
+  with pytest.raises(StopIteration):
+    phonelinkd.sample_loop(ChGpsBridge(lambda: 10_000_000_000), pusher)
+  assert len(logs) == 2 and all("link_lanes" in line and "uncertain_flags" in line for line in logs), logs
+  assert [m.routeLaneAdvice.direction for m in sent] == [0] * len(steps)
+  data = json.loads((tmp_path / "xlink_lane_shadow.json").read_text())
+  assert data["reason"] == "link lanes only" and data["uncertain_flags"] == ["blinker"]

@@ -1932,6 +1932,9 @@ msgstr "路沿"
 msgid "Unanchored"
 msgstr "未锚定"
 
+msgid "Road lanes"
+msgstr "当前道路车道"
+
 msgid "Left turn"
 msgstr "左转"
 

@@ -129,14 +129,17 @@ class LaneShadow:
     # Lane info arrives once on entering a link, so it may describe the link just ahead on the same segment.
     link_match = same_link or links and m["segment"] == m["rec_segment"] and 0 <= m["rec_link"] - m["link"] <= 1
     has_group = type(n) is int and 1 <= n <= 32 and type(group) is int and group >= 0
-    if not (0 <= now - stamp < 2_000_000_000 and type(path) is int and path > 0 and (has_group or valid_front and link_match)):
+    link_lanes = m.get("link_lanes")
+    valid_link_lanes = type(link_lanes) is int and 1 <= link_lanes <= 32
+    # Ordinary road without a junction lane icon: the link lane count still draws the strip, never an advice.
+    link_only = not (has_group or valid_front and link_match) and valid_link_lanes
+    if not (0 <= now - stamp < 2_000_000_000 and type(path) is int and path > 0 and (has_group or valid_front and link_match or link_only)):
       self._drop_transient()
       return None
     if not has_group:
-      n, group = len(front), -1
-    link_lanes = m.get("link_lanes")
+      n, group = (link_lanes if link_only else len(front)), -1
     # Without a group the lane list may belong to the next link (an unopened turn pocket): require its lane count.
-    lanes_match = (valid_front and link_lanes == len(front)) if type(link_lanes) is int and 1 <= link_lanes <= 32 else has_group
+    lanes_match = (valid_front and link_lanes == len(front)) if valid_link_lanes else has_group
     context = path, group, n, m.get("segment"), m.get("link") if not has_group else None
     gap = not self.last_ns or now - self.last_ns > 500_000_000
     if context != self.context or gap:
@@ -183,9 +186,9 @@ class LaneShadow:
 
     # onShowNaviLaneInfo is event-driven (once per link), not periodic.
     rec_fresh = m.get("rec_active") is True or fresh("rec_age_ms", 60_000)
-    aligned = bool(valid_front and link_match and lanes_match and len(front) == n and rec_fresh)
+    aligned = bool(not link_only and valid_front and link_match and lanes_match and len(front) == n and rec_fresh)
     # Foreground lane actions are ordered across the junction. Exclude NULL and special-use lane types.
-    goals = [i + 1 for i, v in enumerate(front) if 0 <= v <= 20 and v != 15] if valid_front else []
+    goals = [i + 1 for i, v in enumerate(front) if 0 <= v <= 20 and v != 15] if valid_front and not link_only else []
     edges = None
     crossed = 0
     quality = (
@@ -235,6 +238,9 @@ class LaneShadow:
       if not lane_candidates:
         self.tracker.last = None
 
+    lc_state = str(model.meta.laneChangeState) != "off"
+    uncertain_flags = sorted(tag for tag, on in (("no_geom", not geometry), ("crossing", self.cross is not None),
+                                                 ("blinker", car.leftBlinker or car.rightBlinker), ("lc_state", lc_state)) if on)
     result = self.tracker.update(
       dict(
         path=path,
@@ -253,12 +259,14 @@ class LaneShadow:
         edges=edges,
         crossed=crossed,
         lost=not geometry or gap,
-        uncertain=not geometry or self.cross is not None or car.leftBlinker or car.rightBlinker or str(model.meta.laneChangeState) != "off",
+        uncertain=bool(uncertain_flags),
         left_open=left_open,
         right_open=right_open,
         cancel=bool(gate.navDriverPaused),
       )
     )
+    if link_only:
+      result["reason"] = "link lanes only"
     optimal = m.get("optimal")
     if isinstance(optimal, list) and len(optimal) <= 32 and all(type(v) is int for v in optimal):
       result["map_optimal_raw"] = optimal
@@ -269,7 +277,7 @@ class LaneShadow:
                       bool(lane_candidates.intersection(result["lanes"])))
     return dict(
       result,
-      signal_qualified=bool(stable and aligned and (calibrated_map or source in ("tesla", "tracked", "edges"))),
+      signal_qualified=bool(not link_only and stable and aligned and (calibrated_map or source in ("tesla", "tracked", "edges"))),
       scheme=sorted([list(v) for v in self.formats]),
       path=path,
       group=group,
@@ -277,7 +285,13 @@ class LaneShadow:
       raw=raw,
       crossed=crossed,
       crossing_ns=self.cross_confirmed,
-      front=front if valid_front else [],
+      front=front if valid_front and not link_only else [],
+      # Discrete diagnostics only: a continuous age would defeat phonelinkd's change-only logging.
+      link_lanes=link_lanes if valid_link_lanes else None,
+      link_match=bool(link_match),
+      lanes_match=bool(lanes_match),
+      rec_fresh=bool(rec_fresh),
+      uncertain_flags=uncertain_flags,
       left_open=left_open,
       right_open=right_open,
     )

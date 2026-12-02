@@ -7,7 +7,8 @@ the CH debug box loses its last GPS line or blind-spot priority; a new label has
 or CH debug box vanish at the 20 FPS UI rate, where the 100 Hz carStateSP fails SubMaster's frequency check.
 Amap lane shadow: a missing, corrupt, partial or stale xlink_lane_shadow.json shows nothing (never raises); the file is read at
 most every 250 ms; the route strategy or N-lane strip overflows the card or overlaps the overtake status; a stale navStateSP
-still shows a limit or turn.
+still shows a limit or turn; a link-lanes-only shadow is rejected or reads as an error; the road limit / turn badge vanishes
+without a shadow although navStateSP is fresh, or changes the card when neither exists.
 """
 import json
 import time
@@ -311,6 +312,11 @@ def shadow(**kw):
   return {**data, **kw}
 
 
+def link_only_shadow(**kw):
+  return shadow(count=5, lanes=[2, 3, 4], goals=[], actions=[], move=0, reason="link lanes only", signal_qualified=False,
+                link_lanes=5, link_match=False, lanes_match=False, rec_fresh=False, uncertain_flags=[], **kw)
+
+
 def nav_sm(sm, kph=60, maneuver=15, distance=120, age=0.1):
   sm['navStateSP'] = SimpleNamespace(phoneLocationOk=True, hasRoadAttributes=True, hasNavState=True,
                                      roadAttributes=SimpleNamespace(speedLimitKph=kph),
@@ -330,6 +336,8 @@ def test_lane_shadow_file_is_fail_safe(tmp_path):
     assert overlay.read_lane_shadow(path, now) is None, raw
   path.write_text(json.dumps(shadow()))
   assert overlay.read_lane_shadow(path, now)["lanes"] == [1]
+  path.write_text(json.dumps(link_only_shadow()))
+  assert overlay.read_lane_shadow(path, now)["goals"] == []
   assert overlay.read_lane_shadow(path, 7_000_000_000) is None  # 2 s old
 
 
@@ -372,6 +380,66 @@ def test_route_state_strategy_and_nav_badge():
     assert (r['limit_kph'], r['turn']) == (None, None), kw
   r = overlay.build_lane_strip_state(nav_sm(make_sm(), maneuver=13), True, 0, shadow())['route']
   assert r['turn'] == 'U-turn'
+  # Ordinary road, link lanes only: the road's lanes, never a move or an error label.
+  r = overlay.build_lane_strip_state(nav_sm(make_sm()), True, 0, link_only_shadow())['route']
+  assert (r['count'], r['goals'], r['direction'], r['qualified']) == (5, [], 0, False)
+  assert (r['title'], r['detail'], r['limit_kph']) == ('Road lanes', '2,3,4 · Tesla', 60)
+
+
+def test_nav_badge_without_shadow():
+  sm = make_sm()
+  assert overlay.build_lane_strip_state(sm, True, 0)['nav_badge'] is None  # navStateSP not subscribed
+  state = overlay.build_lane_strip_state(nav_sm(make_sm()), True, 0)
+  assert state['route'] is None and state['nav_badge'] == {'limit_kph': 60, 'turn': 'Left turn', 'turn_m': 120}
+  assert overlay.build_lane_strip_state(nav_sm(make_sm(), kph=0, maneuver=8), True, 0)['nav_badge'] is None
+  assert overlay.build_lane_strip_state(nav_sm(make_sm(), age=2.5), True, 0)['nav_badge'] is None
+  assert overlay.build_lane_strip_state(nav_sm(make_sm(), kph=0), True, 0)['nav_badge'] == {'limit_kph': None, 'turn': 'Left turn',
+                                                                                            'turn_m': 120}
+  # The shadow carries the badge itself.
+  assert overlay.build_lane_strip_state(nav_sm(make_sm()), True, 0, shadow())['nav_badge'] is None
+
+
+def test_nav_badge_card_bounds_without_shadow():
+  from openpilot.selfdrive.ui.layouts.sidebar import SIDEBAR_WIDTH
+  renderer = overlay.ChLaneOverlayRenderer()
+  kw = {'left': True, 'right': True, 'carLogMux4Fresh': True, 'leadTargetDx': 60.0, 'autoOvertakeState': 4, 'autoOvertakeReason': 6}
+  for inset in (0, SIDEBAR_WIDTH):
+    view = rl.Rectangle(inset, RECT.y, RECT.width - inset, RECT.height)
+    plain = _render(make_sm(**kw), view)
+    base = renderer.card_rect(view)
+    background = plain['draw_rectangle_rounded'].call_args_list[0].args[0]
+    assert (background.y, background.height) == (base.y, base.height)  # no shadow, no navStateSP: the card is unchanged
+    assert 'km/h' not in ' '.join(c.args[1] for c in plain['draw_text_ex'].call_args_list)
+
+    mocks = _render(nav_sm(make_sm(**kw)), view)
+    card = renderer.card_rect(view, renderer.route_extra(False, True))
+    assert base.height < card.height < renderer.card_rect(view, renderer.route_extra(True)).height
+    assert mocks['draw_rectangle_rounded'].call_args_list[0].args[0].height == card.height
+    light = traffic_card_rect(view)
+    assert light.x + light.width < card.x and card.y >= 45 + 230 and card.y + card.height <= view.y + view.height
+
+    def inside(x, y, card=card):
+      return card.x - 1 <= x <= card.x + card.width + 1 and card.y - 1 <= y <= card.y + card.height + 1
+    for name in ('draw_rectangle_rounded', 'draw_rectangle_rec', 'draw_rectangle_rounded_lines_ex'):
+      for call in mocks[name].call_args_list:
+        r = call.args[0]
+        assert inside(r.x, r.y) and inside(r.x + r.width, r.y + r.height), (name, r.x, r.y, r.width, r.height)
+    texts = {call.args[1]: call.args[2].y for call in mocks['draw_text_ex'].call_args_list}
+    assert texts['60 km/h · Left turn 120 m'] + 26 < texts['60.0m'] < texts['Overtake: Blocked'], texts
+    lanes_top = min(c.args[0].y for c in mocks['draw_rectangle_rec'].call_args_list)
+    assert texts['60 km/h · Left turn 120 m'] + 26 <= lanes_top  # the badge never overlaps the 3-lane view
+
+
+def test_link_only_strip_renders():
+  sm = nav_sm(make_sm(left=True, right=True))
+  mocks = _render(sm, RECT, link_only_shadow())
+  card = overlay.ChLaneOverlayRenderer().card_rect(RECT, overlay.ChLaneOverlayRenderer().route_extra(True))
+  texts = [c.args[1] for c in mocks['draw_text_ex'].call_args_list]
+  assert {'Road lanes', '2,3,4 · Tesla', '60 km/h · Left turn 120 m'} <= set(texts), texts
+  strip = [c.args for c in mocks['draw_rectangle_rounded'].call_args_list if c.args[0].height == overlay.ChLaneOverlayRenderer.STRIP_H]
+  assert len(strip) == 5 and all((c[3].r, c[3].g, c[3].b) != overlay.GREEN for c in strip)  # no recommended lane
+  assert len(mocks['draw_rectangle_rounded_lines_ex'].call_args_list) == 3  # ego candidates 2,3,4
+  assert all(card.y <= c[0].y for c in strip)
 
 
 def test_unified_card_bounds_with_route_and_overtake():
@@ -412,7 +480,7 @@ def test_unified_card_bounds_with_route_and_overtake():
 
 def test_new_labels_translated():
   assert set(overlay.ROUTE_SOURCE_LABELS) == {"map", "tesla", "tracked", "edges", "unanchored"}  # every LaneTracker source
-  keys = ['Lead', 'Lane present', 'No lane', 'Lane width', *overlay.OVERTAKE_LABELS.values(),
+  keys = ['Lead', 'Lane present', 'No lane', 'Lane width', overlay.LINK_ONLY_TITLE, *overlay.OVERTAKE_LABELS.values(),
           *overlay.OVERTAKE_REASON_LABELS.values(), *overlay.ROUTE_TITLES.values(), *overlay.ROUTE_REASON_LABELS.values(),
           *overlay.ROUTE_SOURCE_LABELS.values(), *overlay.TURN_LABELS.values()]
   for po in ('app_zh-CHS.po', 'app_zh-CHT.po'):

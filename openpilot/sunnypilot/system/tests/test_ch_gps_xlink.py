@@ -102,13 +102,21 @@ def test_stale_or_invalid_motion_reports_no_heading_or_speed():
       car.can(t, *batch)
     bridge.ingest(car.gate(BASE + 1_600 * MS), BASE + 1_600 * MS)
     message = bridge.companion_gps_message(BASE + 1_610 * MS)
-    assert not message["motion_valid"] and (message["bearing_deg"], message["speed_mps"]) == (None, None), name
+    assert not message["motion_valid"] and (message["bearing_deg"], message["speed_mps"], message["hdop"]) == (None, None, None), name
   # Fresh motion that ages out after it was read also stops being reported.
   car, bridge = Car(), ChGpsBridge()
   car.can(BASE, position_frame(), motion_frame())
   bridge.ingest(car.gate(BASE), BASE)
   assert bridge.companion_gps_message(BASE + 1_500 * MS)["bearing_deg"] == 358.28125
+  assert bridge.companion_gps_message(BASE + 1_500 * MS)["hdop"] == 0.6
   assert bridge.companion_gps_message(BASE + 1_501 * MS)["speed_mps"] is None
+  assert bridge.companion_gps_message(BASE + 1_501 * MS)["hdop"] is None
+  # Raw 0 or 255 (SNA = 25.5) HDOP is never emitted as a valid HDOP.
+  for bad_hdop in (0, 255):
+    car, bridge = Car(), ChGpsBridge()
+    car.can(BASE, position_frame(), motion_frame(hdop_raw=bad_hdop))
+    bridge.ingest(car.gate(BASE), BASE)
+    assert bridge.companion_gps_message(BASE)["hdop"] is None, bad_hdop
 
 
 def test_payload_formats_and_validity():
@@ -117,10 +125,10 @@ def test_payload_formats_and_validity():
   bridge.ingest(car.gate(BASE + 5 * MS), BASE + 5 * MS)
   message = bridge.companion_gps_message(BASE + 25 * MS)
   assert message == {"type": "gps", "seq": 1, "valid": True, "lat": LAT, "lon": LON, "alt": 0.0, "acc_m": 1.8,
-                     "bearing_deg": 358.28125, "speed_mps": 0.586, "fix_age_ms": 25, "motion_valid": True,
+                     "bearing_deg": 358.28125, "speed_mps": 0.586, "hdop": 0.6, "fix_age_ms": 25, "motion_valid": True,
                      "sat_used": 0, "source": "tesla_ch_can"}
-  assert list(message) == ["type", "seq", "valid", "lat", "lon", "alt", "acc_m", "bearing_deg", "speed_mps", "fix_age_ms",
-                           "motion_valid", "sat_used", "source"]
+  assert list(message) == ["type", "seq", "valid", "lat", "lon", "alt", "acc_m", "bearing_deg", "speed_mps", "hdop",
+                           "fix_age_ms", "motion_valid", "sat_used", "source"]
   assert bridge.companion_gps_message(BASE + 500 * MS)["valid"] and not bridge.companion_gps_message(BASE + 501 * MS)["valid"]
 
   for frame in (position_frame(acc_raw=127), position_frame(acc_raw=0), position_frame(lat=85.5),

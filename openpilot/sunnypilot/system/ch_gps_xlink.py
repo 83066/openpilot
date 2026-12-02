@@ -88,9 +88,10 @@ def format_gps_diag(event: str, message: dict, peer: str, sent: int, dropped_sta
     datum_str = "if_wgs_gcj=none if_gcj_wgs=none"
   brg = f"{message['bearing_deg']:.1f}" if isinstance(message.get("bearing_deg"), (int, float)) else "none"
   spd = f"{message['speed_mps']:.2f}" if isinstance(message.get("speed_mps"), (int, float)) else "none"
+  hdop = f"{message['hdop']:.2f}" if isinstance(message.get("hdop"), (int, float)) else "none"
   return " ".join((
     f"{event} peer={peer} seq={message.get('seq')} valid={message.get('valid')}",
-    f"raw={raw_str} {datum_str} acc={message.get('acc_m')}m age={message.get('fix_age_ms')}ms",
+    f"raw={raw_str} {datum_str} acc={message.get('acc_m')}m hdop={hdop} age={message.get('fix_age_ms')}ms",
     f"motion={message.get('motion_valid')} brg={brg} spd={spd} sent={sent} stale={dropped_stale}",
   ))
 
@@ -190,9 +191,11 @@ class ChGpsBridge:
     if not fix.seq:
       return None
     motion = fix.motion_ok(now_ns)
+    hdop = round(fix.hdop, 2) if motion and math.isfinite(fix.hdop) and 0.0 < fix.hdop < 25.5 else None
     return {"type": "gps", "seq": fix.seq, "valid": fix.valid(now_ns, COMPANION_MAX_AGE_MS), "lat": round(fix.lat, 7), "lon": round(fix.lon, 7),
             "alt": 0.0, "acc_m": round(fix.acc_m, 2), "bearing_deg": fix.bearing_deg if motion else None,
-            "speed_mps": round(fix.speed_kph / 3.6, 3) if motion else None, "fix_age_ms": age_ms(fix.fix_received_ns, now_ns),
+            "speed_mps": round(fix.speed_kph / 3.6, 3) if motion else None, "hdop": hdop,
+            "fix_age_ms": age_ms(fix.fix_received_ns, now_ns),
             "motion_valid": motion, "sat_used": 0, "source": SOURCE}
 
 # --- RFC 6455 client (websocket-client) ----------------------------------------------------------------------------
@@ -330,6 +333,7 @@ class XlinkCompanionGpsPusher:
     self._status("Connected")
     next_status = 0.0
     lane_stream = None
+    lane_reply_key = None
     last_tx_log = None
     last_tx_valid = None
     last_stale_log = None
@@ -376,6 +380,16 @@ class XlinkCompanionGpsPusher:
             if available != lane_stream:
               cloudlog.info("xlink lane shadow: paired reply, route lane evidence=%s", available)
               lane_stream = available
+            front = msg.get("front")
+            reply_key = (msg.get("path"), msg.get("group"), msg.get("count"), msg.get("raw"),
+                         msg.get("link_lanes"), msg.get("rec_active"), len(front) if isinstance(front, list) else None)
+            if reply_key != lane_reply_key:
+              cloudlog.info(
+                "xlink lane shadow: rx path=%s group=%s count=%s raw=%s link_lanes=%s front_len=%s rec_active=%s rec_age_ms=%s lane_age_ms=%s",
+                reply_key[0], reply_key[1], reply_key[2], reply_key[3], reply_key[4], reply_key[6],
+                reply_key[5], msg.get("rec_age_ms"), msg.get("lane_age_ms"),
+              )
+              lane_reply_key = reply_key
         if opcode == websocket.ABNF.OPCODE_CLOSE:
           return
 

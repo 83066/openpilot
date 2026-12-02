@@ -467,13 +467,55 @@ class TestTurnSignalPriority(TestCase):
     self.cs.brakePressed = True
     self.cc.latActive = False
     self.cs.standstill = True
-    self.assertEqual(self.junction_tick(6, speed=0.5, left=True, bits=1), [6])
-    self.assertEqual(self.junction_tick(7, speed=0.), [])
+    for k in range(6, 10):  # stopped within POST_START_CANCEL_GUARD_NS of the start tap: never merge a cancel into it
+      self.assertEqual(self.junction_tick(k, speed=0.5, left=True, bits=1), [])
+    self.assertEqual(self.junction_tick(10, speed=0.5, left=True, bits=1), [6])
+    self.assertEqual(self.junction_tick(11, speed=0.), [])
     self.cs.brakePressed = self.cs.standstill = False
-    self.assertEqual(self.junction_tick(8, reroute=True), [])
-    self.assertEqual(self.junction_tick(9, maneuver=10), [])
-    self.assertEqual(self.junction_tick(10, valid=False), [])
-    self.assertEqual(self.junction_tick(11), [6])
+    self.assertEqual(self.junction_tick(12, reroute=True), [])
+    self.assertEqual(self.junction_tick(13, maneuver=10), [])
+    self.assertEqual(self.junction_tick(14, valid=False), [])
+    self.assertEqual(self.junction_tick(15), [6])
+    # The restart is the approach's last start: a second stop cancels it, creeping on never signals again.
+    for k in range(16, 27):
+      self.junction_tick(k, left=True, bits=1)
+    self.assertEqual(self.junction_tick(27, speed=0., left=True, bits=1), [6])
+    for k in range(28, 60):
+      self.assertEqual(self.junction_tick(k, speed=0. if k < 30 else 1.), [])
+
+  def stopped_nav_lamp(self, steer_touch=True):
+    """C3 R20 seg 5-6: a 48 m junction tap lights the left lamp (echoed on 0x81), the driver briefly touches the wheel, the car stops."""
+    self.assertEqual(self.junction_tick(0, speed=3.2, distance=48), [6])
+    self.adapter.observe_can([(BASE, [(0x249, stock(1, 6), 0x81)])])
+    for k in range(1, 20):
+      self.cs.steeringPressed = steer_touch and k == 6
+      sent = self.junction_tick(k, speed=3.2 if k < 15 else 1.5, left=True, bits=1, distance=48)
+      self.assertEqual(sent, [6] if k < 4 else [])  # the 350 ms start pulse, then nothing while driving on
+      if k == 6:
+        self.assertEqual(self.arbiter.nav_owned, not steer_touch)  # the steering touch still takes navigation ownership back
+    self.cs.steeringPressed = False
+
+  def test_steering_touch_keeps_stop_cancel_for_nav_lamp(self):
+    self.stopped_nav_lamp()
+    self.cs.steeringPressed = True  # held steering defers the cancel without spending it
+    self.assertEqual(self.junction_tick(20, speed=0., left=True, bits=1), [])
+    self.cs.steeringPressed = False
+    for k in (21, 22, 23):  # the cancel tap lasts CANCEL_PULSE_NS, not one frame
+      self.assertEqual(self.junction_tick(k, speed=0., left=True, bits=1), [6])
+    self.assertEqual(self.junction_tick(24, speed=0., left=True, bits=1), [])
+    for k in range(25, 60):  # lamp off: nothing more while stopped
+      self.assertEqual(self.junction_tick(k, speed=0.), [])
+
+  def test_stop_cancel_retries_once_when_the_lamp_stays_on(self):
+    self.stopped_nav_lamp()
+    sent = [k for k in range(20, 60) if self.junction_tick(k, speed=0., left=True, bits=1)]
+    self.assertEqual(sent, [20, 21, 22, 30, 31, 32])  # one retry 1 s after the first tap, never a third
+
+  def test_physical_stalk_ends_stop_cancel(self):
+    self.stopped_nav_lamp(steer_touch=False)
+    self.junction_tick(20, speed=0., left=True, bits=1, stalk=6)  # the driver moves the stalk to the same side
+    for k in range(21, 40):
+      self.assertEqual(self.junction_tick(k, speed=0., left=True, bits=1), [])
 
   def test_stop_leaves_manual_and_hazards_alone(self):
     for bits, left, right in ((1, True, False), (4, False, True), (5, True, True)):

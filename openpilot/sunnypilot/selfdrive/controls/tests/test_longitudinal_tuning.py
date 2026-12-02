@@ -9,7 +9,7 @@ from openpilot.cereal import log, messaging
 from openpilot.common.params import UnknownKeyName
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_backends.registry import BackendId, get_backend
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_backends.tuning import (
-  CONFIG_PARAM, DEFAULT_VALUES, LongitudinalTuning, TuningController, adjusted_obstacle, backend_profile, backend_values,
+  CONFIG_PARAM, DEFAULT_VALUES, OFFICIAL_DEFAULT_VALUES, LongitudinalTuning, TuningController, adjusted_obstacle, backend_profile, backend_values,
   follow_distance_for_personality, save_backend_values,
 )
 
@@ -255,7 +255,7 @@ def test_default_profile_is_numerically_identical_to_upstream():
   params = FakeParams()
   tuning = backend_values(params, get_backend(BackendId.OFFICIAL))
 
-  assert tuning.as_dict() == DEFAULT_VALUES
+  assert tuning.as_dict() == OFFICIAL_DEFAULT_VALUES
   assert adjusted_obstacle(42.0, 15.0, 15.0, tuning, 1.45) == 42.0
 
 
@@ -313,7 +313,7 @@ def test_old_prebuilt_without_new_param_key_falls_back_to_upstream_defaults():
       return self.values.get(key)
 
   controller = TuningController(OldPrebuiltParams(), get_backend(BackendId.OFFICIAL), poll_interval=0.0)
-  assert controller.update(0.05).as_dict() == DEFAULT_VALUES
+  assert controller.update(0.05).as_dict() == OFFICIAL_DEFAULT_VALUES
 
 
 def test_capnp_personality_enum_selects_runtime_follow_distance():

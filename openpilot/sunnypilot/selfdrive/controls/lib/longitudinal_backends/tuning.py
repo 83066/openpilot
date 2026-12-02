@@ -7,7 +7,7 @@ from typing import Any
 
 from openpilot.cereal import log
 from openpilot.common.params import UnknownKeyName
-from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_backends.registry import BackendSpec, ordered_backends
+from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_backends.registry import BackendId, BackendSpec, ordered_backends
 
 
 CONFIG_PARAM = "LongitudinalTuningConfig"
@@ -35,6 +35,15 @@ class LongitudinalTuning:
 
 
 DEFAULT_VALUES = LongitudinalTuning().as_dict()
+# Official tracks the upstream planner, where relaxed follows like standard (#39440); the legacy backends keep 1.75 s.
+OFFICIAL_DEFAULT_TUNING = LongitudinalTuning(t_follow_relaxed=1.45)
+OFFICIAL_DEFAULT_VALUES = OFFICIAL_DEFAULT_TUNING.as_dict()
+
+
+def default_values(backend: BackendSpec) -> dict[str, float]:
+  return OFFICIAL_DEFAULT_VALUES if backend.id == BackendId.OFFICIAL else DEFAULT_VALUES
+
+
 CRAZYMAX_VALUES = {
   **DEFAULT_VALUES,
   "x_ego_obstacle_cost": 5.0,
@@ -120,8 +129,8 @@ def _validated_values(raw: object) -> LongitudinalTuning:
   return LongitudinalTuning(**values)
 
 
-def _default_backend_config() -> dict[str, Any]:
-  return {"profile": 0, "values": dict(DEFAULT_VALUES), "customValues": dict(DEFAULT_VALUES)}
+def _default_backend_config(backend: BackendSpec) -> dict[str, Any]:
+  return {"profile": 0, "values": dict(default_values(backend)), "customValues": dict(default_values(backend))}
 
 
 def _default_config() -> dict[str, Any]:
@@ -129,7 +138,7 @@ def _default_config() -> dict[str, Any]:
     "schemaVersion": SCHEMA_VERSION,
     "format": CONFIG_FORMAT,
     "revision": 0,
-    "backends": {backend.slug: _default_backend_config() for backend in ordered_backends()},
+    "backends": {backend.slug: _default_backend_config(backend) for backend in ordered_backends()},
   }
 
 
@@ -230,7 +239,9 @@ def _migrate_rs408_v1(raw: object) -> dict[str, Any]:
 
   migrated = _default_config()
   migrated["revision"] = revision + 1
+  backends_by_slug = {backend.slug: backend for backend in ordered_backends()}
   for old_slug, new_slug in RS408_SLUGS.items():
+    defaults = default_values(backends_by_slug[new_slug])
     backend_raw = backends.get(old_slug, {})
     if not isinstance(backend_raw, dict) or set(backend_raw) - {"profileId", "overrides"}:
       raise ValueError(f"invalid rs408 tuning config for {old_slug}")
@@ -239,7 +250,7 @@ def _migrate_rs408_v1(raw: object) -> dict[str, Any]:
       raise ValueError(f"invalid rs408 tuning profile for {old_slug}")
     overrides = _validated_rs408_backend_overrides(backend_raw.get("overrides", {}), old_slug)
     semantic_values = {
-      **{semantic_id: DEFAULT_VALUES[native_id] for semantic_id, native_id in RS408_SEMANTIC_TO_NATIVE.items()},
+      **{semantic_id: defaults[native_id] for semantic_id, native_id in RS408_SEMANTIC_TO_NATIVE.items()},
       **shared,
       **family,
       **overrides,
@@ -250,7 +261,7 @@ def _migrate_rs408_v1(raw: object) -> dict[str, Any]:
     migrated["backends"][new_slug] = {
       "profile": profile,
       "values": values,
-      "customValues": dict(values) if profile == 2 else dict(DEFAULT_VALUES),
+      "customValues": dict(values) if profile == 2 else dict(defaults),
     }
   migrated["sourceBackup"] = {"format": "rs408-semantic-v1", "config": copy.deepcopy(raw)}
   return _parse_v2(migrated)
@@ -327,10 +338,14 @@ def backend_values(params: Any, backend: BackendSpec) -> LongitudinalTuning:
   config = _config(params)
   backend_config = config["backends"].get(backend.slug)
   if backend_config is None:
-    return LongitudinalTuning()
+    return LongitudinalTuning(**default_values(backend))
   if not isinstance(backend_config, dict) or backend_config.get("profile") not in (0, 1, 2):
     raise ValueError(f"invalid tuning config for {backend.slug}")
-  return _validated_values(backend_config.get("values"))
+  values = _validated_values(backend_config.get("values"))
+  # An Official Default profile saved before #39440 holds the old shared defaults: read it as today's Official defaults.
+  if backend.id == BackendId.OFFICIAL and backend_config["profile"] == 0 and values.as_dict() == DEFAULT_VALUES:
+    return OFFICIAL_DEFAULT_TUNING
+  return values
 
 
 def backend_profile(params: Any, backend: BackendSpec) -> int:
@@ -350,7 +365,7 @@ def save_backend_values(params: Any, backend: BackendSpec, values: dict[str, flo
     config = _config_locked(params)
     backends = dict(config["backends"])
     previous = backends.get(backend.slug, {})
-    custom_values = validated.as_dict() if profile == 2 else previous.get("customValues", DEFAULT_VALUES)
+    custom_values = validated.as_dict() if profile == 2 else previous.get("customValues", default_values(backend))
     backends[backend.slug] = {"profile": profile, "values": validated.as_dict(), "customValues": custom_values}
     params.put(CONFIG_PARAM, {
       **config,
@@ -362,17 +377,18 @@ def save_backend_values(params: Any, backend: BackendSpec, values: dict[str, flo
 def apply_backend_profile(params: Any, backend: BackendSpec, profile: int) -> LongitudinalTuning:
   if isinstance(profile, bool):
     raise ValueError("invalid longitudinal tuning profile")
+  defaults = default_values(backend)
   if profile == 0:
-    values = DEFAULT_VALUES
+    values = defaults
   elif profile == 1:
     values = CRAZYMAX_VALUES
   elif profile == 2:
     try:
       config = _config(params)
       previous = config["backends"].get(backend.slug, {})
-      values = previous.get("customValues", DEFAULT_VALUES) if isinstance(previous, dict) else DEFAULT_VALUES
+      values = previous.get("customValues", defaults) if isinstance(previous, dict) else defaults
     except ValueError:
-      values = DEFAULT_VALUES
+      values = defaults
   else:
     raise ValueError("invalid longitudinal tuning profile")
   save_backend_values(params, backend, dict(values), profile)
@@ -383,7 +399,7 @@ def adjusted_obstacle(raw_upstream_obstacle: float, v_lead: float, v_ego: float,
                       tuning: LongitudinalTuning, t_follow: float) -> float:
   """Translate an obstacle for the unchanged upstream 6-parameter solver."""
   default = LongitudinalTuning()
-  if tuning == default:
+  if tuning.comfort_brake == default.comfort_brake and tuning.stop_distance == default.stop_distance:
     return raw_upstream_obstacle
   lead_equivalence_delta = v_lead ** 2 / (2 * tuning.comfort_brake) - v_lead ** 2 / (2 * default.comfort_brake)
   default_safe = v_ego ** 2 / (2 * default.comfort_brake) + t_follow * v_ego + default.stop_distance
@@ -410,7 +426,7 @@ class TuningController:
     self.backend = backend
     self.poll_interval = poll_interval
     self.poll_elapsed = poll_interval
-    self.current = LongitudinalTuning()
+    self.current = LongitudinalTuning(**default_values(backend))
     self.target = self.current
     self.initialized = False
 

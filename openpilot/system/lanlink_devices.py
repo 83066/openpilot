@@ -11,7 +11,8 @@ from openpilot.sunnypilot.models.fetcher import get_cached_bundles
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle
 from openpilot.sunnypilot.hardware.branches import selectable_tici_branches
 from openpilot.sunnypilot.hardware.profile import get_hardware_profile
-from openpilot.system.ui.lib.bluetooth_manager import BluetoothManager
+from jeepney.wrappers import DBusErrorResponse
+from openpilot.system.ui.lib.bluetooth_manager import BluetoothManager, BluetoothState
 
 bluetooth = BluetoothManager()
 
@@ -90,7 +91,11 @@ def device_groups(params, offroad):
     row(net, '@forget', '忘记已保存 Wi-Fi', '', profiles, lambda uuid: subprocess.run(['nmcli', 'connection', 'delete', 'uuid', uuid], check=True))
 
   bt = group('bluetooth', '蓝牙')
-  state = bluetooth.refresh()
+  try:
+    state = bluetooth.refresh()
+  except (DBusErrorResponse, OSError, TimeoutError):
+    state = BluetoothState()
+    row(bt, '@bt-state', '蓝牙状态', '适配器暂不可用')
   row(bt, '@bt-power', '蓝牙开关', state.powered, apply=bluetooth.set_power if state.available else None)
   row(bt, '@bt-scan', '扫描附近设备', state.scanning, apply=(lambda v: bluetooth.start_scan() if v else bluetooth.stop_scan()) if state.powered else None)
   for dev in state.devices:
@@ -119,7 +124,10 @@ def device_groups(params, offroad):
     else:
       params.put_bool('ModelManager_ClearCache', True, block=True)
 
-  row(models, '@model-actions', '模型操作', '', [('refresh', '刷新模型列表'), ('cancel', '取消下载'), ('clear', '清除模型缓存')], model_action)
+  model_actions = [('cancel', '取消下载')] if params.get('ModelManager_DownloadRef') else [('refresh', '刷新模型列表')]
+  if not params.get('ModelManager_DownloadRef') and not params.get_bool('ModelManager_ClearCache'):
+    model_actions.append(('clear', '清除模型缓存'))
+  row(models, '@model-actions', '模型操作', '', model_actions, model_action)
   updates = group('maintenance', '软件与离线地图')
   branch = params.get('GitBranch') or ''
   choices = selectable_tici_branches((params.get('UpdaterAvailableBranches') or '').split(','), get_hardware_profile(), branch)

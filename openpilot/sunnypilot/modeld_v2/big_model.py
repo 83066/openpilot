@@ -4,7 +4,9 @@
 # slices = MODEL_ABI §5 原始输出布局，裁掉 hidden_state/pad（状态在推理服务器，见 research 02）。
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
+from statistics import median
 from typing import NamedTuple
 
 import numpy as np
@@ -50,6 +52,17 @@ def parse_big_outputs(raw: np.ndarray) -> dict[str, np.ndarray]:
   assert raw.shape == (BIG_OUTPUT_LEN,), f"bad big outputs shape {raw.shape}"
   outs = {k: raw[v][np.newaxis] for k, v in BIG_OUTPUT_SLICES.items()}
   return _PARSER.parse_outputs(outs)
+
+
+class FrameDelayEstimator:
+  """Camera EOF to model publication in milliseconds for frames with a phone reply deadline."""
+  def __init__(self):
+    self._samples: deque[float] = deque(maxlen=100)
+    self.value = 50.
+
+  def update(self, eof_to_publish_ms: float) -> None:
+    self._samples.append(eof_to_publish_ms)
+    self.value = min(max(median(self._samples), 10.), 100.)
 
 
 class SourceBlender:

@@ -388,6 +388,20 @@ def test_select_frame_uses_only_big_action_at_full_weight():
   assert (frame.desired_curvature, frame.desired_acceleration, frame.should_stop) == (1., -2., True)
 
 
+def test_frame_delay_estimator_tracks_recent_publish_delays():
+  from openpilot.sunnypilot.modeld_v2.big_model import FrameDelayEstimator
+  estimator = FrameDelayEstimator()
+  assert estimator.value == 50.
+  for delay in [0.] * 50:
+    estimator.update(delay)
+  assert estimator.value == 10.
+  for delay in [120.] * 50:
+    estimator.update(delay)
+  assert estimator.value == 60.
+  estimator.update(120.)
+  assert estimator.value == 100.
+
+
 def test_modeld_c3_wiring_source():
   """modeld main loop needs the QCOM GPU; lock the wiring invariants by source text."""
   from pathlib import Path
@@ -396,9 +410,13 @@ def test_modeld_c3_wiring_source():
   assert "deadline_after_eof_ms=BIG_REPLY_DEADLINE_MS" in src
   assert "select_frame(" in src
   assert "BigReplyLatch(lambda: SubMaster([\"bigModelReply\"]), warmup_replies=BIG_WARMUP_FRAMES)" in src
-  assert "frame_delay = DT_MDL #" in src
-  assert "stock_action_from_model(output, prev_action, *phone_action_t, v_ego, blendful_for(output))" in src
-  assert "sp.bigActionT = list(phone_action_t)" in src
+  assert "frame_delay = frame_delay_estimator.value / 1e3 if phone_enabled else DT_MDL" in src
+  assert "inputs['action_t'] = np.array(action_t, dtype=np.float32)" in src
+  assert "action_t=action_t" in src
+  assert "if frame.deadline_ms > 0:" in src
+  assert "frame_delay_estimator.update(ms_since_eof(meta_main.timestamp_eof))" in src
+  assert "stock_action_from_model(output, prev_action, lat_t, long_t, v_ego, blendful_for(output))" in src
+  assert "sp.bigActionT = list(action_t)" in src
   assert "camera_to_model_ms = ms_since_eof(meta_main.timestamp_eof)" in src
   assert "sp.bigSource = frame.source" in src and "sp.bigDeadlineMs = frame.deadline_ms" in src
   assert "modelV2.big = model.chestnut or frame.big_output is not None" in src

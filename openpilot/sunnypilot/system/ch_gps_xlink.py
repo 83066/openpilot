@@ -254,12 +254,12 @@ class MdnsPhone:
       self.expires = time.monotonic() + 15
       self.host = None
       try:
-        output = subprocess.run(["avahi-browse", "-rpt", "_bigmodel._tcp"], capture_output=True, timeout=4).stdout
+        output = subprocess.run(["timeout", "3", "stdbuf", "-oL", "avahi-browse", "-rp", "_bigmodel._tcp"], capture_output=True, timeout=4).stdout
       except (OSError, subprocess.TimeoutExpired):
         return None
       for line in output.decode(errors="replace").splitlines():
         f = line.split(";")
-        if len(f) >= 9 and f[0] == "=" and f[2] == "IPv4" and f[4] == "_bigmodel._tcp" and f[8] == str(BGM1_PORT):
+        if len(f) >= 9 and f[0] == "=" and f[2] == "IPv4" and f[3].startswith(r"OPIF\032Chipmunk") and f[4] == "_bigmodel._tcp" and f[8] == str(BGM1_PORT):
           try:
             self.host = str(ipaddress.IPv4Address(f[7]))
           except ValueError:

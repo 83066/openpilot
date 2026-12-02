@@ -493,7 +493,7 @@ def test_pair_once_and_restart_with_saved_token(tmp_path, ok):
 
 def test_mdns_caches_resolved_phone(monkeypatch):
   from unittest.mock import Mock
-  browse = Mock(return_value=Mock(stdout=b"=;wlan0;IPv4;x;_bigmodel._tcp;local;x.local;192.168.1.9;7070;txt"))
+  browse = Mock(return_value=Mock(stdout=br"=;wlan0;IPv4;OPIF\032Chipmunk;_bigmodel._tcp;local;x.local;192.168.1.9;7070;txt"))
   monkeypatch.setattr(ch_gps_xlink.subprocess, "run", browse)
   discover = ch_gps_xlink.MdnsPhone()
   assert discover() == discover() == "192.168.1.9"

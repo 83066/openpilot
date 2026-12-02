@@ -619,3 +619,42 @@ def test_nav_junction_suppressed_on_motorway_mainline(distance_env, road_class, 
   sm["navStateSP"].roadAttributes.roadClass, sm["navStateSP"].roadAttributes.ramp = road_class, ramp
   controller.update(sm.tick(), True, False, 28., 0., 33.)
   assert controller.v_target == (pytest.approx(16 / 3.6) if slows else 0)
+
+
+def r21_post_turn(distance_env, travel_s):
+  """C3 R21 seg 7: a latched left junction 20 m ahead, crawled through at 5.626 m/s with a repeated phone distance."""
+  controller, _, now = distance_env
+  sm = NavSM(15, 20)
+  controller.update(sm.tick(), True, False, 5.626, 0., 49.5 / 3.6)
+  for _ in range(int(travel_s / 0.05)):
+    now[0] += 50_000_000
+    controller.update(sm.tick(), True, False, 5.626, 0., 49.5 / 3.6)
+  return controller, sm, now
+
+
+def test_nav_junction_released_when_nav_moves_on_after_the_turn(distance_env):
+  # Out of the turn (~7 m past it) navStateSP switches to the next maneuver 1018 m away: release at once, not at -15 m.
+  controller, sm, now = r21_post_turn(distance_env, 4.8)
+  assert -15. < controller.junction[0] < 0. and controller.v_target == pytest.approx(20 / 3.6)
+  sm["navStateSP"].navState.maneuverType = 10
+  now[0] += 50_000_000
+  controller.update(sm.tick(distance=1018), True, False, 5.626, 0., 49.5 / 3.6)
+  assert controller.junction is None and controller.v_target == 0
+
+
+@pytest.mark.parametrize("case", ["before", "dropout", "rerouting", "offroute", "same_turn_at_zero"])
+def test_nav_junction_held_until_nav_confirms_the_turn_is_over(distance_env, case):
+  # Still before the junction, or past it without a fresh valid on-route sample showing another maneuver: keep the turn speed.
+  controller, sm, now = r21_post_turn(distance_env, 2.0 if case == "before" else 4.8)
+  nav = sm["navStateSP"]
+  if case == "same_turn_at_zero":
+    nav.navState.distanceToManeuverM = 0
+  else:
+    nav.navState.maneuverType, nav.navState.distanceToManeuverM = 10, 1018
+  nav.rerouting = case == "rerouting"
+  nav.navState.onRoute = case != "offroute"
+  now[0] += 50_000_000
+  controller.update(sm if case == "dropout" else sm.tick(), True, False, 5.626, 0., 49.5 / 3.6)
+  assert controller.junction is not None
+  if case != "before":
+    assert controller.v_target == pytest.approx(20 / 3.6)

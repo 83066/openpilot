@@ -85,7 +85,7 @@ class SmartCruiseControlMap:
     self.target_lat = 0.0
     self.target_lon = 0.0
     self.target_d = None  # dead-reckoned distance to a held coordinate-less target
-    self.junction = None  # [remaining_m, v_turn, last_sample_ns]
+    self.junction = None  # [remaining_m, v_turn, last_sample_ns, maneuverType]
     self.junction_key = None  # (distanceToManeuverM, maneuverType) of the latched phone distance
     self.nav_sample = None
     self.frame = -1
@@ -262,18 +262,24 @@ class SmartCruiseControlMap:
       state, road = nav.navState, nav.roadAttributes
       # A motorway mainline "turn" is a lane split or interchange, never an urban junction; its exit ramp still slows.
       motorway = nav.hasRoadAttributes and road.roadClass == MOTORWAY and not road.ramp
-      if (new and nav.phoneLocationOk and nav.routeOk and not nav.rerouting and not motorway and
-          nav.hasNavState and state.onRoute and state.maneuverType in JUNCTION_SPEEDS and 0 < state.distanceToManeuverM <= JUNCTION_MAX_M):
+      on_route = nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and state.onRoute
+      if (new and on_route and not motorway and
+          state.maneuverType in JUNCTION_SPEEDS and 0 < state.distanceToManeuverM <= JUNCTION_MAX_M):
         key = (state.distanceToManeuverM, state.maneuverType)
         if key != self.junction_key:
           # The phone updates the distance at ~1 Hz; navStateSP repeats it at 20 Hz. Only a new distance re-latches.
           age_s = state.ageMs / 1000.0 if state.ageMs < 0xFFFF else 0.0
           remaining = max(0.0, state.distanceToManeuverM - max(self.v_ego, 0.0) * age_s)
-          self.junction_key, self.junction = key, [remaining, JUNCTION_SPEEDS[state.maneuverType], now_ns]
+          self.junction_key, self.junction = key, [remaining, JUNCTION_SPEEDS[state.maneuverType], now_ns, state.maneuverType]
         elif self.junction is not None:
           self.junction[2] = now_ns  # a fresh repeat keeps the latch alive without undoing the dead reckoning
       elif new:
         self.junction_key = None
+        # Reached the junction and a fresh on-route sample has moved on to another maneuver: the turn is over.
+        # Before the junction, or with the same turn at 0 m, keep dead-reckoning (early switch / phone jitter).
+        if (on_route and self.junction is not None and self.junction[0] <= 0.0 and
+            (state.maneuverType != self.junction[3] or state.distanceToManeuverM > JUNCTION_MAX_M)):
+          self.junction = None
     if self.junction is not None and (now_ns - self.junction[2] > JUNCTION_HOLD_NS or self.junction[0] <= JUNCTION_PAST_M):
       self.junction = None
     return [] if self.junction is None else [(max(0.0, self.junction[0]), self.junction[1], 0.0, 0.0)]

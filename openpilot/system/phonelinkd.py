@@ -8,7 +8,7 @@ from openpilot.common.params import Params
 from openpilot.common.utils import atomic_write
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
-from openpilot.sunnypilot.system.lane_fusion_shadow import LaneShadow
+from openpilot.sunnypilot.system.lane_fusion_shadow import LANE_OBSERVATION_TTL_NS, LaneShadow
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_open
 from openpilot.sunnypilot.system.ch_gps_xlink import ChGpsBridge, MdnsPhone, XlinkCompanionGpsPusher, companion_peer, companion_token
 
@@ -39,17 +39,21 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
     if sm.updated['carStateSP'] and sm.valid['carStateSP']:  # an invalid carStateSP is never a fix
       ch_gps.ingest(sm['carStateSP'].teslaLaneGate, ch_gps.clock_ns())
 
-    if sm.updated["modelV2"]:
-      now = ch_gps.clock_ns()
-      result = None
-      report = pusher.lane_observation
-      if report and sm.all_checks(["deviceState","carState","carStateSP","modelV2"]) and sm["deviceState"].started:
-        car, state = sm["carState"], sm["carStateSP"]
-        g = state.teslaLaneGate
-        if g.chEnabled and car.canValid:
-          result = tracker.observe(report, now, g, car, sm["modelV2"],
-                                   ch_side_open(state,"Left") and g.blindSpotClearLeft and not (car.leftBlindspot or g.nearSideTargetLeft),
-                                   ch_side_open(state,"Right") and g.blindSpotClearRight and not (car.rightBlindspot or g.nearSideTargetRight))
+    model_updated = sm.updated["modelV2"]
+    if not model_updated and previous is None:
+      continue
+    now = ch_gps.clock_ns()
+    report = pusher.lane_observation
+    car, state = sm["carState"], sm["carStateSP"]
+    g = state.teslaLaneGate
+    shadow_enabled = sm["deviceState"].started and g.chEnabled and car.canValid
+    checked = model_updated and sm.all_checks(["deviceState", "carState", "carStateSP", "modelV2"])
+    result = None
+    if checked and shadow_enabled and report:
+      result = tracker.observe(report, now, g, car, sm["modelV2"],
+                               ch_side_open(state, "Left") and g.blindSpotClearLeft and not (car.leftBlindspot or g.nearSideTargetLeft),
+                               ch_side_open(state, "Right") and g.blindSpotClearRight and not (car.rightBlindspot or g.nearSideTargetRight))
+    if model_updated:
       msg = messaging.new_message("routeLaneAdvice", valid=result is not None)
       if result is not None:
         sample, raw = report
@@ -63,17 +67,20 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
         if result["signal_qualified"]:
           advice.direction = result["move"]
       pm.send("routeLaneAdvice", msg)
-      if result is None:
-        if previous is not None:
-          output.unlink(missing_ok=True)
-          cloudlog.info("BYD lane shadow cleared")
+    if result is None:
+      # On unchecked frames the UI may retain the last shadow under its existing timestamp expiry.
+      path_id = report[1].get("path") if report else None
+      report_fresh = type(path_id) is int and path_id > 0 and 0 <= now - report[0] < LANE_OBSERVATION_TTL_NS
+      if previous is not None and (checked or not (shadow_enabled and report_fresh)):
+        output.unlink(missing_ok=True)
+        cloudlog.info("BYD lane shadow cleared")
         previous = None  # an onroad dropout keeps the drive's lane-numbering calibration
-      elif result != previous or now-written >= 1_000_000_000:
-        if result != previous:
-          cloudlog.info("BYD lane shadow %s",result)
-        with atomic_write(str(output), overwrite=True) as out:
-          json.dump(dict(result,stamp_ns=now), out)
-        previous,written = result,now
+    elif result != previous or now-written >= 1_000_000_000:
+      if result != previous:
+        cloudlog.info("BYD lane shadow %s",result)
+      with atomic_write(str(output), overwrite=True) as out:
+        json.dump(dict(result,stamp_ns=now), out)
+      previous,written = result,now
 
 
 def main():

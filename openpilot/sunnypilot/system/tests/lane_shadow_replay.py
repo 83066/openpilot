@@ -52,8 +52,10 @@ def main():
   packet["rec_link"] = 12  # not this link nor the next one
   assert sample()["move"] == 0
   packet["rec_link"] = 10
-  packet["front"].append(255)
-  assert sample()["move"] == 0
+  for front in ([0, 255, 255, 255, 0], [0, 0]):
+    packet["front"] = front  # the junction arrows do not align with the digital-track lane numbering
+    r = sample()
+    assert (r["count"], r["goals"], r["actions"], r["move"], r["aligned"], r["signal_qualified"]) == (4, [], [], 0, False, False), r
   packet["front"] = [0, 255, 255, 255]
   ch.leftFork = 2
   assert sample()["move"] == 0
@@ -101,9 +103,13 @@ def urban():
   for _ in range(10):
     r = sample()
   assert r["lanes"] == [2] and r["source"] == "tesla" and r["move"] == -1 and r["signal_qualified"], r
-  packet["link_lanes"] = 4  # the lane list does not describe this link
-  r = sample()
-  assert not r["signal_qualified"] and r["link_lanes"] == 4 and r["link_match"] and not r["lanes_match"] and r["rec_fresh"], r
+  packet["link_lanes"] = 2  # R20 segment 2: the adjacent link's three arrows include a turn pocket
+  ch.rightLaneExists = False
+  for _ in range(10):
+    r = sample()
+  assert (r["reason"], r["count"], r["lanes"], r["goals"], r["actions"], r["move"]) == ("link lanes only", 2, [2], [], [], 0), r
+  assert r["link_match"] and not r["lanes_match"] and not r["aligned"] and not r["signal_qualified"], r
+  ch.rightLaneExists = True
   for missing in (None, 0):  # without a link lane count the list may be an unopened turn pocket on the next link
     packet["link_lanes"] = missing
     assert not sample()["signal_qualified"]

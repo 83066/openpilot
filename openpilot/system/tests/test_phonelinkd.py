@@ -170,3 +170,58 @@ def test_lane_shadow_steady_state_logs_once(monkeypatch, tmp_path):
   assert [m.routeLaneAdvice.direction for m in sent] == [0] * len(steps)
   data = json.loads((tmp_path / "xlink_lane_shadow.json").read_text())
   assert data["reason"] == "link lanes only" and data["uncertain_flags"] == ["blinker"]
+
+
+@pytest.mark.parametrize("loss", ["report_missing", "report_empty", "report_expired", "can_invalid", "ch_disabled", "offroad"])
+def test_lane_shadow_holds_through_unchecked_model_frame(monkeypatch, tmp_path, loss):
+  path = tmp_path / "xlink_lane_shadow.json"
+  result = {"path": 3, "group": -1, "crossed": 0, "crossing_ns": 0, "move": 1, "signal_qualified": True}
+  tracker = Mock()
+  tracker.observe.return_value = result
+  pusher = SimpleNamespace(lane_observation=(GPS_NOW_NS, {"path": 3}))
+  gate = SimpleNamespace(chEnabled=True, blindSpotClearLeft=True, blindSpotClearRight=True,
+                         nearSideTargetLeft=False, nearSideTargetRight=False)
+  car = SimpleNamespace(canValid=True, leftBlindspot=False, rightBlindspot=False, gearShifter="drive", vEgo=10.0)
+  device = SimpleNamespace(started=True)
+  sm = Mock()
+  sm.valid = sm.alive = {"deviceState": True, "carState": True}
+  states = {"deviceState": device, "carState": car, "carStateSP": SimpleNamespace(teslaLaneGate=gate), "modelV2": None}
+  sm.__getitem__ = Mock(side_effect=states.__getitem__)
+  sm.step = -1
+  now = GPS_NOW_NS
+  snapshots = []
+
+  def update(_):
+    nonlocal now
+    sm.step += 1
+    if sm.step:
+      snapshots.append(json.loads(path.read_text()) if path.exists() else None)
+    if sm.step == 4:
+      raise StopIteration
+    now = GPS_NOW_NS + sm.step * 50 * MS
+    sm.updated = {"modelV2": sm.step < 3, "deviceState": loss == "offroad" and sm.step == 3,
+                  "carState": False, "carStateSP": False}
+    sm.all_checks.return_value = sm.step != 1
+    if sm.step == 3:
+      if loss == "report_missing":
+        pusher.lane_observation = None
+      elif loss == "report_empty":
+        pusher.lane_observation = (now, {})
+      elif loss == "report_expired":
+        now = GPS_NOW_NS + 2_000 * MS
+      else:
+        state, attr = {"can_invalid": (car, "canValid"), "ch_disabled": (gate, "chEnabled"), "offroad": (device, "started")}[loss]
+        setattr(state, attr, False)
+
+  sm.update.side_effect = update
+  sent = []
+  monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: sm)
+  monkeypatch.setattr(phonelinkd.messaging, "PubMaster", lambda *_: SimpleNamespace(send=lambda _, msg: sent.append(msg)))
+  monkeypatch.setattr(phonelinkd, "LaneShadow", lambda: tracker)
+  monkeypatch.setattr(phonelinkd, "ch_side_open", lambda *_: True)
+  monkeypatch.setattr(phonelinkd.Paths, "shm_path", lambda: str(tmp_path))
+  with pytest.raises(StopIteration):
+    phonelinkd.sample_loop(ChGpsBridge(lambda: now), pusher)
+  assert [(m.valid, m.routeLaneAdvice.direction) for m in sent] == [(True, 1), (False, 0), (True, 1)]
+  assert tracker.observe.call_count == 2
+  assert snapshots == [dict(result, stamp_ns=GPS_NOW_NS)] * 3 + [None]

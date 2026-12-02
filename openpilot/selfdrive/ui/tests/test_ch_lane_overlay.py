@@ -24,6 +24,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad import ch_lane_overlay as overlay
 from openpilot.selfdrive.ui.sunnypilot.onroad import lane_change_status as hud
 from openpilot.selfdrive.ui.sunnypilot.onroad import model_renderer as sp_model
 from openpilot.selfdrive.ui.sunnypilot.onroad.traffic_control import traffic_card_rect
+from openpilot.sunnypilot.system.lane_fusion_shadow import LaneShadow
 from openpilot.system.ui.lib.multilang import load_translations
 
 RECT = rl.Rectangle(0, 0, 2160, 1080)
@@ -339,6 +340,23 @@ def test_lane_shadow_file_is_fail_safe(tmp_path):
   path.write_text(json.dumps(link_only_shadow()))
   assert overlay.read_lane_shadow(path, now)["goals"] == []
   assert overlay.read_lane_shadow(path, 7_000_000_000) is None  # 2 s old
+
+
+def test_mismatched_junction_arrows_keep_current_lane_strip(tmp_path):
+  path = tmp_path / "xlink_lane_shadow.json"
+  now = 5_000_000_000
+  gate = SimpleNamespace(chEnabled=True, lanesFresh=True, virtualLaneViewRange=65, virtualLaneWidth=3.5,
+                         leftFork=3, rightFork=3, leftLaneExists=False, rightLaneExists=True, navDriverPaused=False)
+  car = SimpleNamespace(leftBlinker=False, rightBlinker=False)
+  model = SimpleNamespace(laneLines=[], laneLineProbs=[], meta=SimpleNamespace(laneChangeState="off"))
+  report = {"path": 3, "front": [0, 0, 0], "segment": 5, "link": 10, "rec_segment": 5, "rec_link": 11, "rec_active": True}
+  for fields, title in (({"count": 2, "group": 7}, "Route: Keep"), ({"link_lanes": 2}, "Road lanes")):
+    result = LaneShadow().observe((now, {**report, **fields}), now, gate, car, model, True, True)
+    path.write_text(json.dumps(dict(result, stamp_ns=now)))
+    data = overlay.read_lane_shadow(path, now)
+    assert data is not None
+    route = overlay.build_lane_strip_state(make_sm(), True, 0, data)["route"]
+    assert (route["title"], route["count"], route["goals"], route["direction"], route["qualified"]) == (title, 2, [], 0, False)
 
 
 def test_lane_shadow_read_is_throttled(tmp_path):

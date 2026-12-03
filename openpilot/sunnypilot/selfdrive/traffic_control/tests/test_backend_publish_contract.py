@@ -68,7 +68,6 @@ def planner(request):
   # Skipping __init__ avoids opening Params or constructing an acados solver.
   result = object.__new__(provider)
   result.CP = ns(longitudinalActuatorDelay=0.2)
-  result.accel_boost = ns(total_boost=0.0)
   result.mpc = ns(solve_time=0.001, source=log.LongitudinalPlan.LongitudinalPlanSource.cruise)
   result.v_desired_trajectory = np.full(17, 8.0)
   result.a_desired_trajectory = np.full(17, 0.5)

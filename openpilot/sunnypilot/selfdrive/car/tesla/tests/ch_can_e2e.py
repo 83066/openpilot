@@ -192,7 +192,7 @@ def run(suspend_ns: int):
     state = gate()
     assert state.laneChangeLeftAllowed and not state.teslaLaneGate.laneStatusFresh, "0x247 must expire after 750 ms"
 
-    # 0x247 side obstacle 7 blocks left; camera-invalid 9 does not; diagnostics decode but never block.
+    # 0x247 side obstacle 7 blocks left; camera-invalid 9 does not; diagnostics decode, and only the 1.25 m mux 4 target blocks.
     can(lane_frame(10, 7))
     state = gate()
     assert not state.laneChangeLeftAllowed and state.laneChangeLeftObstacle and state.laneTurnLeftBlocked, "0x247 7 must block"
@@ -204,7 +204,7 @@ def run(suspend_ns: int):
     lg = gate_state.teslaLaneGate
     # Real HW4 0x239: no left lane over a 34 m view is an explicit no-lane block (no nav: the manual left turn too).
     assert not gate_state.laneChangeLeftAllowed and gate_state.laneChangeRightAllowed and gate_state.laneTurnLeftBlocked
-    assert not gate_state.laneChangeLeftObstacle and not gate_state.laneTurnRightBlocked
+    assert gate_state.laneChangeLeftObstacle and not gate_state.laneTurnRightBlocked  # near side on by default (3 m)
     assert (lg.plannerState, lg.offsetSide, lg.alcInternalState, lg.behaviorReport) == (5, 2, 6, 8), lg
     assert (lg.leftLaneTargetDx, lg.rightLaneTargetDx, lg.carLogAlcState, lg.carLogAlcAbortReason) == (1.25, 0.0, 6, 0), lg
     assert abs(lg.ppOffsetDesiredM - 0.25) < 1e-5 and lg.visualDebugFresh and lg.carLogMux4Fresh and lg.carLogMux0Fresh

@@ -632,10 +632,10 @@ class TestChCan(TestCase):
     self.assertAlmostEqual(gate.ppOffsetDesiredM, 0.25, places=5)
     self.assertTrue(gate.status2Fresh)
     self.assertEqual(gate.rejectedFrames, 0)
-    # The 8-byte 0x24A still drives turn intent, and diagnostics never block a lane change.
+    # The 8-byte 0x24A still drives turn intent. Only the 1.25 m mux 4 target blocks (left, 3 m default); other diagnostics never do.
     self.assertEqual((adapter.turn_signals.ch.direction, gate.turnIntentFresh), ("left", True))
-    self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
-    self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+    self.assertTrue(not state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
+    self.assertTrue(state.laneTurnLeftBlocked and not state.laneTurnRightBlocked)
 
     adapter.observe_can([(BASE + 10 * MS, [car_log_frame(0, alc=3, abort=9), car_log_frame(4, 4095, 3), status2_frame(100)])])
     gate = self.published(adapter, BASE + 11 * MS).teslaLaneGate

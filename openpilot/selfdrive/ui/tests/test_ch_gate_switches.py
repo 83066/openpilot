@@ -56,33 +56,42 @@ def test_mux4_near_side_blocks_only_lane_change_start_and_shows_reason():
     adapter.observe_can([(now, list(frames))])
     adapter.publish_state(state, now)
 
-  update(BASE, close_left, close_left)
-  update(BASE + 400 * MS, car_log_frame(4, left_raw=32, src=2), car_log_frame(4, left_raw=32, dlc=7), car_log_frame(0))
+  # One in-range 1 Hz frame blocks at once at the default 3 m; the 3.06 m right target stays open.
+  update(BASE, close_left)
+  assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+  assert state.laneChangeLeftObstacle  # near side also aborts before crossing
+  assert state.laneTurnLeftBlocked and not state.laneTurnRightBlocked  # explicit CH block, no nearby nav turn
+  assert adapter.lane_gate.ch_available(1, BASE)
+  assert not adapter.lane_gate.ch_available(-1, BASE)
+  assert any('Left: Blocked' in line and '0x5D9' in line for line in hud.lane_change_lines(cs, state, True))
+
+  # The car moves alongside the B-pillar and mux 4 drops to 0: the side holds 1.5 s from that frame, 0 -> 0 never renews it.
+  update(BASE + 400 * MS, car_log_frame(0))
+  update(BASE + 1_000 * MS, car_log_frame(4))
+  assert not state.laneChangeLeftAllowed
+  update(BASE + 2_000 * MS, car_log_frame(4))
+  assert not state.laneChangeLeftAllowed
+  update(BASE + 2_501 * MS)
+  assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed
+  # Foreign-bus and short frames never block.
+  update(BASE + 2_600 * MS, car_log_frame(4, left_raw=32, src=2), car_log_frame(4, left_raw=32, dlc=7))
   assert state.laneChangeLeftAllowed
 
-  update(BASE + 700 * MS, close_left)
+  update(BASE + 2_700 * MS, close_left)
+  assert not state.laneChangeLeftAllowed
+  adapter.lane_gate.service_params(SimpleNamespace(get=lambda key, return_default: 3 if key == "TeslaLaneNearSideDistance" else
+                                                   key != "TeslaLaneNearSideCheck"))
+  adapter.publish_state(state, BASE + 2_700 * MS)
   assert state.laneChangeLeftAllowed
   assert any('Left: Skipped' in line and '0x5D9' in line for line in hud.lane_change_lines(cs, state, True))
   adapter.lane_gate.service_params(SimpleNamespace(get=lambda key, return_default: 3 if key == "TeslaLaneNearSideDistance" else True))
-  adapter.publish_state(state, BASE + 700 * MS)
-  assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-  assert state.laneChangeLeftObstacle  # opted-in near side also aborts before crossing
-  assert state.laneTurnLeftBlocked and not state.laneTurnRightBlocked  # explicit CH block, no nearby nav turn
-  assert adapter.lane_gate.ch_available(1, BASE + 700 * MS)
-  assert not adapter.lane_gate.ch_available(-1, BASE + 700 * MS)
-  assert any('Left: Blocked' in line and '0x5D9' in line for line in hud.lane_change_lines(cs, state, True))
 
-  update(BASE + 1_300 * MS, car_log_frame(4, right_raw=32))
-  assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-  update(BASE + 1_900 * MS, car_log_frame(4, right_raw=32))
+  update(BASE + 3_000 * MS, car_log_frame(4, right_raw=32))
   assert not state.laneChangeRightAllowed and state.laneChangeRightObstacle and state.laneTurnRightBlocked
-  update(BASE + 2_201 * MS)
-  assert state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
   adapter.configure_ch(False, False)
   adapter.configure_ch(True, False)
-  update(BASE + 2_202 * MS, car_log_frame(4, right_raw=32))
+  adapter.publish_state(state, BASE + 3_001 * MS)
   assert state.laneChangeRightAllowed
-
 
 def test_ch_gps_hud_decodes_only_fresh_valid_bus_one_frames():
   adapter = make_adapter()
@@ -170,7 +179,7 @@ def test_settings_switches_reach_adapter():
       a.service_params(params)
       a.publish_state(messaging.new_message('carStateSP').carStateSP)
     for key in tuple(a.lane_gate.checks):
-      enabled = key != "TeslaLaneNearSideCheck"
+      enabled = True  # every check defaults on, near side included
       assert params.get(key, return_default=True) == enabled
       page.can_toggles[key].action_item.toggle._handle_mouse_release(MousePos(0, 0))
       deadline = time.monotonic() + 1
@@ -208,6 +217,7 @@ def test_settings_switches_reach_adapter():
       assert a.turn_signals.ch.enabled and a.turn_signals.auto_overtake.enabled
 
 
+    params.put_bool("TeslaLaneNearSideCheck", True, block=True)  # the loop above switched it off
     distance = page.near_side_distance.action_item
     assert distance.get_displayed_value() == '3 m'
     address, payload, _ = car_log_frame(4, left_raw=56)

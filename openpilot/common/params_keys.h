@@ -153,7 +153,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"TeslaLaneSideCheck", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"TeslaLaneFrontCheck", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"TeslaLaneTtcCheck", {PERSISTENT | BACKUP, BOOL, "1"}},
-    {"TeslaLaneNearSideCheck", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"TeslaLaneNearSideCheck", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"TeslaLaneNearSideDistance", {PERSISTENT | BACKUP, INT, "3"}},
     {"TeslaChCan", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TeslaChTurnSignal", {PERSISTENT | BACKUP, BOOL, "0"}},

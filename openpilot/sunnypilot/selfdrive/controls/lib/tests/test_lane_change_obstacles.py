@@ -146,7 +146,7 @@ class TestObstaclePath(OpenpilotTestCase):
     adapter.publish_state(state, STAMP + 1)
     assert not state.laneChangeRightAllowed  # Availability switch cannot bypass an obstacle.
     assert len(describe_lane_gate(state.teslaLaneGate, 'Right')[0]) == 2
-    assert disabled_check_keys(state.teslaLaneGate.disabledChecksMask) == ['TeslaLanePermissionCheck', 'TeslaLaneNearSideCheck']
+    assert disabled_check_keys(state.teslaLaneGate.disabledChecksMask) == ['TeslaLanePermissionCheck']
     adapter.publish_state(state, STAMP + AUTO_LANE_FRESH_NS + 1)  # both 0x247 and 0x399 expired
     assert state.laneChangeRightAllowed and not state.laneChangeRightObstacle
     adapter.lane_gate.checks['TeslaLanePermissionCheck'] = True
@@ -180,7 +180,7 @@ class TestObstaclePath(OpenpilotTestCase):
         assert getattr(state, f'laneChange{side}Allowed') == (not enabled)
         assert getattr(state, f'laneChange{side}Obstacle') == (enabled and key != 'TeslaLaneRequestCheck')
         assert bool(describe_lane_gate(state.teslaLaneGate, side)[1]) == (not enabled)
-        assert state.teslaLaneGate.disabledChecksMask == CHECK_BITS['TeslaLaneNearSideCheck'] | (0 if enabled else CHECK_BITS[key])
+        assert state.teslaLaneGate.disabledChecksMask == (0 if enabled else CHECK_BITS[key])
       # A second independent blocker still wins when this one is disabled.
       gate.checks[key] = False
       gate.lane_status = 14  # explicit "blind spot occupied"; non-explicit states such as 1 never block

@@ -559,6 +559,11 @@ def main(demo=False):
       elif meta_main.timestamp_eof - phone_nav_eof > PHONE_NAV_HOLD_NS:
         phone_nav_flags = 0
       nav_flags = phone_nav_flags
+      # select_frame() can wait up to 50 ms for the phone reply: gate DesireHelper and nav_decider on the newest 100 Hz state.
+      sm.update(0)
+      cs = sm['carState']
+      sp_fresh = CP.brand == 'tesla' and sm.all_checks(['carStateSP'])
+      sp_state = sm['carStateSP']
       # Phone nav model already steers a nav-owned turn signal; a LaneTurnDesire on top would double the turn. Driver blinkers unaffected.
       # The held flags keep one 50 ms phone timeout from flickering the suppression off mid-turn.
       suppress_lane_turn = (nav_flags & 12) == 12 and sp_fresh and sp_state.teslaLaneGate.navOwned

@@ -198,10 +198,10 @@ class TestTurnSignalPriority(TestCase):
         self.assertEqual(self.ch_left_pulse(auto_lane_status=auto, auto_lane_status_ns=BASE),
                          [] if auto in (11, 13, 15, 21, 22, 23, 26) else [6])
     self.assertEqual(self.ch_left_pulse(lane_status=4, auto_lane_status=7, auto_lane_status_ns=BASE), [])
-    # 0x5D9 mux 4 near-side target: blocks only when its opt-in switch is on.
-    self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}), [6])
-    self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}, TeslaLaneNearSideCheck=True), [])
-    self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Right": BASE}, TeslaLaneNearSideCheck=True), [6])
+    # 0x5D9 mux 4 near-side target: blocks by default, only on its own side, and its switch can turn it off.
+    self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}), [])
+    self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}, TeslaLaneNearSideCheck=False), [6])
+    self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Right": BASE}), [6])
     # Stale or switched-off explicit blocks no longer stop 0x24A.
     self.assertEqual(self.ch_left_pulse(lane_status=29, lane_status_ns=BASE - 800_000_000), [6])
     self.assertEqual(self.ch_left_pulse(lane_status=29, TeslaLanePermissionCheck=False), [6])

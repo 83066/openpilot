@@ -301,7 +301,6 @@ class TeslaChLaneGate:
     self.sm = sm
     self.prefer_log_time = prefer_log_time  # replay: navStateSP freshness on logMonoTime, see sm_fresh
     self.checks = dict.fromkeys(CHECK_KEYS, True)
-    self.checks["TeslaLaneNearSideCheck"] = False
     self.lane_status = 0
     self.lane_status_ns = 0
     self.request_status = 0
@@ -364,10 +363,13 @@ class TeslaChLaneGate:
         self.auto_lane_counter = counter
     key = (address, value & 0xF) if address == CAR_LOG_ADDRESS else address
     previous, previous_ns = self.diagnostics.get(key, (0, 0))
-    if key == (CAR_LOG_ADDRESS, 4) and previous_ns < now_ns and _fresh(previous_ns, now_ns, NEAR_SIDE_TARGET_NS):
+    if key == (CAR_LOG_ADDRESS, 4) and now_ns >= previous_ns:
+      # One 1 Hz frame within range blocks at once. A fresh in-range target that drops to 0 (alongside the B-pillar, out
+      # of the sensor's view) holds the block for NEAR_SIDE_TARGET_NS; a following 0 -> 0 frame never re-stamps it.
+      prev_fresh = 0 < previous_ns < now_ns and _fresh(previous_ns, now_ns, NEAR_SIDE_TARGET_NS)
       for side, shift in (("Left", 28), ("Right", 40)):
         old_dx, new_dx = (previous >> shift) & 0xFFF, (value >> shift) & 0xFFF
-        if 0 < old_dx <= self.near_side_distance_raw and 0 < new_dx <= self.near_side_distance_raw:
+        if 0 < new_dx <= self.near_side_distance_raw or (new_dx == 0 and prev_fresh and 0 < old_dx <= self.near_side_distance_raw):
           self.near_side_target_ns[side] = now_ns
     if key in DIAGNOSTIC_KEYS and now_ns >= previous_ns:
       self.diagnostics[key] = (value, now_ns)

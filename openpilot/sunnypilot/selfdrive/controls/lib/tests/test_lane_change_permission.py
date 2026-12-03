@@ -111,7 +111,7 @@ class TestLanePermission(OpenpilotTestCase):
       assert args == ('cs', True, .5, False, True, *allowed), brand
       assert kwargs == {'lane_change_speed_min': speed, 'left_obstacle': obstacles[0], 'right_obstacle': obstacles[1],
                         'left_turn_blocked': turn_blocked[0], 'right_turn_blocked': turn_blocked[1],
-                        'still_in_origin_lane': None}, (brand, fresh)
+                        'still_in_origin_lane': None, 'suppress_lane_turn': False}, (brand, fresh)
 
     # Fresh CH affirmatively confirming left lane suppresses a false-positive model road-edge block on that side only;
     # solid line, AP inactive, missing adjacent lane, or CH block keeps RELC active.

@@ -9,6 +9,7 @@ See the LICENSE.md file in the root directory for more details.
 from collections.abc import Callable
 from functools import partial
 import gc
+import math
 import os
 os.environ['GMMU'] = '0'
 from tinygrad.device import Device
@@ -36,12 +37,12 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, update_desire_helper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
-from openpilot.selfdrive.modeld.modeld import ChestnutGpuState, get_action_from_model as stock_action_from_model
+from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful, ch_obstacle_avoid
-from openpilot.sunnypilot.modeld_v2.big_model import (SourceBlender, BigReplyLatch, FrameDelayEstimator,
+from openpilot.sunnypilot.modeld_v2.big_model import (SourceBlender, BigReplyLatch, FrameDelayEstimator, get_phone_action_from_model,
                                                       ms_since_eof, nanos_since_boot, select_frame)
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import Decider, MIN_SPEED as NAV_MIN_SPEED, intent_probs
@@ -381,6 +382,10 @@ def main(demo=False):
   # TODO Move smooth seconds to action function
   long_delay = CP.longitudinalActuatorDelay + model.LONG_SMOOTH_SECONDS
   prev_action = log.ModelDataV2.Action()
+  # Phone action clip: 350 deg steering-wheel angle keeps low-speed turns inside the Model Y 360 deg EPAS limit.
+  phone_max_curvature = (math.radians(350.0 / CP.steerRatio) / CP.wheelbase
+                         if CP.brand == 'tesla' and CP.wheelbase > 0 and CP.steerRatio > 0 else None)
+  phone_nav_active = False  # last adopted phone frame ran the navigation model with an active route
 
   DH = DesireHelper()
   nav_decider = Decider()
@@ -530,7 +535,7 @@ def main(demo=False):
         warmup_frames=BIG_WARMUP_FRAMES, current_time_ns=nanos_since_boot, blender=blender,
         action_for=lambda output, lat_t, long_t: (
           model.get_action_from_model(output, prev_action, lat_t, long_t, v_ego, blendful_for(output)) if output is model_output else
-          stock_action_from_model(output, prev_action, lat_t, long_t, v_ego, blendful_for(output))),
+          get_phone_action_from_model(output, prev_action, lat_t, long_t, v_ego, blendful_for(output), phone_max_curvature)),
         action_t=action_t)
       model_output = frame.model_output
       action = log.ModelDataV2.Action(desiredCurvature=float(frame.desired_curvature),
@@ -546,8 +551,13 @@ def main(demo=False):
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
+      nav_flags = latch.navigation_flags(meta_main.timestamp_eof) if latch is not None and frame.big_output is not None else 0
+      if frame.big_output is not None:
+        phone_nav_active = (nav_flags & 12) == 12
+      # Phone nav model already steers a nav-owned turn signal; a LaneTurnDesire on top would double the turn. Driver blinkers unaffected.
+      suppress_lane_turn = phone_nav_active and blender.w >= .5 and sp_fresh and sp_state.teslaLaneGate.navOwned
       update_desire_helper(DH, sm, CP.brand, lane_change_prob, left_edge, right_edge,
-                           modelv2_send.modelV2 if modelv2_send.valid else None)
+                           modelv2_send.modelV2 if modelv2_send.valid else None, suppress_lane_turn=suppress_lane_turn)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
@@ -568,7 +578,6 @@ def main(demo=False):
       sp.cameraToModelMs = camera_to_model_ms
       sp.bigSource = frame.source
       sp.bigDeadlineMs = frame.deadline_ms
-      nav_flags = latch.navigation_flags(meta_main.timestamp_eof) if latch is not None and frame.big_output is not None else 0
       sp.navigationModel = bool(nav_flags & 4)
       sp.navigationActive = bool(nav_flags & 8)
       ready = (nav_enabled and sm.all_checks(['carState', 'carControl']) and sm['carControl'].latActive and

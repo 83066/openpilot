@@ -18,13 +18,16 @@ lane change and overtake do not.
 import math
 import time
 
+import numpy as np
+
 from openpilot.cereal import log
+from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.sunnypilot.common.clock import boottime_ns
 
 LaneChangeState = log.LaneChangeState
 
 PARAM_REFRESH_S = 1.0  # avoid 20 Hz Params disk reads
-MAX_AGE_NS = 1_800_000_000  # entry: tighter than the 2.5 s carLogMux4Fresh window, no 1 Hz tail after the target is gone
+MAX_AGE_NS = 1_200_000_000  # entry: 1 Hz 0x5D9 + ~185 ms BLE p95, no ghost tail after the target is gone
 ACTIVE_MAX_AGE_NS = 2_200_000_000  # hold: one missed 1 Hz frame must not drop the protection
 MIN_EGO_SPEED = 3.0  # m/s, entry only
 MAX_LEAD_DX = 80.0  # m, entry only
@@ -36,6 +39,10 @@ VISION_COVER_M = 12.0  # radar leadOne at or before 0x5D9 dx + this: vision alre
 HAZARD_TTC_S = 6.0
 HAZARD_DX_MIN, HAZARD_HEADWAY_S = 18.0, 1.8
 URGENT_DX, URGENT_TTC_S = 30.0, 3.0  # single-frame fast path
+URGENT_MAX_AGE_NS = 600_000_000  # an older frame never brakes on a single report
+BYPASS_C0_M = 0.45  # ego this far off Tesla's virtual lane center while the model keeps accelerating: already going around
+BYPASS_PLAN_OFFSET_M = 0.55  # model plan this far off the model lane center at the target distance
+BYPASS_X_MIN, BYPASS_X_MAX = 5.0, 30.0  # m
 CONFIRM_MAX_GAP_NS = 2_000_000_000  # two distinct hazard frames must be this close
 FALLBACK_MIN_GAP_NS = 800_000_000  # gate without carLogMux4MonoTime: a changed reading at least this late counts as a new frame
 MAX_CURVATURE = 0.005  # 1/m
@@ -118,6 +125,44 @@ class TeslaChLongSafety:
       if not math.isfinite(curvature) or abs(curvature) > MAX_CURVATURE:
         return "curve"
     return None
+
+  @staticmethod
+  def _bypassing_obstacle(sm, gate, lead_dx: float) -> bool:
+    """The model is not braking and its trajectory, or ego itself, already goes laterally around the 0x5D9 target."""
+    if not (sm.seen['modelV2'] and sm.valid['modelV2']):
+      return False
+    model = sm['modelV2']
+    raw_accel = getattr(getattr(model, 'action', None), 'desiredAcceleration', None)
+    if raw_accel is None or not math.isfinite(float(raw_accel)) or float(raw_accel) < 0.0:
+      return False
+    if getattr(gate, 'lanesFresh', False) and getattr(gate, 'virtualLaneViewRange', 0) > 0:
+      c0 = float(getattr(gate, 'virtualLaneC0', 0.0))
+      if math.isfinite(c0) and abs(c0) >= BYPASS_C0_M:
+        return True
+    try:
+      plan_x, plan_y = np.asarray(model.position.x, dtype=float), np.asarray(model.position.y, dtype=float)
+      lines, probs = model.laneLines, model.laneLineProbs
+      if len(lines) != 4 or len(probs) != 4 or len(plan_x) < 2 or len(plan_x) != len(plan_y):
+        return False
+      left_y, right_y = np.asarray(lines[1].y, dtype=float), np.asarray(lines[2].y, dtype=float)
+      p_left, p_right = float(probs[1]), float(probs[2])
+      line_x = np.asarray(lines[1].x, dtype=float)
+    except (AttributeError, TypeError, ValueError):
+      return False
+    if len(left_y) == 0 or len(left_y) != len(right_y):
+      return False
+    if len(line_x) != len(left_y):
+      line_x = np.asarray(ModelConstants.X_IDXS, dtype=float)
+      if len(line_x) != len(left_y):
+        return False
+    if not (np.all(np.isfinite(plan_x)) and np.all(np.isfinite(plan_y)) and np.all(np.isfinite(left_y)) and
+            np.all(np.isfinite(right_y)) and np.all(np.isfinite(line_x)) and math.isfinite(p_left) and math.isfinite(p_right)):
+      return False
+    if p_left < 0.4 or p_right < 0.4 or not 2.5 <= right_y[0] - left_y[0] <= 4.5:
+      return False
+    x_eval = min(max(lead_dx, BYPASS_X_MIN), BYPASS_X_MAX)
+    offset = float(np.interp(x_eval, plan_x, plan_y)) - float(np.interp(x_eval, line_x, 0.5 * (left_y + right_y)))
+    return math.isfinite(offset) and abs(offset) >= BYPASS_PLAN_OFFSET_M
 
   def _clock_ns(self, sm) -> int:
     """carState logMonoTime shares CLOCK_BOOTTIME with the gate stamp and is replayed with the log, so process_replay stays exact."""
@@ -210,6 +255,8 @@ class TeslaChLongSafety:
     lead_dx, vx_rel = float(gate.leadTargetDx), float(gate.leadTargetVxRel)
     if not (gate.leadTargetVxRelValid and math.isfinite(lead_dx) and math.isfinite(vx_rel)) or lead_dx <= 0.0:
       return self._release("no_lead", v_cruise)
+    if not self._full_stop(cs) and self._bypassing_obstacle(sm, gate, lead_dx):
+      return self._release("bypass", v_cruise)
     if frame_id != self._lead_id:
       # The lead's own speed is fixed when its frame is first seen: v_ego + a stale vx_rel would read a braking ego as a slowing lead.
       # Note: if the lead brakes hard between 1 Hz frames, dead-reckoned dx can be optimistic by up to ~0.5 * a_lead * 1^2 m.
@@ -240,7 +287,8 @@ class TeslaChLongSafety:
       if frame_id != self._hazard_id:
         self._confirmed = self._hazard_id is not None and 0 < sample_ns - self._hazard_ns <= CONFIRM_MAX_GAP_NS
         self._hazard_id, self._hazard_ns = frame_id, sample_ns
-      if not self._confirmed and not (lead_dx <= URGENT_DX and ttc <= URGENT_TTC_S):
+      urgent = lead_dx <= URGENT_DX and ttc <= URGENT_TTC_S and 0 <= age_ns <= URGENT_MAX_AGE_NS
+      if not self._confirmed and not urgent:
         self.active, self.reason, self.v_cap, self._binding = False, "confirming", v_cruise, False
         return v_cruise
 

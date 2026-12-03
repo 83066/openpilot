@@ -104,7 +104,10 @@ def test_source_blender_fade():
 
   for _ in range(3):
     b.step(small, big)                         # 到 w=1.0
-  out = b.step(small, None)                    # 兜底帧：w→0.75，腿 = hold 的 big
+  for _ in range(3):
+    out = b.step(small, None)                  # 1-3 帧超时：w 保持 1.0，原样给 hold 的 big
+    assert b.w == 1.0 and out is big
+  out = b.step(small, None)                    # 第 4 帧兜底：w→0.75，腿 = hold 的 big
   assert b.w == 0.75
   np.testing.assert_allclose(out['plan'], 0.75)
 
@@ -415,7 +418,7 @@ def test_modeld_c3_wiring_source():
   assert "action_t=action_t" in src
   assert "if frame.deadline_ms > 0:" in src
   assert "frame_delay_estimator.update(ms_since_eof(meta_main.timestamp_eof))" in src
-  assert "stock_action_from_model(output, prev_action, lat_t, long_t, v_ego, blendful_for(output))" in src
+  assert "get_phone_action_from_model(output, prev_action, lat_t, long_t, v_ego, blendful_for(output), phone_max_curvature)" in src
   assert "sp.bigActionT = list(action_t)" in src
   assert "camera_to_model_ms = ms_since_eof(meta_main.timestamp_eof)" in src
   assert "sp.bigSource = frame.source" in src and "sp.bigDeadlineMs = frame.deadline_ms" in src

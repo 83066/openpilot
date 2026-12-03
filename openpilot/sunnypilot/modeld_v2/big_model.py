@@ -11,6 +11,9 @@ from typing import NamedTuple
 
 import numpy as np
 
+from openpilot.cereal import log
+from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, get_curvature_from_plan, should_stop, smooth_value
+from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.sunnypilot.common.clock import boottime_ns
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 
@@ -65,24 +68,72 @@ class FrameDelayEstimator:
     self.value = min(max(median(self._samples), 10.), 100.)
 
 
+PHONE_MIN_LAT_CONTROL_SPEED = 0.3
+PHONE_LONG_SMOOTH_SECONDS = 0.3
+PHONE_LONG_RELEASE_SMOOTH_SECONDS = 0.1  # recovering from braking (obstacle cleared, mid-turn) releases faster
+PHONE_LAT_SMOOTH_BP = [2.0, 6.0, 10.0]   # m/s
+PHONE_LAT_SMOOTH_V = [0.12, 0.06, 0.0]   # s: low-speed turns get a short curvature filter, none at cruise
+
+
+def get_phone_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
+                                lat_action_t: float, long_action_t: float, v_ego: float,
+                                blendful: Callable[[float], float] | None = None,
+                                max_curvature: float | None = None) -> log.ModelDataV2.Action:
+  """Phone big-model action: same max(2.5, v_ego)^2 action scaling as the local model (stock 1.0 m/s overshot low-speed
+  turns past the EPAS angle limit), optional steering-limit clip, speed-tapered curvature smoothing, faster brake release."""
+  if 'action' not in model_output:
+    plan = model_output['plan'][0]
+    raw_accel = get_accel_from_plan(plan[:, Plan.VELOCITY][:, 0], plan[:, Plan.ACCELERATION][:, 0], ModelConstants.T_IDXS,
+                                    action_t=long_action_t)
+    desired_curvature = get_curvature_from_plan(plan[:, Plan.T_FROM_CURRENT_EULER][:, 2], plan[:, Plan.ORIENTATION_RATE][:, 2],
+                                                ModelConstants.T_IDXS, v_ego, lat_action_t)
+  else:
+    raw_accel = model_output['action'][0, 1]
+    desired_curvature = model_output['action'][0, 0] / (max(2.5, v_ego))**2
+  if blendful is not None:
+    desired_curvature += blendful(desired_curvature)
+  if max_curvature is not None:
+    desired_curvature = float(np.clip(desired_curvature, -max_curvature, max_curvature))
+
+  stop = should_stop(v_ego, raw_accel)
+  prev_accel = prev_action.desiredAcceleration
+  long_tau = PHONE_LONG_RELEASE_SMOOTH_SECONDS if prev_accel < 0.0 and raw_accel > prev_accel else PHONE_LONG_SMOOTH_SECONDS
+  desired_accel = smooth_value(raw_accel, prev_accel, long_tau)
+  if v_ego > PHONE_MIN_LAT_CONTROL_SPEED:
+    lat_tau = float(np.interp(v_ego, PHONE_LAT_SMOOTH_BP, PHONE_LAT_SMOOTH_V))
+    desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, lat_tau)
+  else:
+    desired_curvature = prev_action.desiredCurvature
+
+  return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel),
+                                shouldStop=bool(stop))
+
+
 class SourceBlender:
   """全头交叉淡入：w=1 直通大模型输出、w=0 直通小模型输出，切换沿 fade_frames 线性过渡。
 
   兜底帧没有当帧大模型输出，淡出腿用最近一次大模型输出（hold），保证过渡连续；
+  满权重时先 hold_frames 帧原样保持最近大模型输出（手机 1-3 帧超时抖动不混入无导航小模型），之后才淡出。
   稳定态不做任何滤波（性能优先：直通原值）。
   """
-  def __init__(self, fade_frames: int = 10):  # 10 帧 = 0.5 s @20 Hz
+  def __init__(self, fade_frames: int = 10, hold_frames: int = 3):  # 10 帧 = 0.5 s、3 帧 = 150 ms @20 Hz
     self._step = 1.0 / fade_frames
+    self._hold_frames = hold_frames
+    self._missed = 0
     self.w = 0.0
     self.big_last: dict[str, np.ndarray] | None = None
 
   def step(self, small: dict[str, np.ndarray], big: dict[str, np.ndarray] | None) -> dict[str, np.ndarray]:
     if big is not None:
+      self._missed = 0
       self.big_last = big
       self.w = min(1.0, self.w + self._step)
       leg = big
     else:
-      self.w = max(0.0, self.w - self._step)
+      if self.big_last is not None and self.w >= 1.0 and self._missed < self._hold_frames:
+        self._missed += 1
+      else:
+        self.w = max(0.0, self.w - self._step)
       leg = self.big_last
     if leg is None or self.w <= 0.0:
       return small

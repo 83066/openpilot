@@ -81,7 +81,8 @@ def still_in_origin_lane(DH, measurements: dict) -> bool | None:
   return None
 
 
-def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge: bool, right_edge: bool, model=None) -> None:
+def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge: bool, right_edge: bool, model=None,
+                         suppress_lane_turn: bool = False) -> None:
   """modeld wiring: Tesla gates lane changes and junction turns on fresh explicit carStateSP CH blocks.
   model: this frame's modelV2 (modeld publishes it, so sm does not carry it) for lane-crossing geometry."""
   tesla = brand == 'tesla'
@@ -102,7 +103,7 @@ def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge:
             right_obstacle=tesla and fresh and permission.laneChangeRightObstacle,
             left_turn_blocked=tesla and fresh and permission.laneTurnLeftBlocked,
             right_turn_blocked=tesla and fresh and permission.laneTurnRightBlocked,
-            still_in_origin_lane=in_origin)
+            still_in_origin_lane=in_origin, suppress_lane_turn=suppress_lane_turn)
 
 
 class DesireHelper:
@@ -147,7 +148,7 @@ class DesireHelper:
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
              left_lane_allowed=True, right_lane_allowed=True, lane_change_speed_min=LANE_CHANGE_SPEED_MIN,
              left_obstacle=False, right_obstacle=False, left_turn_blocked=False, right_turn_blocked=False,
-             still_in_origin_lane: bool | None = None):
+             still_in_origin_lane: bool | None = None, suppress_lane_turn: bool = False):
     self.still_in_origin_lane = still_in_origin_lane
     self.alc.update_params()
     self.lane_turn_controller.update_params()
@@ -162,7 +163,8 @@ class DesireHelper:
     # Lane turn controller update
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego,
-                                               active=lateral_active and not committed, steering_pressed=carstate.steeringPressed,
+                                               active=lateral_active and not committed and not suppress_lane_turn,
+                                               steering_pressed=carstate.steeringPressed,
                                                left_blocked=left_turn_blocked, right_blocked=right_turn_blocked)
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 

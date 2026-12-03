@@ -1,12 +1,10 @@
 import raylib_nb as rl
-from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.selfdrive.ui.widgets.pairing_dialog import PairingDialog
 from openpilot.system.ui.lib.application import gui_app, FontWeight, get_font_scale
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.wrap_text import wrap_text
-from openpilot.system.ui.widgets import Widget
-from openpilot.system.ui.widgets.confirm_dialog import alert_dialog
+from openpilot.system.ui.widgets import Widget, DialogResult
+from openpilot.system.ui.widgets.confirm_dialog import alert_dialog, ConfirmDialog
 from openpilot.system.ui.widgets.button import Button, ButtonStyle
 from openpilot.system.ui.widgets.label import Label
 
@@ -15,7 +13,9 @@ class SetupWidget(Widget):
   def __init__(self):
     super().__init__()
     self._open_settings_callback = None
-    self._pair_device_btn = Button(lambda: tr("Pair device"), self._show_pairing, button_style=ButtonStyle.PRIMARY)
+    self._always_offroad_btn = Button("", self._handle_always_offroad, button_style=ButtonStyle.DANGER, border_radius=40)
+    self._always_offroad_prompt_label = Label("点击进入", font_size=60, font_weight=FontWeight.MEDIUM)
+    self._always_offroad_mode_label = Label("", font_size=75, font_weight=FontWeight.BOLD)
     self._open_settings_btn = Button(lambda: tr("Open"), lambda: self._open_settings_callback() if self._open_settings_callback else None,
                                      button_style=ButtonStyle.PRIMARY)
     self._firehose_label = Label(lambda: tr("Firehose Mode"), font_weight=FontWeight.MEDIUM, font_size=64)
@@ -31,29 +31,24 @@ class SetupWidget(Widget):
       self._render_firehose_prompt(rect)
 
   def _render_registration(self, rect: rl.Rectangle):
-    """Render registration prompt."""
+    """Render the Always Offroad mode switch on the setup card."""
 
     rl.draw_rectangle_rounded(rl.Rectangle(rect.x, rect.y, rect.width, rect.height), 0.03, 20, rl.Color(51, 51, 51, 255))
 
-    x = rect.x + 64
-    y = rect.y + 48
-    w = rect.width - 128
+    x = rect.x + 80
+    w = rect.width - 160
+    always_offroad = ui_state.params.get_bool("OffroadMode")
+    self._always_offroad_mode_label.set_text("行驶模式" if always_offroad else "设置模式")
+    self._always_offroad_btn.set_button_style(ButtonStyle.PRIMARY if always_offroad else ButtonStyle.DANGER)
 
-    # Title
-    font = gui_app.font(FontWeight.BOLD)
-    rl.draw_text_ex(font, tr("Finish Setup"), rl.Vector2(x, y), 75, 0, rl.WHITE)
-    y += 113  # 75 + 38 spacing
+    button_rect = rl.Rectangle(x, rect.y + 80, w, max(0, rect.height - 160))
+    self._always_offroad_btn.render(button_rect)
 
-    # Description
-    desc = tr("Pair your device with comma connect (connect.comma.ai) and claim your comma prime offer.")
-    light_font = gui_app.font(FontWeight.NORMAL)
-    wrapped = wrap_text(light_font, desc, 50, int(w))
-    for line in wrapped:
-      rl.draw_text_ex(light_font, line, rl.Vector2(x, y), 50, 0, rl.WHITE)
-      y += 50 * get_font_scale()
-
-    button_rect = rl.Rectangle(x, y + 30, w, 200)
-    self._pair_device_btn.render(button_rect)
+    # Match the title/description spacing used by the Prime card.
+    text_block_height = 230
+    text_y = button_rect.y + (button_rect.height - text_block_height) / 2
+    self._always_offroad_prompt_label.render(rl.Rectangle(x, text_y, w, 90))
+    self._always_offroad_mode_label.render(rl.Rectangle(x, text_y + 140, w, 90))
 
   def _render_firehose_prompt(self, rect: rl.Rectangle):
     """Render firehose prompt widget."""
@@ -89,10 +84,17 @@ class SetupWidget(Widget):
     self._open_settings_btn.render(button_rect)
 
   @staticmethod
-  def _show_pairing():
-    if not system_time_valid():
-      dlg = alert_dialog(tr("Please connect to Wi-Fi to complete initial pairing"))
-      gui_app.push_widget(dlg)
+  def _handle_always_offroad():
+    if ui_state.engaged:
+      gui_app.push_widget(alert_dialog(tr("Disengage to Enter Always Offroad Mode")))
       return
 
-    gui_app.push_widget(PairingDialog())
+    offroad_mode = ui_state.params.get_bool("OffroadMode")
+    prompt = tr("Are you sure you want to exit Always Offroad mode?") if offroad_mode else \
+             tr("Are you sure you want to enter Always Offroad mode?")
+
+    def set_always_offroad(result: int):
+      if result == DialogResult.CONFIRM and not ui_state.engaged:
+        ui_state.params.put_bool("OffroadMode", not offroad_mode)
+
+    gui_app.push_widget(ConfirmDialog(prompt, tr("Confirm"), callback=set_always_offroad))

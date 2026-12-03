@@ -89,10 +89,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.mpc.set_weights(prev_accel_constraint, personality=sm['selfdriveState'].personality)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-      self.mpc.update(sm['modelV2'], sm['radarState'], personality=sm['selfdriveState'].personality)
+      self.mpc.update(sm['modelV2'], self.radar_state, personality=sm['selfdriveState'].personality)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
-      self.mpc.update(None, sm['radarState'], personality=sm['selfdriveState'].personality)
+      self.mpc.update(None, self.radar_state, personality=sm['selfdriveState'].personality)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
@@ -114,7 +114,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt, self.cruise_decel_limit(A_CRUISE_MIN))
+    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt, self.scc.cruise_decel_limit(A_CRUISE_MIN))
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
@@ -142,7 +142,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     longitudinalPlan.accels = self.a_desired_trajectory.tolist()
     longitudinalPlan.jerks = self.j_desired_trajectory.tolist()
 
-    longitudinalPlan.hasLead = sm['radarState'].leadOne.present
+    longitudinalPlan.hasLead = self.lead_radar_state(sm).leadOne.present
     longitudinalPlan.longitudinalPlanSource = self.mpc.source
     longitudinalPlan.fcw = self.fcw
 

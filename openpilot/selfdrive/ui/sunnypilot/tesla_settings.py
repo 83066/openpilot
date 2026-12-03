@@ -41,9 +41,10 @@ TITLES = {
 }
 
 CH_LONG_SAFETY_DESC = tr_noop(
-  "Conservative speed-cap backup using 1 Hz CH CAN 0x5D9 in-lane lead distance and relative speed when the vision model misses or " +
-  "significantly overestimates a slower or stopped vehicle ahead. Does not replace model lead detection; automatically yields " +
-  "during lane changes, overtakes, tight curves, or driver pedal input. Requires CH CAN Frames. Off by default.")
+  "Backup that hands the 1 Hz CH CAN 0x5D9 in-lane lead to the longitudinal planner as a lead when the vision model and radar miss, " +
+  "or significantly overestimate the distance to, a slower or stopped vehicle ahead; the planner then follows it or stops behind it " +
+  "like any other lead. Does not replace model lead detection; automatically yields during lane changes, overtakes, tight curves, " +
+  "or driver pedal input. Requires CH CAN Frames. Off by default.")
 
 CAN_CHECK_KEYS = ("TeslaLanePermissionCheck", "TeslaLaneRequestCheck", "TeslaLaneSideCheck", "TeslaLaneFrontCheck",
                   "TeslaLaneTtcCheck", "TeslaLaneNearSideCheck")

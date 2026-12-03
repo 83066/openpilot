@@ -9,9 +9,10 @@ from openpilot.cereal import messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
+from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
-from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_long_safety import TeslaChLongSafety
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_lead import TeslaChLead, VISION_COVER_M
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
@@ -21,13 +22,16 @@ LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
 
 
 class LongitudinalPlannerSP:
+  radar_state = None  # the radarState every MPC / lead reader uses this cycle, set by update() (see effective_radar_state)
+
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
     self.events_sp = EventsSP()
     self.resolver = SpeedLimitResolver()
     self.scc = SmartCruiseControl()
     self.tesla_resolver = SpeedLimitResolver("Tesla") if CP.brand == "tesla" else None
     self.sla = SpeedLimitAssist(CP, CP_SP)
-    self.tesla_ch_long_safety = TeslaChLongSafety() if CP.brand == "tesla" else None
+    self.tesla_ch_lead = TeslaChLead() if CP.brand == "tesla" else None
+    self._ch_radar_msg = None
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
     self.source = LongitudinalPlanSource.cruise
     self.e2e_alerts_helper = E2EAlertsHelper()
@@ -57,13 +61,8 @@ class LongitudinalPlannerSP:
     self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)
 
-    # CH 0x5D9 safety envelope: a candidate cap on the cruise target, so the planner's own accel smoothing handles release.
-    v_cruise_cap = v_cruise
-    if self.tesla_ch_long_safety is not None:
-      v_cruise_cap = self.tesla_ch_long_safety.update(sm, long_enabled, long_override, v_cruise)
-
     targets = {
-      LongitudinalPlanSource.cruise: (v_cruise_cap, a_ego),
+      LongitudinalPlanSource.cruise: (v_cruise, a_ego),
       LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
@@ -73,17 +72,40 @@ class LongitudinalPlannerSP:
     self.output_v_target, self.output_a_target = targets[self.source]
     return self.output_v_target, self.output_a_target
 
-  def ch_safety_decel_limit(self, a_min: float) -> float:
-    """a_min lowered to the CH 0x5D9 envelope's decel while that envelope binds (used by every backend)."""
-    return a_min if self.tesla_ch_long_safety is None else self.tesla_ch_long_safety.decel_limit(a_min)
+  def effective_radar_state(self, sm: messaging.SubMaster):
+    """radarState with the active CH 0x5D9 lead as leadOne, computed once per cycle; sm['radarState'] itself when nothing changes.
 
-  def cruise_decel_limit(self, a_min: float) -> float:
-    """Most negative cruise accel the planner may use: SCC curve control and the CH safety envelope only ever lower it."""
-    return self.ch_safety_decel_limit(self.scc.cruise_decel_limit(a_min))
+    modelProb 0 keeps the lead on the MPC's radar-only path (never fused with modelV2.leadsV3) and out of FCW (needs modelProb > 0.9).
+    A radar leadOne that is closer than (or within VISION_COVER_M of) the CH lead is already the right lead: nothing changes.
+    """
+    radar = sm['radarState']
+    ch = self.tesla_ch_lead
+    if ch is None:
+      return radar
+    v_cruise = min(sm['carState'].vCruise, V_CRUISE_MAX) * CV.KPH_TO_MS
+    ch.update(sm, sm['carControl'].enabled, sm['carControl'].cruiseControl.override, v_cruise)
+    if not ch.active or (radar.leadOne.present and radar.leadOne.dRel <= ch.d_rel + VISION_COVER_M):
+      return radar
+    msg = messaging.new_message('radarState')
+    msg.radarState = radar  # real capnp copy; every other field (errors, leadTwo, ...) stays as the radar sent it
+    if radar.leadOne.present and (not radar.leadTwo.present or radar.leadOne.dRel < radar.leadTwo.dRel):
+      msg.radarState.leadTwo = radar.leadOne
+    rs = msg.radarState
+    lead = rs.init('leadOne')
+    lead.present, lead.dRel, lead.yRel, lead.vLead, lead.vLeadK = True, ch.d_rel, 0.0, ch.v_lead, ch.v_lead
+    lead.vRel, lead.aLeadK, lead.aLeadTau = ch.v_lead - float(sm['carState'].vEgo), 0.0, _LEAD_ACCEL_TAU
+    lead.modelProb, lead.radar = 0.0, False
+    self._ch_radar_msg = msg  # keep the builder's message alive
+    return rs
+
+  def lead_radar_state(self, sm: messaging.SubMaster):
+    """For publish(): the cycle's effective radarState (sm's own when publish runs without a planner update)."""
+    return sm['radarState'] if self.radar_state is None else self.radar_state
 
   def update(self, sm: messaging.SubMaster) -> None:
-    if self.tesla_ch_long_safety is not None:
-      self.tesla_ch_long_safety.refresh_params()
+    if self.tesla_ch_lead is not None:
+      self.tesla_ch_lead.refresh_params()
+    self.radar_state = self.effective_radar_state(sm)  # before any backend reads a lead or runs its MPC
 
     self.events_sp.clear()
     self._update_backend(sm)

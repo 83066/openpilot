@@ -197,7 +197,7 @@ class LegacyCruiseLongitudinalMpc:
     self.solution_status = 0
     self.solve_time = 0.0
     self.x0 = np.zeros(3)
-    self.cruise_min_accel = CRUISE_MIN_ACCEL  # the planner lowers it while the CH 0x5D9 safety envelope binds
+    self.cruise_min_accel = CRUISE_MIN_ACCEL
     self.set_weights()
 
   def _scale_legacy_jerk_cost(self, jerk_cost: float) -> float:

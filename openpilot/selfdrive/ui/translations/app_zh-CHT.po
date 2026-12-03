@@ -1647,8 +1647,8 @@ msgstr "開啟 CH CAN 後，同側連續兩幀回報選定距離內的目標，�
 msgid "0x5D9 Longitudinal Safety Assist (Trial)"
 msgstr "0x5D9 縱向輔助安全（試用）"
 
-msgid "Conservative speed-cap backup using 1 Hz CH CAN 0x5D9 in-lane lead distance and relative speed when the vision model misses or significantly overestimates a slower or stopped vehicle ahead. Does not replace model lead detection; automatically yields during lane changes, overtakes, tight curves, or driver pedal input. Requires CH CAN Frames. Off by default."
-msgstr "當視覺大模型漏檢或明顯高估前方慢車/靜止車距離時，利用 1 Hz 的 CH CAN 0x5D9 本車道前車距離與相對速度提供保守限速兜底。不取代大模型前車識別；變換車道、超車、急彎或駕駛員踩踏板時自動讓行。需要開啟 CH CAN 報文。預設關閉。"
+msgid "Backup that hands the 1 Hz CH CAN 0x5D9 in-lane lead to the longitudinal planner as a lead when the vision model and radar miss, or significantly overestimate the distance to, a slower or stopped vehicle ahead; the planner then follows it or stops behind it like any other lead. Does not replace model lead detection; automatically yields during lane changes, overtakes, tight curves, or driver pedal input. Requires CH CAN Frames. Off by default."
+msgstr "當視覺大模型和雷達漏檢或明顯高估前方慢車/靜止車距離時，把 1 Hz 的 CH CAN 0x5D9 本車道前車作為前車交給縱向規劃，由規劃器像對待其他前車一樣跟車或在其後停車。不取代大模型前車識別；變換車道、超車、急彎或駕駛員踩踏板時自動讓行。需要開啟 CH CAN 報文。預設關閉。"
 
 msgid "0x5D9 Front-Side Distance"
 msgstr "0x5D9 車頭側方距離閾值"

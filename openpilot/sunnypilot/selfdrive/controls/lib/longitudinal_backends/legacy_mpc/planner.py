@@ -15,7 +15,6 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_backends.legacy_mpc.contract import (
   LongitudinalPlanSource, T_IDXS as T_IDXS_MPC,
 )
-from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_backends.legacy_mpc.long_mpc import CRUISE_MIN_ACCEL
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 
 
@@ -117,8 +116,7 @@ class LegacyLongitudinalPlanner(LongitudinalPlannerSP):
     # Preserve the final rs408 inactive/reset path byte-for-byte. The robust
     # condensing fallback is only allowed once longitudinal control is active.
     self.mpc.set_recovery_enabled(sm['carControl'].longActive)
-    self.mpc.cruise_min_accel = self.ch_safety_decel_limit(CRUISE_MIN_ACCEL)
-    self.mpc.update(sm['radarState'], v_cruise, personality=sm['selfdriveState'].personality)
+    self.mpc.update(self.radar_state, v_cruise, personality=sm['selfdriveState'].personality)
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
     self.j_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC[:-1], self.mpc.j_solution)
@@ -166,7 +164,7 @@ class LegacyLongitudinalPlanner(LongitudinalPlannerSP):
     longitudinalPlan.accels = self.a_desired_trajectory.tolist()
     longitudinalPlan.jerks = self.j_desired_trajectory.tolist()
 
-    longitudinalPlan.hasLead = sm['radarState'].leadOne.present
+    longitudinalPlan.hasLead = self.lead_radar_state(sm).leadOne.present
     longitudinalPlan.longitudinalPlanSource = self.mpc.source
     longitudinalPlan.fcw = self.fcw
 

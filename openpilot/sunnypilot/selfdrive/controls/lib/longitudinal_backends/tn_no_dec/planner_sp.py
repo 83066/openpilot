@@ -38,7 +38,7 @@ class LongitudinalPlannerSP(UpstreamLongitudinalPlannerSP):
     self.mpc_accel_seed = self.a_desired
 
     self.accel_controller.update(
-      sm['radarState'], base_speed=self.output_v_target, v_ego=sm['carState'].vEgo, a_ego=sm['carState'].aEgo,
+      self.radar_state, base_speed=self.output_v_target, v_ego=sm['carState'].vEgo, a_ego=sm['carState'].aEgo,
       follow_personality=sm['selfdriveState'].personality, acc_selected=not is_e2e,
       engaged=not reset_state and not force_decel, cruise_initialized=sm['carState'].vCruise != V_CRUISE_UNSET,
       stock_accel_max=stock_accel_max if self.allow_throttle else 0.0,

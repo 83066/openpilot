@@ -141,6 +141,13 @@ class SM(dict):
   pass
 
 
+def no_nav_sm():
+  """A SubMaster stand-in with no navStateSP data: manual-turn nav rules never block on it."""
+  sm = SM()
+  sm.valid = {"navStateSP": False}
+  return sm
+
+
 class FakeParams:
   def __init__(self, **values):
     self.values = values
@@ -289,7 +296,8 @@ class TestChCan(TestCase):
         self.assertEqual(tuple(adapter.lane_gate.ch_available(d, BASE + 1) for d in (-1, 1)), expected)
         if lane in (8, 9, 10, 16):
           self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
-          self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+          # No nav: an explicit CH lane-change block also blocks a manual turn that way.
+          self.assertEqual((not state.laneTurnLeftBlocked, not state.laneTurnRightBlocked), expected)
         if lane == 10:
           for side, allowed in zip(("Left", "Right"), expected, strict=True):
             blocks, _ = describe_lane_gate(gate, side)
@@ -484,28 +492,29 @@ class TestChCan(TestCase):
         self.assertTrue(adapter.lane_gate.ch_available(-1, BASE + 1) and adapter.lane_gate.ch_available(1, BASE + 1))
         for side in ("Left", "Right"):
           self.assertEqual(describe_lane_gate(state.teslaLaneGate, side), ([], []))
-    # 11/16 (lane marking type) block that side's lane-change start under TeslaLanePermissionCheck without flagging side obstacle/turn block.
+    # 11/16 (lane marking type) block that side's lane-change start under TeslaLanePermissionCheck without flagging a side obstacle;
+    # with no nearby nav turn they block a manual turn that way too.
     for request, blocked_side, expected in ((11, "Left", (False, True)), (16, "Right", (True, False))):
       with self.subTest(request=request):
         adapter = make_adapter()
         state = self.gate_state(adapter, [lane_frame(10, request), auto_frame(0)])
         self.assertEqual((state.laneChangeLeftAllowed, state.laneChangeRightAllowed), expected)
         self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
-        self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+        self.assertEqual((not state.laneTurnLeftBlocked, not state.laneTurnRightBlocked), expected)
         blocks, _ = describe_lane_gate(state.teslaLaneGate, blocked_side)
         self.assertTrue(blocks and blocks[0].startswith(f"0x247 request status={request}: "), blocks)
         adapter.lane_gate.checks["TeslaLanePermissionCheck"] = False
         skipped = self.published(adapter, BASE + 1)
         self.assertTrue(skipped.laneChangeLeftAllowed and skipped.laneChangeRightAllowed)
 
-  def test_0x247_slow_target_keeps_request_switch_and_does_not_block_turns(self):
+  def test_0x247_slow_target_keeps_request_switch_and_is_not_an_obstacle(self):
     for request, side in ((20, "Left"), (21, "Right")):
       with self.subTest(request=request):
         state = self.gate_state(make_adapter(), [lane_frame(10, request)])
         self.assertFalse(getattr(state, f"laneChange{side}Allowed"))
         # A slow target blocks the start only; it is not a physical obstacle, so it never aborts a lane change mid-way.
         self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
-        self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+        self.assertEqual((state.laneTurnLeftBlocked, state.laneTurnRightBlocked), (side == "Left", side == "Right"))  # no nav
         self.assertEqual(describe_lane_gate(state.teslaLaneGate, side)[0],
                          [f"0x247 request status={request}: {side} target vehicle too slow"])
         state = self.gate_state(make_adapter(), [lane_frame(10, request)], TeslaLaneSideCheck=False)

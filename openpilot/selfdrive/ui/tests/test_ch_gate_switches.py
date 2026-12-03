@@ -6,7 +6,7 @@ from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.cereal import messaging
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import BASE, CH, MS, car_log_frame, make_adapter
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import BASE, CH, MS, car_log_frame, make_adapter, no_nav_sm
 from openpilot.selfdrive.ui.sunnypilot.onroad import lane_change_status as hud
 
 
@@ -19,7 +19,7 @@ def test_each_obstacle_switch_both_sides():
                               ('TeslaLaneSideCheck', 12, 0), ('TeslaLaneSideCheck', 13, 0), ('TeslaLaneSideCheck', 15, 0),
                               ('TeslaLaneSideCheck', 0, 15), ('TeslaLaneSideCheck', 0, 16),
                               ('TeslaLaneTtcCheck', 0, 23), ('TeslaLaneTtcCheck', 0, 25)]:
-    a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+    a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), no_nav_sm())
     a.lane_gate.lane_status, a.lane_gate.lane_status_ns = 10, 1_000_000_000
     a.lane_gate.request_status, a.lane_gate.auto_lane_status, a.lane_gate.auto_lane_status_ns = request, status, 1_000_000_000
     side = 'Left' if request in (20, 7, 8, 10) or status in (11, 13, 15, 22, 23) else 'Right'
@@ -66,7 +66,8 @@ def test_mux4_near_side_blocks_only_lane_change_start_and_shows_reason():
   adapter.lane_gate.service_params(SimpleNamespace(get=lambda key, return_default: 3 if key == "TeslaLaneNearSideDistance" else True))
   adapter.publish_state(state, BASE + 700 * MS)
   assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-  assert not state.laneTurnLeftBlocked and state.laneChangeLeftObstacle  # opted-in near side also aborts before crossing
+  assert state.laneChangeLeftObstacle  # opted-in near side also aborts before crossing
+  assert state.laneTurnLeftBlocked and not state.laneTurnRightBlocked  # explicit CH block, no nearby nav turn
   assert adapter.lane_gate.ch_available(1, BASE + 700 * MS)
   assert not adapter.lane_gate.ch_available(-1, BASE + 700 * MS)
   assert any('Left: Blocked' in line and '0x5D9' in line for line in hud.lane_change_lines(cs, state, True))
@@ -74,7 +75,7 @@ def test_mux4_near_side_blocks_only_lane_change_start_and_shows_reason():
   update(BASE + 1_300 * MS, car_log_frame(4, right_raw=32))
   assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
   update(BASE + 1_900 * MS, car_log_frame(4, right_raw=32))
-  assert not state.laneChangeRightAllowed and state.laneChangeRightObstacle and not state.laneTurnRightBlocked
+  assert not state.laneChangeRightAllowed and state.laneChangeRightObstacle and state.laneTurnRightBlocked
   update(BASE + 2_201 * MS)
   assert state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
   adapter.configure_ch(False, False)
@@ -160,7 +161,7 @@ def test_settings_switches_reach_adapter():
       if default is not None and params.get(key) is None:
         params.put(key, default, block=True)
     page = TeslaSettings()
-    a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+    a = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), no_nav_sm())
     a._startup_configured = True
     a.ambient = None
 

@@ -202,7 +202,9 @@ def run(suspend_ns: int):
         (0x239, bytes.fromhex("52225b7e7b7dfab0"), CH), (0x239, bytes(8), 0))  # real HW4 0x239; bus 0 copy ignored
     gate_state = gate()
     lg = gate_state.teslaLaneGate
-    assert gate_state.laneChangeLeftAllowed and gate_state.laneChangeRightAllowed and not gate_state.laneTurnLeftBlocked
+    # Real HW4 0x239: no left lane over a 34 m view is an explicit no-lane block (no nav: the manual left turn too).
+    assert not gate_state.laneChangeLeftAllowed and gate_state.laneChangeRightAllowed and gate_state.laneTurnLeftBlocked
+    assert not gate_state.laneChangeLeftObstacle and not gate_state.laneTurnRightBlocked
     assert (lg.plannerState, lg.offsetSide, lg.alcInternalState, lg.behaviorReport) == (5, 2, 6, 8), lg
     assert (lg.leftLaneTargetDx, lg.rightLaneTargetDx, lg.carLogAlcState, lg.carLogAlcAbortReason) == (1.25, 0.0, 6, 0), lg
     assert abs(lg.ppOffsetDesiredM - 0.25) < 1e-5 and lg.visualDebugFresh and lg.carLogMux4Fresh and lg.carLogMux0Fresh

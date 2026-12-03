@@ -6,6 +6,7 @@ from openpilot.cereal import messaging, log
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import no_nav_sm
 
 
 class TestTurnVeto(TestCase):
@@ -111,7 +112,8 @@ class TestTurnVeto(TestCase):
     self.assertIn(log.Desire.laneChangeLeft, self.run_tesla())
 
   def test_ch_turn_semantics_freshness_and_navigation_cancel(self):
-    adapter = TeslaCardAdapter('tesla', S(CS=None), {})
+    # CH reception is off (configure_ch not called): only physical obstructions and nav gate laneTurn*Blocked.
+    adapter = TeslaCardAdapter('tesla', S(CS=None), no_nav_sm())
     state = messaging.new_message('carStateSP').carStateSP
     adapter.lane_gate.lane_status_ns = 1_000_000_000
     for status in range(64):
@@ -152,8 +154,9 @@ class TestTurnVeto(TestCase):
     self.assertTrue(state.laneTurnRightBlocked)
 
   def test_turn_available_is_the_physical_turn_veto(self):
-    """The navigation junction-turn tap uses turn_available: the same physical-obstruction semantics as laneTurn*Blocked."""
-    adapter = TeslaCardAdapter('tesla', S(CS=None), {})
+    """The navigation junction-turn tap uses turn_available: physical obstructions only. With CH lane-change blocks out of
+    play (CH reception off) and no nav, laneTurn*Blocked reduces to the same verdict."""
+    adapter = TeslaCardAdapter('tesla', S(CS=None), no_nav_sm())
     gate = adapter.lane_gate
     state = messaging.new_message('carStateSP').carStateSP
     now = 1_000_000_001

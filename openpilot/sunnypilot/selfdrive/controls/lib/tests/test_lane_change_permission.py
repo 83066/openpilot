@@ -7,14 +7,14 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneCha
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import lane_frame
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import lane_frame, no_nav_sm
 
 STAMP = 1_000_000_000
 
 
 class TestLanePermission(OpenpilotTestCase):
   def test_ch_availability_all_states_expiry_and_source(self):
-    adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+    adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), no_nav_sm())
     adapter.ambient = Mock()
     adapter.configure_ch(True, False)
     state = messaging.new_message('carStateSP').carStateSP
@@ -22,13 +22,14 @@ class TestLanePermission(OpenpilotTestCase):
       adapter.observe_can([(STAMP + status, [lane_frame(status)])])
       adapter.publish_state(state, STAMP + 100)
       # Explicit blind-spot / side-blocked, NO_LANES (3), and directional/line availability states (8/9/16) restrict permission;
-      # only obstacle/side-blocked states (14/29/30/36) raise obstacle or turn blocks.
+      # only obstacle/side-blocked states (14/29/30/36) raise obstacle blocks. With CH enabled and no nearby nav turn, every
+      # explicit lane-change block also blocks a manual turn that way.
       assert state.laneChangeLeftAllowed == (status not in (3, 9, 14, 16, 29, 36)), status
       assert state.laneChangeRightAllowed == (status not in (3, 8, 14, 16, 30, 36)), status
       assert state.laneChangeLeftObstacle == (status in (14, 29, 36)), status
       assert state.laneChangeRightObstacle == (status in (14, 30, 36)), status
-      assert state.laneTurnLeftBlocked == (status in (14, 29, 36)), status
-      assert state.laneTurnRightBlocked == (status in (14, 30, 36)), status
+      assert state.laneTurnLeftBlocked == (not state.laneChangeLeftAllowed), status
+      assert state.laneTurnRightBlocked == (not state.laneChangeRightAllowed), status
       for side, available in (('Left', (8, 10, 27)), ('Right', (9, 10, 28))):
         blocks, ignored = describe_lane_gate(state.teslaLaneGate, side)
         shown = [r for r in blocks + ignored if r.startswith(f'0x247 availability={status}:')]
@@ -199,7 +200,7 @@ class TestLanePermission(OpenpilotTestCase):
         assert dh.lane_change_state == LaneChangeState.preLaneChange  # a fresh blinker starts a new request
 
   def test_old_party_status_is_not_a_blocker(self):
-    adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+    adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), no_nav_sm())
     adapter.ambient = Mock()
     adapter.lighting_parser = None
     adapter.configure_ch(True, False)
@@ -217,7 +218,7 @@ class TestLanePermission(OpenpilotTestCase):
     from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import lane_change_block_category
     from openpilot.sunnypilot.selfdrive.car.tesla.lane_change_alert import set_block_category
 
-    adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+    adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), no_nav_sm())
     adapter.ambient = Mock()
     adapter.configure_ch(True, False)
     state = messaging.new_message('carStateSP').carStateSP

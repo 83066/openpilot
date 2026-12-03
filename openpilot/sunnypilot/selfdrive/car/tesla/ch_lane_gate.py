@@ -92,11 +92,13 @@ NO_LANE_AVAILABILITY, NO_LANE_AUTO = (3, 8, 9), (1, 6, 7)
 OVERTAKE_AUTO_SOLID = {"Left": (21, 26), "Right": (21, 27)}
 FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data received",
                  "nav": "Navigation lane change: 0x247 has not confirmed availability",
-                 "blindspot": "0x39B rear blind spot warning"}
+                 "blindspot": "0x39B rear blind spot warning",
+                 "no_lane_exists": "0x239 reports no lane on this side"}
 # 0x239 geometry that may stand in for 0x247 NO_LANES (3) / 0x399 NO_LANES (1) on ordinary urban roads.
 GEOMETRY_LINE_USABLE = (1, 2)  # DAS_{left,right}LineUsage AVAILABLE / FUSED
 GEOMETRY_MIN_VIEW_M = 15
 GEOMETRY_FORK_SELECTED = 2
+MANUAL_TURN_APPROACH_M = 30  # a fresh nav turn this close lets a junction turn through CH lane-change blocks
 
 
 def sm_fresh(sm, service: str, sm_now_ns: int, window: int, prefer_log_time: bool = False) -> bool:
@@ -166,6 +168,10 @@ def _side_codes(gate, side: str, blindspot_warn: bool | None = None, lane_newer:
     blindspot_warn = getattr(gate, f"blindSpotWarn{side}", False)
   if blindspot_warn:
     blocks.append(("blindspot",))  # physical hard block: no check switch relaxes it
+  # Fresh 0x239 with enough view range explicitly reports no lane on that side; missing/stale/short-range 0x239 never blocks.
+  if (getattr(gate, "chEnabled", False) and getattr(gate, "lanesFresh", False) and
+      gate.virtualLaneViewRange >= GEOMETRY_MIN_VIEW_M and not (gate.leftLaneExists if side == "Left" else gate.rightLaneExists)):
+    (blocks if check_permission else ignored).append(("no_lane_exists",))
   # Missing/expired 0x247 data and non-explicit unavailable states stay visible as skipped.
   if not gate.laneStatusFresh:
     ignored.insert(0, ("stale",) if gate.laneStatusSeen else ("missing",))
@@ -218,7 +224,7 @@ def lane_change_block_category(gate, side: str) -> str | None:
                             (c[0] == "availability" and c[1] in SIDES[side][3]))),
     ("solid_line", lambda c: (c[0] == "request_line_type" or (c[0] == "availability" and c[1] in SOLID_LINE_AVAILABILITY) or
                               (c[0] == "auto_permission" and c[1] in SOLID_LINE_AUTO))),
-    ("no_lane", lambda c: ((c[0] == "availability" and c[1] in NO_LANE_AVAILABILITY) or
+    ("no_lane", lambda c: (c[0] == "no_lane_exists" or (c[0] == "availability" and c[1] in NO_LANE_AVAILABILITY) or
                            (c[0] == "auto_permission" and c[1] in NO_LANE_AUTO))),
     ("slow_target", lambda c: c[0] == "request" and c[1] in (20, 21)),
   )
@@ -436,11 +442,14 @@ class TeslaChLaneGate:
     return not blocks
 
   def turn_available(self, direction: int, now_ns: int) -> bool:
-    """Junction-turn gate (-1 left, 1 right): only a fresh physical obstruction blocks, as laneTurn*Blocked does.
-    NO_LANES, one-side-only, lane-marking type and slow-target states restrict lane changes, not turns."""
+    """Physical-obstruction gate (-1 left, 1 right): only a fresh physical obstruction blocks. The arbiter also uses it for
+    mid-lane-change obstacle aborts, so NO_LANES, one-side-only, lane-marking type, slow-target and nav states never block."""
     return not self._turn_blocked("Left" if direction == LEFT else "Right", self._gate_ns(now_ns), now_ns, 0, False)
 
-  def _turn_blocked(self, side: str, gate, now_ns: int, sm_now_ns: int, nav_turn_signal: bool) -> bool:
+  def _turn_blocked(self, side: str, gate, now_ns: int, sm_now_ns: int, nav_turn_signal: bool,
+                    lane_codes: list | None = None) -> bool:
+    """lane_codes: that side's blocking _side_codes, given only for the published laneTurn*Blocked; None keeps the
+    physical-obstruction-only verdict turn_available relies on."""
     # Junction turns use physical obstruction states, not lane-change speed/line/AP requirements.
     # Slow-target 0x247 requests (20/21) are not physical obstructions; 0x247 side obstacles are.
     _, requests, obstacles, turn_states = SIDES[side]
@@ -451,11 +460,21 @@ class TeslaChLaneGate:
                (gate.laneStatusFresh and side_request and not mask & CHECK_BITS["TeslaLaneSideCheck"]) or
                (gate.autoLaneStatusFresh and self.auto_lane_status in obstacles and
                 not mask & CHECK_BITS[OBSTACLE_CHECKS[self.auto_lane_status]]))
+    if lane_codes is None and not nav_turn_signal:
+      return blocked
+    nav_valid = nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)  # checked first: sm may not carry navStateSP
+    nav = self.sm["navStateSP"] if nav_valid else None
+    nav_valid = nav_valid and nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState
+    nav_same_turn = nav_valid and nav.navState.maneuverType in (TURN_LEFT if side == "Left" else TURN_RIGHT)
+    nav_dist_valid = nav_valid and nav.navState.distanceToManeuverM != 0xFFFFFFFF
+    nav_near_turn = nav_same_turn and nav_dist_valid and nav.navState.distanceToManeuverM <= MANUAL_TURN_APPROACH_M
     if nav_turn_signal:
-      nav = self.sm["navStateSP"]
-      blocked |= not (nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time) and
-                      nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and
-                      nav.navState.maneuverType in (TURN_LEFT if side == "Left" else TURN_RIGHT))
+      blocked |= not nav_same_turn
+    if lane_codes is not None:
+      # Explicit-block only: absent, stale, rerouting or invalid-distance nav and CH never block a manual turn.
+      blocked |= nav_dist_valid and not nav_near_turn  # valid nav: no turn this way within the approach distance
+      blocked |= (bool(lane_codes) and gate.chEnabled and not gate.disabledChecksMask & CHECK_BITS["TeslaLanePermissionCheck"] and
+                  not nav_near_turn)
     return blocked
 
   def publish(self, state_sp, now_ns: int, nav_owned: bool = False, nav_turn_signal_pulse: bool = False,
@@ -488,8 +507,8 @@ class TeslaChLaneGate:
     state_sp.laneChangeLeftObstacle = any(_physical_obstacle(code, "Left") for code in left)
     state_sp.laneChangeRightObstacle = any(_physical_obstacle(code, "Right") for code in right)
     nav_turn_signal = nav_owned and nav_turn_signal_pulse
-    state_sp.laneTurnLeftBlocked = self._turn_blocked("Left", gate, now_ns, sm_now_ns, nav_turn_signal)
-    state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, now_ns, sm_now_ns, nav_turn_signal)
+    state_sp.laneTurnLeftBlocked = self._turn_blocked("Left", gate, now_ns, sm_now_ns, nav_turn_signal, left)
+    state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, now_ns, sm_now_ns, nav_turn_signal, right)
 
   def snapshot(self, now_ns: int, cs_blindspot_levels: tuple = (None, None)) -> SimpleNamespace:
     """The decoded teslaLaneGate fields auto-overtake reads, built on the card thread without a carStateSP message.

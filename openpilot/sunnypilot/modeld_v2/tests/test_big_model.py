@@ -464,7 +464,8 @@ def _ch_state(lane=10, request=0, auto=0):
   """carStateSP from the real TeslaChLaneGate with fresh 0x247 / 0x399."""
   import openpilot.cereal.messaging as messaging
   from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import TeslaChLaneGate
-  gate = TeslaChLaneGate({})
+  from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import no_nav_sm
+  gate = TeslaChLaneGate(no_nav_sm())
   gate.lane_status, gate.request_status, gate.auto_lane_status = lane, request, auto
   gate.lane_status_ns = gate.auto_lane_status_ns = 1_000_000_000
   state = messaging.new_message('carStateSP').carStateSP

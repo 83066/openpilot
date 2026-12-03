@@ -7,14 +7,14 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneCha
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import AUTO_LANE_FRESH_NS, CHECK_BITS, describe_lane_gate, disabled_check_keys
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import auto_frame, lane_frame
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import auto_frame, lane_frame, no_nav_sm
 
 STAMP = 1_000_000_000
 
 
 def ch_adapter(*frames, stamp=STAMP):
   """Adapter fed one bus 1 CAN batch, as card receives it."""
-  adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+  adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), no_nav_sm())
   adapter.ambient = Mock()
   adapter.configure_ch(True, False)
   adapter.observe_can([(stamp, list(frames))])
@@ -168,7 +168,7 @@ class TestObstaclePath(OpenpilotTestCase):
                                  ('TeslaLaneSideCheck', 12, 0), ('TeslaLaneSideCheck', 13, 0), ('TeslaLaneSideCheck', 15, 0),
                                  ('TeslaLaneSideCheck', 0, 15), ('TeslaLaneSideCheck', 0, 16),
                                  ('TeslaLaneTtcCheck', 0, 23), ('TeslaLaneTtcCheck', 0, 25)]:
-      adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})
+      adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), no_nav_sm())
       gate = adapter.lane_gate
       gate.lane_status, gate.lane_status_ns = 10, STAMP
       gate.request_status, gate.auto_lane_status, gate.auto_lane_status_ns = request, status, STAMP

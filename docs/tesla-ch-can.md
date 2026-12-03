@@ -2,7 +2,8 @@
 
 目标分支 dev-sp-npu。2024 HW4 Model Y 原车 Chassis（CH）总线上的报文由一块 ESP32 通过 BLE 转给 C3，不再用外部 CAN 网关
 （SANPO SPINE V8，STM32）汇聚到 Panda `bus 1`。Panda `bus 1` 只剩 Vehicle 总线，网关的 `remap_id` 不再需要。
-Vehicle 总线自带的 1 字节 `0x24A`、3 字节 `0x399` 会原样出现在 `bus 1` 上，card 不再把 `bus 1` 的任何帧当作 CH 帧。
+Vehicle 总线自带的 1 字节 `0x24A`、3 字节 `0x399` 会原样出现在 `bus 1` 上，card 不把 `bus 1` 上原 ID 的帧当作 CH 帧；
+`bus 1` 上只有 ESP32 有线转发的重映射 ID `0x600–0x608` 是 CH 帧（见「有线链路」）。
 
 ## 蓝牙链路
 
@@ -23,9 +24,34 @@ Vehicle 总线自带的 1 字节 `0x24A`、3 字节 `0x399` 会原样出现在 `
 - card 每个循环 drain `bleTurnIntent`（不合并），在 `TeslaCardAdapter.observe_can` 里以伪总线 `CH_BLE_SOURCE = 64` 排在本批 `can` 帧之后处理；
   这些帧不进入 CANParser。
 
+## 有线链路（Panda bus 1 重映射，优先于蓝牙）
+
+ESP32 也可以把同样 9 个 CH 帧转发到 Vehicle 总线（C3 Panda `bus 1`），换成空闲 ID，8 字节原始负载（含校验和）不改：
+
+| bus 1 ID | 原 CH ID | 报文 |
+| --- | --- | --- |
+| `0x600` | `0x238` | `UI_driverAssistMapData` |
+| `0x601` | `0x239` | `DAS_lanes` |
+| `0x602` | `0x247` | `DAS_autopilotDebug` |
+| `0x603` | `0x24A` | `DAS_visualDebug` |
+| `0x604` | `0x2F8` | `UI_gpsVehicleSpeed` |
+| `0x605` | `0x309` | `UI_locationStatus` |
+| `0x606` | `0x389` | `DAS_status2` |
+| `0x607` | `0x399` | `DAS_statusCH` |
+| `0x608` | `0x5D9` | `DAS_carLog` |
+
+- 映射在 `ch_lane_gate.CH_BUS1_REMAP`。card 先还原原 CH ID，再走与蓝牙相同的解码、`0x238` / `0x399` 校验和（按原 ID 计算）、
+  `0x399` 滚动计数器和 `0x24A` 意图逻辑；时间戳就是 pandad `can` 的 `logMonoTime`。ESP32 不能按新 ID 重算校验和。
+- 长度不是 8 的 `0x600–0x608` 与错误长度的蓝牙 CH 帧相同：计入 `rejectedFrames`，`0x603` 解除武装。
+- `bus 1` 上原 ID 的 `0x24A` / `0x399` / `0x238` / `0x309` 等仍完全忽略。
+- 有线优先：最近 2 s 内（`CH_WIRED_PRIORITY_NS`，can 时钟）收到过 8 字节有线 CH 帧时，蓝牙 CH 帧和蓝牙 invalid（BOOT / BUS_OFF /
+  断连）全部忽略，迟到的蓝牙 `0x399` / `0x24A` 不会打乱滚动计数器或解除有线意图。同一循环里 `can` 先于 `bleTurnIntent` 处理，
+  所以同批次也生效。有线超过 2 s 没帧（长于 `0x399` 的 1 s 新鲜期，计数器会重新同步）后蓝牙自动接管。关闭 `TeslaChCan` 清除有线状态。
+- 只用有线时可以清空 `TeslaChBleDevice`，`ch_can_bled` 就不会运行。
+
 ## 报文约定
 
-只有经蓝牙到达（`CH_BLE_SOURCE`）且长度严格等于 8 的帧才是 CH 帧：
+只有经蓝牙（`CH_BLE_SOURCE`）或有线 `bus 1` 重映射 ID 到达、且长度严格等于 8 的帧才是 CH 帧：
 
 | ID | 频率 | 字段 |
 | --- | --- | --- |
@@ -40,7 +66,8 @@ Vehicle 总线自带的 1 字节 `0x24A`、3 字节 `0x399` 会原样出现在 `
 
 防误解析：
 
-- Panda bus 0 / 1 / 2 上的同 ID 帧完全忽略（bus 0 的 `0x399` 是 TrafficLight，bus 1 的 `0x24A` / `0x399` 是 Vehicle 总线报文）。
+- Panda bus 0 / 1 / 2 上的同 ID 帧完全忽略（bus 0 的 `0x399` 是 TrafficLight，bus 1 的 `0x24A` / `0x399` 是 Vehicle 总线报文）；
+  bus 1 只读 `0x600–0x608`。
 - 长度不是 8 的 CH `0x24A`：不解析、不续期，并解除武装，下一次请求必须先见到无方向。
 - 长度不是 8 的 CH `0x247` / `0x399` / `0x5D9` / `0x389`：不解析、不续期、也不撤销，已缓存状态按各自窗口自然过期。
   门控在缺数据时放行，所以撤销反而会放宽限制。长度错误的 `0x24A` 同样不会清掉已缓存的 `plannerState` / `offsetSide`。
@@ -277,7 +304,7 @@ tools/tesla_ch_side_audit.py <rlog> [--threshold 8] [--csv out.csv]
 tools/tesla_ch_side_audit.py --self-test
 ```
 
-按时间输出 CH（`bleTurnIntent`，旧网关日志为 bus 1）的 `0x5D9`（mux 4 L/R Dx、mux 0 alc/abort）、`0x247`、`0x24A`、`0x399`、`0x389`、`0x3E9`、`0x5E9`（m329/m271/m272），
+按时间输出 CH（`bleTurnIntent`、有线 bus 1 `0x600–0x608` 还原为原 ID，旧网关日志为 bus 1 原 ID）的 `0x5D9`（mux 4 L/R Dx、mux 0 alc/abort）、`0x247`、`0x24A`、`0x399`、`0x389`、`0x3E9`、`0x5E9`（m329/m271/m272），
 bus 0/2 的 AP-PARTY `0x39B`，以及 `carState`（vEgo、转向灯、盲区、cruise）。它标出场景 1：新鲜的同侧 `0 < Dx <= threshold`
 （mux 4 在 2.5 s 内），且至少一个新鲜（750 ms 内）的原始 CAN 盲区来源（`0x399` / `0x39B` 电平 0）报告同侧无车、
 没有新鲜来源（`0x399`、`0x39B`、有效的 `carState`）报警的时间窗。`carState` 只作报警证据：Tesla CarState 把 SNA 3 折叠为

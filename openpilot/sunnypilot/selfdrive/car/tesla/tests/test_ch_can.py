@@ -1,4 +1,4 @@
-"""BLE CH CAN (0x24A / 0x247 / 0x399 / 0x5D9 / 0x389) -> TeslaCardAdapter -> 0x249 and the lane gate."""
+"""Wired bus 1 / BLE CH CAN (0x24A / 0x247 / 0x399 / 0x5D9 / 0x389) -> TeslaCardAdapter -> 0x249 and the lane gate."""
 import itertools
 import struct
 import time
@@ -10,8 +10,8 @@ from openpilot.cereal import messaging
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla import ch_can_bled
-from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CH_BLE_SOURCE as CH, TeslaCardAdapter
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, overtake_side_blocks, sm_fresh, valid_tesla_checksum
+from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CH_BLE_SOURCE as CH, CH_WIRED_PRIORITY_NS, TeslaCardAdapter
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_BUS1_REMAP, describe_lane_gate, overtake_side_blocks, sm_fresh, valid_tesla_checksum
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, STEP, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS
 
@@ -834,3 +834,151 @@ class TestBleCoalescedPackets(TestCase):
     with patch.object(ch_can_bled, "boottime_ns", side_effect=lambda: next(stamps)):
       ch_can_bled.relay(packets, lambda frame, stamp: published.append(frame["id"] if frame else None))
     self.assertEqual(published, [0x247, 0x399, 0x24A, 0x5D9, None, 0x247])  # 0x123 is not a CH address
+
+
+WIRED_ID = {original: wired for wired, original in CH_BUS1_REMAP.items()}
+ORDINARY_ROAD = bytes.fromhex("100000100000005a")  # 0x238: gpsRoadMatch=1, roadClass=2, controlledAccess=0
+
+
+def wired(frame, dlc=None):
+  """The ESP32's wired copy of a CH frame: Panda bus 1 under its 0x600-0x608 ID, raw payload untouched."""
+  address, data, _ = frame
+  return (WIRED_ID[address], data if dlc is None else data[:dlc], 1)
+
+
+def with_checksum(data, address):
+  """data with its Tesla additive checksum (data[7]) computed for address."""
+  return data[:7] + bytes((((address & 0xFF) + (address >> 8) + sum(data[:7])) & 0xFF,))
+
+
+def ble_disconnect():
+  return SimpleNamespace(valid=False, bleTurnIntent=None)  # ch_can_bled's invalid bleTurnIntent (BOOT / BUS_OFF / disconnect)
+
+
+class TestWiredBus1(TestCase):
+  """ESP32 wired forwarding: CH frames on Panda bus 1 under 0x600-0x608 decode as their original CH IDs and outrank BLE."""
+
+  def published(self, adapter, now):
+    state = messaging.new_message("carStateSP").carStateSP
+    adapter.publish_state(state, now)
+    return state
+
+  def test_remap_covers_every_ch_address(self):
+    self.assertEqual(sorted(CH_BUS1_REMAP), list(range(0x600, 0x609)))
+    self.assertEqual(sorted(CH_BUS1_REMAP.values()), sorted(card_adapter.CH_ADDRESSES))
+
+  def test_all_nine_remapped_ids_decode_as_original(self):
+    adapter = make_adapter()
+    frames = [wired((0x238, ORDINARY_ROAD, CH)), wired((0x239, bytes.fromhex("52225b7e7b7dfab0"), CH)),
+              wired(lane_frame(10, alc=6, report=8)), wired(visual_frame("none", planner=5, offset=2)),
+              wired((0x2F8, bytes(8), CH)), wired((0x309, bytes(8), CH)), wired(status2_frame(128 + 25)),
+              wired(auto_frame(11)), wired(car_log_frame(4, left_raw=20))]
+    self.assertEqual([f[0] for f in frames], list(range(0x600, 0x609)))
+    adapter.observe_can([(BASE - 200 * MS, [wired(intent_frame("none"))]), (BASE, frames)], now_ns=BASE)
+    adapter.observe_can([(BASE + 100 * MS, [wired(visual_frame("left", planner=5, offset=2))])], now_ns=BASE + 100 * MS)
+    state = self.published(adapter, BASE + 100 * MS)
+    gate = state.teslaLaneGate
+    self.assertEqual(adapter.lane_gate.snapshot(BASE + 100 * MS).ordinaryRoad, True)  # 0x600 -> 0x238 checksum verified
+    self.assertEqual((gate.lanesFresh, gate.rightLaneExists, gate.virtualLaneViewRange), (True, True, 34))  # 0x601
+    self.assertEqual((gate.laneStatus, gate.alcInternalState, gate.behaviorReport), (10, 6, 8))  # 0x602
+    self.assertEqual((gate.plannerState, gate.offsetSide, gate.visualDebugFresh), (5, 2, True))  # 0x603
+    self.assertEqual((adapter.turn_signals.ch.direction, gate.turnIntentFresh, gate.turnArmed), ("left", True, True))
+    self.assertEqual((gate.gpsMotionAgeMs, gate.gpsPositionAgeMs), (100, 100))  # 0x604, 0x605
+    self.assertAlmostEqual(gate.ppOffsetDesiredM, 0.25, places=5)  # 0x606
+    self.assertEqual((gate.autoLaneStatus, gate.autoLaneStatusFresh), (11, True))  # 0x607 -> 0x399 checksum + counter
+    self.assertFalse(state.laneChangeLeftAllowed)
+    self.assertEqual((gate.leftLaneTargetDx, gate.carLogMux4Fresh), (1.25, True))  # 0x608
+    self.assertEqual(gate.rejectedFrames, 0)
+
+  def test_checksums_verify_against_original_ids(self):
+    for wired_id, original, data in ((0x600, 0x238, ORDINARY_ROAD), (0x607, 0x399, auto_frame(11)[1])):
+      with self.subTest(wired_id=hex(wired_id)):
+        self.assertTrue(valid_tesla_checksum(original, data))
+        for bad in (with_checksum(data, wired_id), data[:7] + bytes(((data[7] + 1) & 0xFF,))):
+          adapter = make_adapter()
+          adapter.observe_can([(BASE, [(wired_id, bad, 1)])], now_ns=BASE)
+          gate = self.published(adapter, BASE).teslaLaneGate
+          self.assertIsNone(adapter.lane_gate.snapshot(BASE).ordinaryRoad)
+          self.assertFalse(gate.autoLaneStatusFresh)
+          self.assertEqual(gate.rejectedFrames, 1 if original == 0x399 else 0)
+
+  def test_wrong_dlc_rejects_and_0x603_disarms(self):
+    for dlc in (0, 1, 7):
+      with self.subTest(dlc=dlc):
+        adapter = make_adapter()
+        adapter.observe_can([(BASE - 200 * MS, [wired(intent_frame("none"))]), (BASE, [wired(lane_frame(10)), wired(auto_frame(0))])],
+                            now_ns=BASE)
+        self.assertTrue(adapter.turn_signals.ch.armed)
+        bad = [wired(intent_frame("left"), dlc), wired(auto_frame(14), min(dlc, 3)), wired(lane_frame(1, 21), dlc),
+               wired(car_log_frame(4, 99, 99), dlc)]
+        adapter.observe_can([(BASE + 100 * MS, bad)], now_ns=BASE + 100 * MS)
+        gate = self.published(adapter, BASE + 100 * MS).teslaLaneGate
+        self.assertEqual(gate.rejectedFrames, 4)
+        self.assertEqual((gate.laneStatus, gate.autoLaneStatus, gate.carLogMux4Fresh), (10, 0, False))
+        ch = adapter.turn_signals.ch
+        self.assertEqual((ch.direction, ch.armed), ("none", False))  # the 0x603 short frame disarms
+
+  def test_native_bus1_ch_ids_are_still_ignored(self):
+    adapter = make_adapter()
+    native = [intent_frame("none", src=1), intent_frame("left", src=1, dlc=1), auto_frame(14, src=1), auto_frame(14, src=1, dlc=3),
+              (0x238, ORDINARY_ROAD, 1), (0x309, bytes(8), 1), lane_frame(29, src=1), car_log_frame(4, 20, src=1)]
+    adapter.observe_can([(BASE, native)], now_ns=BASE)
+    state = self.published(adapter, BASE)
+    gate = state.teslaLaneGate
+    self.assertEqual((gate.turnIntentFresh, gate.autoLaneStatusFresh, gate.laneStatusSeen, gate.carLogMux4Fresh), (False, False, False, False))
+    self.assertEqual((gate.gpsPositionAgeMs, gate.rejectedFrames), (0, 0))
+    self.assertIsNone(adapter.lane_gate.snapshot(BASE).ordinaryRoad)
+    self.assertEqual(adapter._last_wired_ch_ns, 0)  # native frames never count as a wired link
+    adapter.observe_can([(BASE + 10 * MS, [intent_frame("left"), auto_frame(14)])], now_ns=BASE + 10 * MS)  # BLE still works
+    self.assertEqual((self.published(adapter, BASE + 10 * MS).teslaLaneGate.autoLaneStatus, adapter.turn_signals.ch.direction), (14, "left"))
+
+  def test_fresh_wired_mutes_ble_frames_and_disconnects(self):
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [wired(intent_frame("none")), wired(auto_frame(11, counter=5))])], now_ns=BASE)
+    # Delayed (older than wired) and newer BLE 0x399 / 0x24A frames, plus a BLE disconnect: all ignored while wired is fresh.
+    adapter.observe_can([(BASE - 500 * MS, [auto_frame(0, counter=6), intent_frame("invalid")]),
+                         (BASE + 100 * MS, [auto_frame(0, counter=7), intent_frame("left"), (0x24A, b"", CH)])],
+                        now_ns=BASE + 100 * MS, ble_messages=[ble_disconnect()])
+    gate = self.published(adapter, BASE + 100 * MS).teslaLaneGate
+    self.assertEqual((gate.autoLaneStatus, gate.rejectedFrames), (11, 0))
+    ch = adapter.turn_signals.ch
+    self.assertEqual((ch.direction, ch.armed), ("none", True))
+    # The wired rolling counter continues undisturbed by the BLE counters 6 / 7.
+    adapter.observe_can([(BASE + 200 * MS, [wired(auto_frame(12, counter=6))])], now_ns=BASE + 200 * MS)
+    self.assertEqual(self.published(adapter, BASE + 200 * MS).teslaLaneGate.autoLaneStatus, 12)
+
+    # Same call: can_list precedes ble_can_list, so a wired frame mutes a BLE disconnect delivered with it.
+    adapter = make_adapter()
+    adapter.observe_can([(BASE - 200 * MS, [intent_frame("none")])], now_ns=BASE - 200 * MS)  # armed over BLE
+    adapter.observe_can([(BASE, [wired(intent_frame("none"))])], now_ns=BASE, ble_messages=[ble_disconnect()])
+    self.assertTrue(adapter.turn_signals.ch.armed)
+    # The window ends exactly CH_WIRED_PRIORITY_NS after the newest wired frame.
+    edge = BASE + CH_WIRED_PRIORITY_NS
+    adapter.observe_can([], now_ns=edge, ble_messages=[ble_disconnect()])
+    self.assertTrue(adapter.turn_signals.ch.armed)
+    adapter.observe_can([], now_ns=edge + 1, ble_messages=[ble_disconnect()])
+    self.assertFalse(adapter.turn_signals.ch.armed)
+
+  def test_ble_resumes_after_wired_expires_or_ch_toggles(self):
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [wired(intent_frame("none")), wired(auto_frame(11))])], now_ns=BASE)
+    later = BASE + CH_WIRED_PRIORITY_NS + 1
+    adapter.observe_can([(later, [auto_frame(14), intent_frame("left")])], now_ns=later)
+    self.assertEqual((self.published(adapter, later).teslaLaneGate.autoLaneStatus, adapter.turn_signals.ch.direction), (14, "left"))
+
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [wired(intent_frame("none"))])], now_ns=BASE)
+    adapter.configure_ch(False, True)
+    self.assertEqual(adapter._last_wired_ch_ns, 0)
+    adapter.configure_ch(True, True)
+    adapter.observe_can([(BASE + 10 * MS, [intent_frame("none")])], now_ns=BASE + 10 * MS)
+    self.assertTrue(adapter.turn_signals.ch.armed)
+
+    # A wired stamp ahead of the adapter clock never mutes BLE; wired with CH off never records a link.
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [wired(intent_frame("none"))])], now_ns=BASE - 1)
+    adapter.observe_can([(BASE - 1, [auto_frame(14)])], now_ns=BASE - 1)
+    self.assertEqual(self.published(adapter, BASE - 1).teslaLaneGate.autoLaneStatus, 14)
+    adapter = make_adapter(ch=False)
+    adapter.observe_can([(BASE, [wired(intent_frame("none"))])], now_ns=BASE)
+    self.assertEqual(adapter._last_wired_ch_ns, 0)

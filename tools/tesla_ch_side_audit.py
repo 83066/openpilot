@@ -5,7 +5,8 @@
   tools/tesla_ch_side_audit.py --self-test
 
 Prints a change-only timeline of CH frames (0x5D9 mux 4/0, 0x247, 0x24A, 0x399, 0x389, 0x3E9, 0x5E9) from bleTurnIntent
-(ESP32 over BLE, stamped at publish) or, in older gateway logs, bus 1,
+(ESP32 over BLE, stamped at publish), the wired ESP32 link (bus 1 0x600-0x608, mapped back to the CH ID) or, in older
+gateway logs, bus 1,
 AP-PARTY 0x39B on bus 0/2 and carState, then lists Scenario 1 windows: fresh 0 < same-side Dx <= threshold while at
 least one fresh raw CAN source (0x399, 0x39B level 0) reports that side clear and none (0x399, 0x39B, valid carState)
 reports a warning, with the lead time until 0x399 / 0x39B blindSpotRear first turns 1/2 (3 = SNA is never a warning).
@@ -20,6 +21,8 @@ import itertools
 import os
 import sys
 import tempfile
+
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_BUS1_REMAP
 
 CH_BUS = 1
 PARTY_BUSES = (0, 2)
@@ -65,6 +68,7 @@ def decode(address: int, bus: int, data: bytes):
     return None
   value = int.from_bytes(data, "little")
   if bus == CH_BUS:
+    address = CH_BUS1_REMAP.get(address, address)  # wired ESP32 link; older gateway logs carry the CH ID itself
     if address in CH_SIGNALS:
       return f"ch{address:03X}", _fields(value, CH_SIGNALS[address])
     if address == 0x5D9 and (value & 0xF) in CAR_LOG_MUX:
@@ -322,6 +326,19 @@ def _self_test() -> None:
     return msg
   samples = list(iter_samples([ble(1 * s, 0x5D9, mux4(3.0, 0)), ble(2 * s, 0x5D9, mux4(3.0, 0), valid=False)]))
   assert [sample[:2] for sample in samples] == [(1 * s, "ch5D9m4"), (2 * s, None)], samples
+
+  # (j) wired ESP32 link: bus 1 0x600-0x608 decode as their CH IDs (raw payload); short ones and other buses never do.
+  wired = {original: remapped for remapped, original in CH_BUS1_REMAP.items()}
+  frames = [(wired[0x5D9], mux4(2.5, 0), 1, 8), (wired[0x399], 1 << 6, 1, 8), (wired[0x247], 6 << 12, 1, 8),
+            (wired[0x24A], 5 << 28, 1, 8), (wired[0x389], 3 << 26, 1, 8), (wired[0x5D9], mux4(0.5, 0), 1, 7),
+            (wired[0x399], 1 << 4, 0, 8), (wired[0x238], 0, 1, 8)]
+  samples = list(iter_samples([can(1 * s, frames)]))
+  assert [(src, f) for _, src, f in samples[:-1]] == [
+    ("ch5D9m4", {"leftLaneTargetDx": 2.5, "rightLaneTargetDx": 0.0}),
+    ("ch399", {"blindSpotRearLeft": 0, "blindSpotRearRight": 1, "autoLaneChangeState": 0}),
+    ("ch247", {"alcInternalState": 6, "behaviorReport": 0, "rqstedBehaviorStatus": 0, "laneChangeState": 0}),
+    ("ch24A", {"offsetSide": 0, "plannerState": 5, "behaviorType": 0}),
+    ("ch389", {"ACC_report": 3, "ppOffsetDesiredRamp": -1.28})], samples
   print("TESLA_CH_SIDE_AUDIT_SELF_TEST_OK")
 
 

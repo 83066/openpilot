@@ -1,6 +1,7 @@
 """Tesla CH 0x247 / 0x399 lane-change permission, obstacle and junction-turn veto gate.
 
-The frames come from the stock Chassis bus through an ESP32 over BLE (ch_can_bled); only 8-byte frames are CH frames.
+The frames come from the stock Chassis bus through an ESP32, wired onto Panda bus 1 under CH_BUS1_REMAP IDs or over BLE
+(ch_can_bled); only 8-byte frames are CH frames.
 0x5D9 mux 4 can optionally veto a lane-change start. The other diagnostic fields are read-only.
 Rear blind spots come only from native Panda bus 2 0x39B DAS_status (card_adapter decodes it); 0x399's blind-spot bits
 are never read, 0x399 only supplies DAS_autoLaneChangeState.
@@ -23,6 +24,11 @@ GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS = 0x309, 0x2F8, 0x239
 # Every Chassis bus frame card reads; ch_can_bled relays only these.
 CH_ADDRESSES = (VISUAL_DEBUG_ADDRESS, 0x238, LANE_ADDRESS, AUTO_LANE_ADDRESS, CAR_LOG_ADDRESS, STATUS2_ADDRESS,
                 GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS)
+# Wired link: the ESP32 forwards the same CH frames onto the Vehicle bus (Panda bus 1) under these free IDs, raw 8-byte
+# payload untouched. card restores the original ID before decoding and checksum checks.
+CH_BUS1_REMAP: dict[int, int] = {0x600: 0x238, 0x601: LANES_ADDRESS, 0x602: LANE_ADDRESS, 0x603: VISUAL_DEBUG_ADDRESS,
+                                 0x604: GPS_MOTION_ADDRESS, 0x605: GPS_POSITION_ADDRESS, 0x606: STATUS2_ADDRESS,
+                                 0x607: AUTO_LANE_ADDRESS, 0x608: CAR_LOG_ADDRESS}
 # Other 0x5D9 muxes are valid frames that are not decoded.
 DIAGNOSTIC_KEYS = (LANE_ADDRESS, VISUAL_DEBUG_ADDRESS, STATUS2_ADDRESS, (CAR_LOG_ADDRESS, 0), (CAR_LOG_ADDRESS, 4),
                    GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS, 0x238)

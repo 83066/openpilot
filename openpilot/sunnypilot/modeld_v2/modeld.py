@@ -348,6 +348,8 @@ def main(demo=False):
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
                   "carControl", "controlsState", "lateralDelay", "carStateSP"],
                  frequency=model.constants.MODEL_FREQ)  # loop runs per camera frame; default 100Hz fails freq_ok
+  # Post-inference view for DesireHelper / nav_decider; separate so sm.frame and sm.updated advance once per loop.
+  gate_sm = SubMaster(["carState", "carControl", "carStateSP"], frequency=model.constants.MODEL_FREQ)
 
   publish_state = PublishState()
 
@@ -560,14 +562,14 @@ def main(demo=False):
         phone_nav_flags = 0
       nav_flags = phone_nav_flags
       # select_frame() can wait up to 50 ms for the phone reply: gate DesireHelper and nav_decider on the newest 100 Hz state.
-      sm.update(0)
-      cs = sm['carState']
-      sp_fresh = CP.brand == 'tesla' and sm.all_checks(['carStateSP'])
-      sp_state = sm['carStateSP']
+      gate_sm.update(0)
+      cs = gate_sm['carState']
+      sp_fresh = CP.brand == 'tesla' and gate_sm.all_checks(['carStateSP'])
+      sp_state = gate_sm['carStateSP']
       # Phone nav model already steers a nav-owned turn signal; a LaneTurnDesire on top would double the turn. Driver blinkers unaffected.
       # The held flags keep one 50 ms phone timeout from flickering the suppression off mid-turn.
       suppress_lane_turn = (nav_flags & 12) == 12 and sp_fresh and sp_state.teslaLaneGate.navOwned
-      update_desire_helper(DH, sm, CP.brand, lane_change_prob, left_edge, right_edge,
+      update_desire_helper(DH, gate_sm, CP.brand, lane_change_prob, left_edge, right_edge,
                            modelv2_send.modelV2 if modelv2_send.valid else None, suppress_lane_turn=suppress_lane_turn)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
@@ -591,7 +593,7 @@ def main(demo=False):
       sp.bigDeadlineMs = frame.deadline_ms
       sp.navigationModel = bool(nav_flags & 4)
       sp.navigationActive = bool(nav_flags & 8)
-      ready = (nav_enabled and sm.all_checks(['carState', 'carControl']) and sm['carControl'].latActive and
+      ready = (nav_enabled and gate_sm.all_checks(['carState', 'carControl']) and gate_sm['carControl'].latActive and
                cs.vEgo >= NAV_MIN_SPEED and not DH.lane_turn_controller.in_turn_band(cs.vEgo) and
                not (cs.steeringPressed or cs.gasPressed or cs.brakePressed or
                cs.leftBlinker or cs.rightBlinker) and DH.lane_change_state == log.LaneChangeState.off)

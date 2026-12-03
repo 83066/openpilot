@@ -16,8 +16,8 @@ from openpilot.sunnypilot.system.ch_gps_xlink import ChGpsBridge, MdnsPhone, Xli
 
 
 def should_relay_ch_ble(params) -> bool:
-  """Own `bleTurnIntent` from phone companion whenever C3 is paired with xlink or has no local BLE peer."""
-  return bool(params.get("XlinkCompanionToken")) or not bool(params.get("TeslaChBleDevice", return_default=True))
+  """Own `bleTurnIntent` from phone companion only when C3 has no local BLE peer configured (dual-BLE direct default)."""
+  return not bool(params.get("TeslaChBleDevice", return_default=True))
 
 
 class ChCompanionRelay:

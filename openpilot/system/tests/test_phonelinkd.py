@@ -240,14 +240,14 @@ def test_ch_companion_relay_and_process_arbitration():
       return bool(self._values.get(key, False))
 
   cp = SimpleNamespace(brand="tesla")
-  # Paired xlink disables C3 local ch_can_bled and gives phonelinkd ownership of bleTurnIntent.
-  paired = FakeParams(TeslaChCan=True, TeslaChBleDevice="AA:BB:CC:DD:EE:FF", XlinkCompanionToken="a" * 64)
-  assert not ch_can_ble(True, paired, cp)
-  assert phonelinkd.should_relay_ch_ble(paired)
-  # Unpaired C3 with local BLE peer keeps ch_can_bled owning bleTurnIntent (zero msgq collision).
-  local_only = FakeParams(TeslaChCan=True, TeslaChBleDevice="AA:BB:CC:DD:EE:FF", XlinkCompanionToken="")
-  assert ch_can_ble(True, local_only, cp)
-  assert not phonelinkd.should_relay_ch_ble(local_only)
+  # Dual-BLE direct mode: when C3 has TeslaChBleDevice configured, ch_can_bled owns bleTurnIntent even if paired with xlink.
+  dual_ble = FakeParams(TeslaChCan=True, TeslaChBleDevice="AA:BB:CC:DD:EE:FF", XlinkCompanionToken="a" * 64)
+  assert ch_can_ble(True, dual_ble, cp)
+  assert not phonelinkd.should_relay_ch_ble(dual_ble)
+  # Companion relay fallback: when C3 has no local BLE peer, phonelinkd owns bleTurnIntent with zero msgq collision.
+  relay_only = FakeParams(TeslaChCan=True, TeslaChBleDevice="", XlinkCompanionToken="a" * 64)
+  assert not ch_can_ble(True, relay_only, cp)
+  assert phonelinkd.should_relay_ch_ble(relay_only)
 
   # Batch parsing + ChCompanionRelay publishes valid bleTurnIntent frames and resets on disconnect/regression.
   batch = {

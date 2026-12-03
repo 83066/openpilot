@@ -8,6 +8,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLan
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Action
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import no_nav_sm
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import Owner
 
 
 class TestTurnVeto(TestCase):
@@ -142,8 +143,8 @@ class TestTurnVeto(TestCase):
       valid = sm.valid
       logMonoTime = sm.logMonoTime
     adapter.lane_gate.sm = SM(navStateSP=nav)
-    adapter.turn_signals.nav_owned = True
-    adapter.turn_signals.nav_turn_signal_pulse = True
+    lamp = adapter.turn_signals.lamp
+    lamp.owner, lamp.lease_until = Owner.NAV_TURN, 1  # nav owns the lamp with a junction-turn tap
     adapter.publish_state(state, 1_000_000_001)
     self.assertTrue(state.laneTurnLeftBlocked)
     self.assertTrue(state.laneTurnRightBlocked)

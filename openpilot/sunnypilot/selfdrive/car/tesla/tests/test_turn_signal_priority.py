@@ -403,7 +403,7 @@ class TestTurnSignalPriority(TestCase):
         self.nav_turn_left(BASE, BASE / 1e9)
         self.arbiter.stalk.last_counter = 5  # the fresh stock frame repeats an already-sent counter: nothing to send
         self.assertEqual(self.send(), [])
-        self.assertEqual((self.arbiter.nav_turn, self.arbiter.nav_pulse_tx_count), (-1, 0))
+        self.assertEqual((self.arbiter.nav_turn, self.arbiter.lamp.tx), (-1, 0))
         starts, sent = {BASE}, []
         for k in range(1, 41):  # 50 ms steps for 2 s
           now = BASE + k * 50_000_000
@@ -412,7 +412,7 @@ class TestTurnSignalPriority(TestCase):
           self.arbiter.observe_frame(now, 0x249, stock(counter), 1)
           sent += self.turns(now)
           if self.arbiter.nav_turn:
-            starts.add(self.arbiter.nav_pulse_ns)
+            starts.add(self.arbiter.lamp.since_ns)
         # The 0-frame pulse ends at 350 ms and re-arms once; the retry starts at 400 ms. A second 0-frame pulse is final.
         self.assertEqual(sorted(starts), [BASE, BASE + 400_000_000])
         self.assertEqual(bool(sent), second_tx)
@@ -437,7 +437,7 @@ class TestTurnSignalPriority(TestCase):
           self.adapter.observe_can([(now, frames)])
           self.send(now)
           if self.arbiter.nav_turn:
-            starts.add(self.arbiter.nav_pulse_ns)
+            starts.add(self.arbiter.lamp.since_ns)
         # Unseen: one retry 1.0 s after the first start, never a third. Seen, driver input or a conflict: no retry.
         self.assertEqual(sorted(starts), [BASE, BASE + 1_000_000_000] if case == "unseen" else [BASE])
 

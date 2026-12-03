@@ -827,7 +827,7 @@ class TestOvertakePulse(TestCase):
         # Armed at once, but held off until POST_START_CANCEL_GUARD_NS after the start pulse, then a same-side tap.
         self.assertFalse(any(turns for t, turns in sends.items() if t < t0 + 1_000 * MS), sends)
         self.assertEqual(sends[t0 + 1_000 * MS], [6])
-        self.assertEqual(self.adapter.turn_signals.cancel_reason, "obstacle_abort")
+        self.assertEqual(self.adapter.turn_signals.lamp.cancel_reason, "obstacle_abort")
     # Level 1 alone in preLaneChange is not an abort: DesireHelper waits, the lamp stays on.
     self.setUp()
     t0 = self.start_pulse()

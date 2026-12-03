@@ -243,7 +243,7 @@ def stopped_nav_lamp():
 # 7d41336c4: C3 R20 seg 5-6: a stopped car sat 59 s with the nav lamp on and no cancel 0x249 was ever sent.
 def s3_stop_cancel():
   rig, start_ns = stopped_nav_lamp()
-  check(rig.arbiter.nav_stop_dir != 0, "stop-cancel eligibility lost with nav ownership")
+  check(rig.arbiter.lamp.stop_ok, "stop-cancel eligibility lost with nav ownership")
   cancels = []
   for _ in range(100):  # 10 s stopped, the lamp never goes off: bursts retried POST_START_CANCEL_GUARD_NS apart
     cancels += [rig.t + 100 * MS for turn in rig.stalk_turns(nav_tick(rig, 0.0, True)) if turn == LEFT_STALK]
@@ -385,9 +385,9 @@ def s9_floor_and_reject():
       if first is not None and rig.t - first < 400 * MS:
         count += n
         if reject and n == 1 and count == 1:
-          check(rig.arbiter.cancel_burst, "no cancel burst active when the reject arrives")
+          check(rig.arbiter.lamp.cancel_burst, "no cancel burst active when the reject arrives")
           rig.returned(0x249, sends[0][1], 0xC1)
-          check(not rig.arbiter.cancel_burst, "0xC1 reject did not end the burst")
+          check(not rig.arbiter.lamp.cancel_burst, "0xC1 reject did not end the burst")
     frames[reject] = count
   check(frames[False] > 1, f"control burst must carry several frames: {frames}")
   check(frames[True] == 1, f"burst continued after the Panda reject: {frames}")

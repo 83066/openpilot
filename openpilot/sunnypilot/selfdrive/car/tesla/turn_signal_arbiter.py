@@ -387,6 +387,7 @@ class TurnSignalArbiter:
     if (safe and not driver_paused and direction in (LEFT, RIGHT) and direction != ch_conflict and not self.nav_turn and
         now_ns - self.nav_last_tap >= SPACING_NS and model.navigationActive and model.navigationModel and
         not (cs.leftBlinker or cs.rightBlinker) and str(self.sm['modelV2'].meta.laneChangeState) == 'off' and
+        not (cs.leftBlindspot if direction == LEFT else cs.rightBlindspot) and not raw_blindspot_warn(gate, direction) and
         ch_available(direction, now_ns)):
       self._start_nav(direction, now_ns, False)
       self.nav_last_tap = now_ns

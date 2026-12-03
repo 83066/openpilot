@@ -81,7 +81,12 @@ SOLID_LINE_AVAILABILITY, SOLID_LINE_AUTO = (16,), (21, 26, 27)
 NO_LANE_AVAILABILITY, NO_LANE_AUTO = (3, 8, 9), (1, 6, 7)
 OVERTAKE_AUTO_SOLID = {"Left": (21, 26), "Right": (21, 27)}
 FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data received",
-                 "nav": "Navigation lane change: 0x247 has not confirmed availability"}
+                 "nav": "Navigation lane change: 0x247 has not confirmed availability",
+                 "blindspot": "0x399 rear blind spot warning"}
+# 0x239 geometry that may stand in for 0x247 NO_LANES (3) / 0x399 NO_LANES (1) on ordinary urban roads.
+GEOMETRY_LINE_USABLE = (1, 2)  # DAS_{left,right}LineUsage AVAILABLE / FUSED
+GEOMETRY_MIN_VIEW_M = 15
+GEOMETRY_FORK_SELECTED = 2
 
 
 def sm_fresh(sm, service: str, sm_now_ns: int, window: int, prefer_log_time: bool = False) -> bool:
@@ -109,8 +114,29 @@ def _fresh(stamp: int, now_ns: int, window: int = CH_FRESH_NS) -> bool:
   return 0 < stamp <= now_ns and now_ns - stamp <= window
 
 
-def _side_codes(gate, side: str) -> tuple[list, list]:
-  """(blocking, ignored) reason codes in display order. Codes are tuples, so 100 Hz callers build no text."""
+def ch_geometry_usable(gate, side: str) -> bool:
+  """Fresh 0x239 reports a usable, unforked lane on 'Left'/'Right' with enough view range."""
+  left = side == "Left"
+  return bool(gate is not None and gate.chEnabled and gate.lanesFresh and
+              (gate.leftLaneExists if left else gate.rightLaneExists) and
+              (gate.leftLineUsage if left else gate.rightLineUsage) in GEOMETRY_LINE_USABLE and
+              gate.virtualLaneViewRange >= GEOMETRY_MIN_VIEW_M and
+              (gate.leftFork if left else gate.rightFork) != GEOMETRY_FORK_SELECTED)
+
+
+def _permission_relaxed(gate, side: str, code) -> bool:
+  """A NO_LANES / opposite-only permission code that does not veto this side: fresh 10 Hz 0x247 explicitly permits the
+  side over a slower 2 Hz 0x399 1/6/7, or usable 0x239 geometry overrides NO_LANES (0x247 3 / 0x399 1).
+  Solid-line and obstacle codes are never relaxed."""
+  kind, value = code[0], code[-1]
+  if kind == "auto_permission" and value in NO_LANE_AUTO and gate.laneStatusFresh and gate.laneStatus in SIDES[side][0]:
+    return True
+  return (kind, value) in (("availability", 3), ("auto_permission", 1)) and ch_geometry_usable(gate, side)
+
+
+def _side_codes(gate, side: str, blindspot_warn: bool | None = None) -> tuple[list, list]:
+  """(blocking, ignored) reason codes in display order. Codes are tuples, so 100 Hz callers build no text.
+  blindspot_warn: raw fresh 0x399 rear blind-spot warning; None reads gate.blindSpotWarn{side} (absent on capnp)."""
   available, requests, obstacles, explicit_blocks = SIDES[side]
   mask = gate.disabledChecksMask
   check_permission = not (mask & CHECK_BITS["TeslaLanePermissionCheck"])
@@ -126,18 +152,24 @@ def _side_codes(gate, side: str) -> tuple[list, list]:
   near_target = gate.nearSideTargetLeft if side == "Left" else gate.nearSideTargetRight
   if near_target:
     (ignored if mask & CHECK_BITS["TeslaLaneNearSideCheck"] else blocks).append(("near_side",))
+  if blindspot_warn is None:
+    blindspot_warn = getattr(gate, f"blindSpotWarn{side}", False)
+  if blindspot_warn:
+    blocks.append(("blindspot",))  # physical hard block: no check switch relaxes it
   # Missing/expired 0x247 data and non-explicit unavailable states stay visible as skipped.
   if not gate.laneStatusFresh:
     ignored.insert(0, ("stale",) if gate.laneStatusSeen else ("missing",))
   elif gate.laneStatus not in available:
     explicit = gate.laneStatus in LANE_PERMISSION_BLOCKS[side]
     (blocks if explicit and check_permission else ignored).insert(0, ("availability", gate.laneStatus))
-  return blocks, ignored
+  relaxed = [code for code in blocks if _permission_relaxed(gate, side, code)]
+  return [code for code in blocks if code not in relaxed], relaxed + ignored
 
 
 def _physical_obstacle(code, side: str) -> bool:
   """A blocking code that sets laneChange*Obstacle (mid-lane-change recheck). Slow targets 20/21 only gate the start."""
-  return (code[0] == "auto" or (code[0] == "request" and REQUEST_CHECKS[code[1]] == "TeslaLaneSideCheck") or
+  return (code[0] in ("auto", "blindspot", "near_side") or
+          (code[0] == "request" and REQUEST_CHECKS[code[1]] == "TeslaLaneSideCheck") or
           (code[0] == "availability" and code[1] in SIDES[side][3]))
 
 
@@ -172,7 +204,7 @@ def lane_change_block_category(gate, side: str) -> str | None:
   if not blocks:
     return None
   matchers = (
-    ("obstacle", lambda c: (c[0] in ("auto", "near_side") or (c[0] == "request" and c[1] not in (20, 21)) or
+    ("obstacle", lambda c: (c[0] in ("auto", "near_side", "blindspot") or (c[0] == "request" and c[1] not in (20, 21)) or
                             (c[0] == "availability" and c[1] in SIDES[side][3]))),
     ("solid_line", lambda c: (c[0] == "request_line_type" or (c[0] == "availability" and c[1] in SOLID_LINE_AVAILABILITY) or
                               (c[0] == "auto_permission" and c[1] in SOLID_LINE_AUTO))),
@@ -187,7 +219,8 @@ def overtake_side_blocks(gate, side: str, *, blindspot: bool = False) -> tuple[s
   """Hard overtake vetoes for 'Left'/'Right', independent of TeslaLanePermissionCheck and stalk readiness."""
   blocks = []
   lane_fresh, auto_fresh = gate.laneStatusFresh, gate.autoLaneStatusFresh
-  if (lane_fresh and gate.laneStatus == 3) or (auto_fresh and gate.autoLaneStatus == 1):
+  if ((lane_fresh and gate.laneStatus == 3 and not _permission_relaxed(gate, side, ("availability", 3))) or
+      (auto_fresh and gate.autoLaneStatus == 1 and not _permission_relaxed(gate, side, ("auto_permission", 1)))):
     blocks.append("no_lanes")
   if (lane_fresh and (gate.laneStatus in SOLID_LINE_AVAILABILITY or gate.requestStatus == REQUEST_LINE_TYPE_BLOCKS[side]) or
       auto_fresh and gate.autoLaneStatus in OVERTAKE_AUTO_SOLID[side]):
@@ -209,19 +242,28 @@ def describe_lane_gate(gate, side: str, *, tr_fn=None) -> tuple[list[str], list[
 
 
 def ch_side_confirmed(gate, side: str) -> bool:
-  """Affirmative CH permission for 'Left'/'Right': CH enabled, fresh 0x239 lane exists, at least one fresh 0x247/0x399
-  explicitly permits that side, and neither source reports a directional or lane-marking-type restriction."""
+  """Affirmative CH permission for 'Left'/'Right': CH enabled, fresh 0x239 lane exists, at least one fresh 0x247/0x399,
+  neither source reports a directional or lane-marking-type restriction (see _permission_relaxed), and either one
+  explicitly permits that side or usable 0x239 geometry stands in with no fresh obstacle."""
   if gate is None or not (gate.chEnabled and gate.lanesFresh):
     return False
   if not (gate.leftLaneExists if side == "Left" else gate.rightLaneExists):
     return False
-  if gate.laneStatusFresh and (gate.laneStatus in LANE_PERMISSION_BLOCKS[side] or
-                               gate.requestStatus == REQUEST_LINE_TYPE_BLOCKS[side]):
+  lane_fresh, auto_fresh = gate.laneStatusFresh, gate.autoLaneStatusFresh
+  if not (lane_fresh or auto_fresh):
+    return False  # both permission sources stale: solid lines are unknown
+  if lane_fresh and gate.requestStatus == REQUEST_LINE_TYPE_BLOCKS[side]:
     return False
-  if gate.autoLaneStatusFresh and gate.autoLaneStatus in AUTO_LANE_PERMISSION_BLOCKS[side]:
+  codes = ([("availability", gate.laneStatus)] if lane_fresh and gate.laneStatus in LANE_PERMISSION_BLOCKS[side] else []) + \
+          ([("auto_permission", gate.autoLaneStatus)] if auto_fresh and gate.autoLaneStatus in AUTO_LANE_PERMISSION_BLOCKS[side] else [])
+  if not all(_permission_relaxed(gate, side, code) for code in codes):
     return False
-  return bool((gate.laneStatusFresh and gate.laneStatus in SIDES[side][0]) or
-              (gate.autoLaneStatusFresh and gate.autoLaneStatus in AUTO_LANE_ALLOWED[side]))
+  if (lane_fresh and gate.laneStatus in SIDES[side][0]) or (auto_fresh and gate.autoLaneStatus in AUTO_LANE_ALLOWED[side]):
+    return True
+  _, requests, obstacles, _ = SIDES[side]
+  obstacle = ((lane_fresh and gate.requestStatus in requests) or (auto_fresh and gate.autoLaneStatus in obstacles) or
+              getattr(gate, f"blindSpotWarn{side}", False))
+  return ch_geometry_usable(gate, side) and not obstacle
 
 
 def ch_side_open(cs_sp, side: str) -> bool:
@@ -333,20 +375,31 @@ class TeslaChLaneGate:
   def _auto_lane_fresh(self, now_ns: int) -> bool:
     return _fresh(self.auto_lane_status_ns, now_ns, AUTO_LANE_FRESH_NS)
 
+  def _raw_blindspot_warn(self, side: str, auto_fresh: bool) -> bool:
+    """Fresh raw 0x399 DAS_blindSpotRear{Left,Right} at a warning level (1/2); 0 clear and 3 SNA do not warn."""
+    return auto_fresh and ((self.auto_lane_value >> (4 if side == "Left" else 6)) & 3) in (1, 2)
+
   def _gate_ns(self, now_ns: int) -> SimpleNamespace:
     """The teslaLaneGate fields _side_codes / _turn_blocked read, built without a carStateSP message."""
-    return SimpleNamespace(
+    auto_fresh = self._auto_lane_fresh(now_ns)
+    gate = SimpleNamespace(
       laneStatusFresh=self._lane_fresh(now_ns),
       laneStatusSeen=self.lane_status_ns != 0,
       laneStatus=self.lane_status,
       requestStatus=self.request_status,
-      autoLaneStatusFresh=self._auto_lane_fresh(now_ns),
+      autoLaneStatusFresh=auto_fresh,
       autoLaneStatus=self.auto_lane_status,
       disabledChecksMask=sum(bit for key, bit in CHECK_BITS.items() if not self.checks[key]),
       navOwned=False,
       nearSideTargetLeft=self._near_side_target("Left", now_ns),
       nearSideTargetRight=self._near_side_target("Right", now_ns),
+      blindSpotWarnLeft=self._raw_blindspot_warn("Left", auto_fresh),
+      blindSpotWarnRight=self._raw_blindspot_warn("Right", auto_fresh),
+      chEnabled=self.enabled, leftLaneExists=False, rightLaneExists=False, virtualLaneWidth=0.0, virtualLaneViewRange=0,
+      virtualLaneC0=0.0, leftLineUsage=0, rightLineUsage=0, leftFork=0, rightFork=0,
     )
+    self._publish_lanes(gate, now_ns)
+    return gate
 
   def ch_available(self, direction: int, now_ns: int) -> bool:
     """Permissive CH gate (-1 left, 1 right): missing/stale/non-explicit states allow; only an explicit fresh block stops it."""
@@ -364,7 +417,8 @@ class TeslaChLaneGate:
     _, requests, obstacles, turn_states = SIDES[side]
     mask = gate.disabledChecksMask
     side_request = (self.request_status in requests and REQUEST_CHECKS[self.request_status] == "TeslaLaneSideCheck")
-    blocked = ((gate.laneStatusFresh and self.lane_status in turn_states and not mask & CHECK_BITS["TeslaLanePermissionCheck"]) or
+    blocked = (self._raw_blindspot_warn(side, gate.autoLaneStatusFresh) or
+               (gate.laneStatusFresh and self.lane_status in turn_states and not mask & CHECK_BITS["TeslaLanePermissionCheck"]) or
                (gate.laneStatusFresh and side_request and not mask & CHECK_BITS["TeslaLaneSideCheck"]) or
                (gate.autoLaneStatusFresh and self.auto_lane_status in obstacles and
                 not mask & CHECK_BITS[OBSTACLE_CHECKS[self.auto_lane_status]]))
@@ -393,8 +447,8 @@ class TeslaChLaneGate:
     self._publish_diagnostics(gate, now_ns)
     gate.nearSideTargetLeft = self._near_side_target("Left", now_ns)
     gate.nearSideTargetRight = self._near_side_target("Right", now_ns)
-    left, _ = _side_codes(gate, "Left")
-    right, _ = _side_codes(gate, "Right")
+    left, _ = _side_codes(gate, "Left", self._raw_blindspot_warn("Left", gate.autoLaneStatusFresh))
+    right, _ = _side_codes(gate, "Right", self._raw_blindspot_warn("Right", gate.autoLaneStatusFresh))
     raw = self.auto_lane_value if gate.autoLaneStatusFresh else None
     gate.blindSpotClearLeft = raw is not None and ((raw >> 4) & 3) == BLINDSPOT_CLEAR
     gate.blindSpotClearRight = raw is not None and ((raw >> 6) & 3) == BLINDSPOT_CLEAR
@@ -453,7 +507,10 @@ class TeslaChLaneGate:
     gate.carLogAlcState = ((alc or 0) >> 15) & 0x7
     status2, gate.status2Fresh = self._diagnostic(STATUS2_ADDRESS, now_ns)
     gate.ppOffsetDesiredM = (((status2 >> 40) & 0xFF) - 128) * 0.01 if status2 is not None else 0.0  # raw 128 = no offset
+    self._publish_lanes(gate, now_ns)
+    self._publish_gps(gate, now_ns)
 
+  def _publish_lanes(self, gate, now_ns: int) -> None:
     lanes, gate.lanesFresh = self._diagnostic(LANES_ADDRESS, now_ns)
     if lanes is not None:
       gate.leftLaneExists, gate.rightLaneExists = bool(lanes & 1), bool((lanes >> 1) & 1)
@@ -463,6 +520,7 @@ class TeslaChLaneGate:
       gate.leftLineUsage, gate.rightLineUsage = (lanes >> 48) & 0x3, (lanes >> 50) & 0x3
       gate.leftFork, gate.rightFork = (lanes >> 52) & 0x3, (lanes >> 54) & 0x3
 
+  def _publish_gps(self, gate, now_ns: int) -> None:
     gate.gpsPositionAgeMs = self._age_ms(GPS_POSITION_ADDRESS, now_ns)
     gate.gpsPositionSeq = self.gps_position_seq & 0xFFFFFFFF
     gate.gpsPositionMonoTime = self.diagnostics.get(GPS_POSITION_ADDRESS, (None, 0))[1]  # can logMonoTime (CLOCK_BOOTTIME)

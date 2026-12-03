@@ -76,7 +76,7 @@ def test_tesla_stalk_pulse():
   a.turn_signals.nav_enabled = True
   a.lane_gate.lane_status, a.lane_gate.lane_status_ns = 10, 1_000_000_000
   cs = SimpleNamespace(canValid=True, vEgo=2., steeringPressed=False, gasPressed=False, brakePressed=False,
-                       leftBlinker=False, rightBlinker=False, leftBlindspot=True, rightBlindspot=True)
+                       leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=True)  # tapped (left) side must be clear
   cc = SimpleNamespace(enabled=True, latActive=True)
   # Reference plugin's CRC/counter format: idle counter 15 -> left counter 0.
   assert idle(15) == bytes.fromhex("3baf0012")

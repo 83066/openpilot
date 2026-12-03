@@ -96,7 +96,7 @@ class TestTurnSignalPriority(TestCase):
           self.cs.vEgo = 0
         if condition == "no_navigation":
           self.sm["modelDataV2SP"].navigationActive = False
-        if condition in ("blindspot", "slow"):
+        if condition == "slow":
           self.assertEqual(len(self.send()), 1)
         else:
           self.assertEqual(self.send(), [])
@@ -154,9 +154,11 @@ class TestTurnSignalPriority(TestCase):
         self.adapter.lane_gate.lane_status, self.adapter.lane_gate.lane_status_ns = status, BASE
         self.assertEqual(self.send(), [])
     # Fresh 0x399 right-side permission blocks (only-left 6, solid line 21, right lane type 27) also stop the right tap.
-    for auto in (6, 21, 27):
+    # Only-left 6 yields to an explicit fresh 0x247 right permission (10), so it is shown with 0x247 4.
+    for auto, lane in ((6, 4), (21, 10), (27, 10)):
       with self.subTest(right_auto_block=auto):
         self.setUp()
+        self.adapter.lane_gate.lane_status = lane
         self.adapter.lane_gate.auto_lane_status, self.adapter.lane_gate.auto_lane_status_ns = auto, BASE
         self.assertEqual(self.send(), [])
     # Fresh 0x247 slow target or 0x399 obstacle on the right also blocks the right tap.
@@ -191,10 +193,12 @@ class TestTurnSignalPriority(TestCase):
     for request in range(32):
       with self.subTest(request=request):
         self.assertEqual(self.ch_left_pulse(request_status=request), [] if request in (7, 8, 10, 11, 20) else [6])
+    # Fresh 0x247 10 (setUp) outranks 0x399 NO_LANES 1 / only-right 7; solid lines and obstacles still block.
     for auto in range(32):
       with self.subTest(auto=auto):
         self.assertEqual(self.ch_left_pulse(auto_lane_status=auto, auto_lane_status_ns=BASE),
-                         [] if auto in (1, 7, 11, 13, 15, 21, 22, 23, 26) else [6])
+                         [] if auto in (11, 13, 15, 21, 22, 23, 26) else [6])
+    self.assertEqual(self.ch_left_pulse(lane_status=4, auto_lane_status=7, auto_lane_status_ns=BASE), [])
     # 0x5D9 mux 4 near-side target: blocks only when its opt-in switch is on.
     self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}), [6])
     self.assertEqual(self.ch_left_pulse(near_side_target_ns={"Left": BASE}, TeslaLaneNearSideCheck=True), [])

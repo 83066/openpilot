@@ -207,8 +207,11 @@ def run(suspend_ns: int):
     assert lg.status2Fresh and lg.rejectedFrames == 5, lg
     assert lg.lanesFresh and (lg.rightLaneExists, lg.virtualLaneViewRange, lg.leftLineUsage) == (True, 34, 2), lg
     # A corrupt or replayed 0x399 neither clears nor renews a fresh 0x399 left obstacle.
-    can(auto_frame(11, counter=3))
-    can(auto_frame(0, counter=4, checksum_delta=1), auto_frame(0, counter=3))
+    # The previous 0x399 may still be fresh (1 s window), so take the next forward counter rather than a fixed one.
+    obstacle = auto_frame(11)
+    counter = obstacle[1][6] >> 4
+    can(obstacle)
+    can(auto_frame(0, counter=(counter + 1) & 0xF, checksum_delta=1), auto_frame(0, counter=counter))
     state = gate()
     assert not state.laneChangeLeftAllowed and state.teslaLaneGate.autoLaneStatus == 11, "bad 0x399 cleared the veto"
     assert state.teslaLaneGate.rejectedFrames == 7, state.teslaLaneGate.rejectedFrames

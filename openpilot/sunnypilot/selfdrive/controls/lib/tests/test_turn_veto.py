@@ -172,8 +172,9 @@ class TestTurnVeto(TestCase):
       self.assertEqual((state.laneChangeLeftObstacle, state.laneChangeRightObstacle),
                        (state.laneTurnLeftBlocked, state.laneTurnRightBlocked), case)
     # Route 82: NO_LANES, one-side-only, solid line, lane-marking type and slow targets restrict lane changes, not turns.
+    # 0x399 1/6/7 are shown with 0x247 4: an explicit fresh 0x247 permission (10) outranks them.
     for case in ({'lane': 3}, {'lane': 8}, {'lane': 9}, {'lane': 16}, {'request': 11}, {'request': 16}, {'request': 20},
-                 {'request': 21}, {'auto': 1}, {'auto': 6}, {'auto': 7}, {'auto': 21}, {'auto': 26}, {'auto': 27}):
+                 {'request': 21}, {'lane': 4, 'auto': 1}, {'lane': 4, 'auto': 6}, {'lane': 4, 'auto': 7}, {'auto': 21}, {'auto': 26}, {'auto': 27}):
       apply(**case)
       self.assertTrue(gate.turn_available(-1, now) and gate.turn_available(1, now), case)
       self.assertFalse(gate.ch_available(-1, now) and gate.ch_available(1, now), case)

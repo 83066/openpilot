@@ -263,9 +263,11 @@ class TestChCan(TestCase):
     for lane, auto, expected in (
       (8, 8, (True, False)), (9, 8, (False, True)), (16, 8, (False, False)),
       (29, 8, (False, True)), (30, 8, (True, False)),
-      (10, 6, (True, False)), (10, 7, (False, True)), (10, 8, (True, True)),
+      # Fresh 10 Hz 0x247 permission outranks 2 Hz 0x399 NO_LANES / opposite-only; solid lines still block.
+      (10, 6, (True, True)), (10, 7, (True, True)), (10, 8, (True, True)),
+      (4, 6, (True, False)), (4, 7, (False, True)), (4, 1, (False, False)),
       (10, 21, (False, False)), (10, 26, (False, True)), (10, 27, (True, False)),
-      (10, 1, (False, False)), (10, 5, (True, True)), (10, 31, (True, True)),
+      (10, 1, (True, True)), (10, 5, (True, True)), (10, 31, (True, True)),
       (3, 8, (False, False)),
       (29, 6, (False, False)),
     ):

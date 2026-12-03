@@ -66,7 +66,7 @@ def test_mux4_near_side_blocks_only_lane_change_start_and_shows_reason():
   adapter.lane_gate.service_params(SimpleNamespace(get=lambda key, return_default: 3 if key == "TeslaLaneNearSideDistance" else True))
   adapter.publish_state(state, BASE + 700 * MS)
   assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
-  assert not state.laneTurnLeftBlocked and not state.laneChangeLeftObstacle
+  assert not state.laneTurnLeftBlocked and state.laneChangeLeftObstacle  # opted-in near side also aborts before crossing
   assert adapter.lane_gate.ch_available(1, BASE + 700 * MS)
   assert not adapter.lane_gate.ch_available(-1, BASE + 700 * MS)
   assert any('Left: Blocked' in line and '0x5D9' in line for line in hud.lane_change_lines(cs, state, True))
@@ -74,7 +74,7 @@ def test_mux4_near_side_blocks_only_lane_change_start_and_shows_reason():
   update(BASE + 1_300 * MS, car_log_frame(4, right_raw=32))
   assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
   update(BASE + 1_900 * MS, car_log_frame(4, right_raw=32))
-  assert not state.laneChangeRightAllowed and not state.laneChangeRightObstacle and not state.laneTurnRightBlocked
+  assert not state.laneChangeRightAllowed and state.laneChangeRightObstacle and not state.laneTurnRightBlocked
   update(BASE + 2_201 * MS)
   assert state.laneChangeLeftAllowed and not state.laneChangeRightAllowed
   adapter.configure_ch(False, False)

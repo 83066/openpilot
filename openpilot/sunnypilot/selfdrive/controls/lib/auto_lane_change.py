@@ -34,6 +34,7 @@ AUTO_LANE_CHANGE_TIMER = {
 
 ONE_SECOND_DELAY = -1
 EDGE_DELAY = -2
+BSM_CLEAR_DEBOUNCE_S = 0.4  # a 1-frame BSM dropout must not start an auto lane change
 
 
 class AutoLaneChangeController:
@@ -52,6 +53,7 @@ class AutoLaneChangeController:
     self.auto_lane_change_allowed = False
     self.prev_lane_change = False
     self.lane_change_blocked = False
+    self.bsm_clear_timer = BSM_CLEAR_DEBOUNCE_S
 
     self.read_params()
 
@@ -62,6 +64,7 @@ class AutoLaneChangeController:
       self.lane_change_wait_timer = 0.0
       self.prev_brake_pressed = False
       self.prev_lane_change = False
+      self.bsm_clear_timer = BSM_CLEAR_DEBOUNCE_S
 
   def read_params(self) -> None:
     self.lane_change_bsm_delay = self.params.get_bool("AutoLaneChangeBsmDelay")
@@ -115,7 +118,8 @@ class AutoLaneChangeController:
 
     self.update_lane_change_timers(blindspot_detected, edge_detected)
 
-    self.auto_lane_change_allowed = self.update_allowed()
+    self.bsm_clear_timer = 0.0 if blindspot_detected else self.bsm_clear_timer + DT_MDL
+    self.auto_lane_change_allowed = self.update_allowed() and self.bsm_clear_timer + 1e-6 >= BSM_CLEAR_DEBOUNCE_S
 
     # BSM always blocks. Edge blocks auto mode but nudge can override.
     if blindspot_detected:

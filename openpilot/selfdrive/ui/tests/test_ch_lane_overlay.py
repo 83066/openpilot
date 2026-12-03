@@ -161,18 +161,20 @@ def test_solid_line_or_unconfirmed_permission_stays_grey():
   left_green_right_grey = [
     {'laneStatus': 8},                                                            # 0x247 left only
     {'laneStatus': 10, 'requestStatus': 16},                                      # 0x247 right line type
-    {'laneStatus': 10, 'autoLaneStatusFresh': True, 'autoLaneStatus': 6},         # 0x399 left only overrides 0x247 both
     {'laneStatus': 10, 'autoLaneStatusFresh': True, 'autoLaneStatus': 27},        # 0x399 right line type
     {'laneStatusFresh': False, 'autoLaneStatusFresh': True, 'autoLaneStatus': 6}, # 0x399 alone confirms left only
   ]
   for kw in left_green_right_grey:
     styles = overlay.lane_line_styles(make_sm(left=True, right=True, **kw), True, 0)
     assert styles[1][1] == overlay.GREEN and styles[2][1] == overlay.GREY, kw
+  # Fresh 10 Hz 0x247 both-sides permission outranks a slower 0x399 one-side-only (6/7): both stay green.
+  for auto in (6, 7):
+    styles = overlay.lane_line_styles(make_sm(left=True, right=True, laneStatus=10, autoLaneStatusFresh=True, autoLaneStatus=auto), True, 0)
+    assert styles[1][1] == overlay.GREEN and styles[2][1] == overlay.GREEN, auto
 
   right_green_left_grey = [
     {'laneStatus': 9},                                                            # 0x247 right only
     {'laneStatus': 10, 'requestStatus': 11},                                      # 0x247 left line type
-    {'laneStatus': 10, 'autoLaneStatusFresh': True, 'autoLaneStatus': 7},         # 0x399 right only overrides 0x247 both
     {'laneStatus': 10, 'autoLaneStatusFresh': True, 'autoLaneStatus': 26},        # 0x399 left line type
     {'laneStatusFresh': False, 'autoLaneStatusFresh': True, 'autoLaneStatus': 7}, # 0x399 alone confirms right only
   ]

@@ -5,7 +5,7 @@ from openpilot.cereal import messaging
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CHECK_BITS, describe_lane_gate, disabled_check_keys
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import AUTO_LANE_FRESH_NS, CHECK_BITS, describe_lane_gate, disabled_check_keys
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import auto_frame, lane_frame
 
@@ -83,7 +83,7 @@ class TestObstaclePath(OpenpilotTestCase):
     """A real CH obstacle aborts laneChangeStarting only before LANE_CHANGE_RECHECK_TIME_MAX; past it the change finishes."""
     from openpilot.common.realtime import DT_MDL
     from openpilot.selfdrive.controls.lib.desire_helper import LANE_CHANGE_RECHECK_TIME_MAX, LANE_CHANGE_START_TIME
-    assert LANE_CHANGE_RECHECK_TIME_MAX == LANE_CHANGE_START_TIME == 1.0
+    assert (LANE_CHANGE_RECHECK_TIME_MAX, LANE_CHANGE_START_TIME) == (1.8, 1.0)  # no lane geometry passed: 1.8 s cap
     adapter = ch_adapter(lane_frame(30), auto_frame(0))  # 0x247 30: right side blocked (physical)
     state = messaging.new_message('carStateSP').carStateSP
     adapter.publish_state(state, STAMP + 1)
@@ -147,13 +147,13 @@ class TestObstaclePath(OpenpilotTestCase):
     assert not state.laneChangeRightAllowed  # Availability switch cannot bypass an obstacle.
     assert len(describe_lane_gate(state.teslaLaneGate, 'Right')[0]) == 2
     assert disabled_check_keys(state.teslaLaneGate.disabledChecksMask) == ['TeslaLanePermissionCheck', 'TeslaLaneNearSideCheck']
-    adapter.publish_state(state, STAMP + 750_000_001)
+    adapter.publish_state(state, STAMP + AUTO_LANE_FRESH_NS + 1)  # both 0x247 and 0x399 expired
     assert state.laneChangeRightAllowed and not state.laneChangeRightObstacle
     adapter.lane_gate.checks['TeslaLanePermissionCheck'] = True
-    adapter.publish_state(state, STAMP + 750_000_001)
+    adapter.publish_state(state, STAMP + AUTO_LANE_FRESH_NS + 1)  # both 0x247 and 0x399 expired
     assert state.laneChangeRightAllowed and describe_lane_gate(state.teslaLaneGate, 'Right') == ([], ['0x247 data is stale'])
     assert describe_lane_gate(state.teslaLaneGate, 'Right', tr_fn=lambda text: f'<{text}>')[1] == ['<0x247 data is stale>']
-    later = STAMP + 1_000_000_000  # same IDs on the party/autopilot buses never renew expired CH data
+    later = STAMP + AUTO_LANE_FRESH_NS + 1  # same IDs on the party/autopilot buses never renew expired CH data
     adapter.observe_can([(later, [lane_frame(30, 21, src=0), auto_frame(14, src=2)])])
     adapter.publish_state(state, later)
     assert state.laneChangeLeftAllowed and state.laneChangeRightAllowed

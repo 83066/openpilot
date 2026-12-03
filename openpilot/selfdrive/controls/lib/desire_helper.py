@@ -12,9 +12,14 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 1.0
-# Point of no return: past this much laneChangeStarting the obstacle recheck stops aborting
-# the active side, so the car finishes the lane change instead of reversing mid-straddle.
-LANE_CHANGE_RECHECK_TIME_MAX = LANE_CHANGE_START_TIME
+# Point of no return: past this much laneChangeStarting the obstacle recheck stops aborting the active side, so the car
+# finishes the lane change instead of reversing mid-straddle. Lane geometry moves it: once ego leaves its origin lane
+# aborts stop at LANE_CHANGE_START_TIME; while geometry shows ego still in it they run to the _GEOM cap.
+LANE_CHANGE_RECHECK_TIME_MAX = 1.8  # no usable lane geometry
+LANE_CHANGE_RECHECK_TIME_MAX_GEOM = 2.5
+LANE_WIDTH_MIN, LANE_WIDTH_MAX = 2.5, 4.5
+LANE_LINE_PROB_MIN = 0.4
+ORIGIN_LANE_SHIFT_FRAC = 0.35  # of lane width; the 0.5 lane-line jump is implied by this smaller bound
 
 TURN_DESIRES = {
   TurnDirection.none: log.Desire.none,
@@ -22,11 +27,43 @@ TURN_DESIRES = {
   TurnDirection.turnRight: log.Desire.turnRight,
 }
 
-def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge: bool, right_edge: bool) -> None:
-  """modeld wiring: Tesla gates lane changes and junction turns on fresh explicit carStateSP CH blocks."""
+def _lane_measurements(model, gate) -> dict:
+  """{source: (lane center offset m, lane width m)} from the model's near lane lines and fresh Tesla 0x239."""
+  out = {}
+  if model is not None and len(model.laneLines) == 4 and min(model.laneLineProbs[1], model.laneLineProbs[2]) >= LANE_LINE_PROB_MIN:
+    left, right = model.laneLines[1].y[0], model.laneLines[2].y[0]
+    if LANE_WIDTH_MIN <= right - left <= LANE_WIDTH_MAX:
+      out['model'] = ((left + right) / 2, right - left)
+  if gate is not None and gate.lanesFresh and LANE_WIDTH_MIN <= gate.virtualLaneWidth <= LANE_WIDTH_MAX and gate.virtualLaneViewRange > 0:
+    out['tesla'] = (gate.virtualLaneC0, gate.virtualLaneWidth)
+  return out
+
+
+def still_in_origin_lane(DH, measurements: dict) -> bool | None:
+  """True/False once laneChangeStarting has an entry lane center to compare against; None without geometry.
+  The shift is unsigned (0x239 C0 sign is unverified), and leaving the origin lane latches until the lane change ends,
+  since a centered ego in the target lane reads like the entry center again."""
+  if DH.lane_change_state != LaneChangeState.laneChangeStarting:
+    DH.origin_lane_centers = {source: center for source, (center, _) in measurements.items()}
+    DH.left_origin_lane = False
+    return None
+  if DH.left_origin_lane:
+    return False
+  verdicts = [abs(center - DH.origin_lane_centers[source]) < ORIGIN_LANE_SHIFT_FRAC * width
+              for source, (center, width) in measurements.items() if source in DH.origin_lane_centers]
+  if not verdicts:
+    return None
+  DH.left_origin_lane = not all(verdicts)
+  return not DH.left_origin_lane
+
+
+def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge: bool, right_edge: bool, model=None) -> None:
+  """modeld wiring: Tesla gates lane changes and junction turns on fresh explicit carStateSP CH blocks.
+  model: this frame's modelV2 (modeld publishes it, so sm does not carry it) for lane-crossing geometry."""
   tesla = brand == 'tesla'
   permission = sm['carStateSP']
   fresh = sm.all_checks(['carStateSP'])
+  in_origin = still_in_origin_lane(DH, _lane_measurements(model, permission.teslaLaneGate if (tesla and fresh) else None))
   # Suppress false-positive model road-edge blocks only when fresh CH affirmatively confirms that side's lane and permission.
   confirmed = permission if (tesla and fresh) else None
   if left_edge and ch_side_open(confirmed, 'Left'):
@@ -40,7 +77,8 @@ def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge:
             left_obstacle=tesla and fresh and permission.laneChangeLeftObstacle,
             right_obstacle=tesla and fresh and permission.laneChangeRightObstacle,
             left_turn_blocked=tesla and fresh and permission.laneTurnLeftBlocked,
-            right_turn_blocked=tesla and fresh and permission.laneTurnRightBlocked)
+            right_turn_blocked=tesla and fresh and permission.laneTurnRightBlocked,
+            still_in_origin_lane=in_origin)
 
 
 class DesireHelper:
@@ -54,18 +92,28 @@ class DesireHelper:
     self.alc = AutoLaneChangeController(self)
     self.lane_turn_controller = LaneTurnController(self)
     self.lane_turn_direction = TurnDirection.none
+    self.still_in_origin_lane: bool | None = None
+    self.origin_lane_centers: dict = {}
+    self.left_origin_lane = False
+
+  @property
+  def recheck_time_max(self) -> float:
+    if self.still_in_origin_lane is None:
+      return LANE_CHANGE_RECHECK_TIME_MAX
+    return LANE_CHANGE_RECHECK_TIME_MAX_GEOM if self.still_in_origin_lane else LANE_CHANGE_START_TIME
 
   @property
   def in_committed_lane_change(self) -> bool:
     """laneChangeStarting past the point of no return: finishes even if speed dips into the turn band."""
-    return self.lane_change_state == LaneChangeState.laneChangeStarting and self.lane_change_timer >= LANE_CHANGE_RECHECK_TIME_MAX
+    return (self.lane_change_state == LaneChangeState.laneChangeStarting and
+            self.lane_change_timer >= LANE_CHANGE_START_TIME and not self.in_abortable_lane_change)
 
   @property
   def in_abortable_lane_change(self) -> bool:
     """laneChangeStarting with mid-maneuver recheck enabled and before the point of no return."""
     return (self.lane_change_state == LaneChangeState.laneChangeStarting and
             self.alc.lane_change_recheck and
-            self.lane_change_timer < LANE_CHANGE_RECHECK_TIME_MAX)
+            self.lane_change_timer < self.recheck_time_max)
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -73,7 +121,9 @@ class DesireHelper:
 
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
              left_lane_allowed=True, right_lane_allowed=True, lane_change_speed_min=LANE_CHANGE_SPEED_MIN,
-             left_obstacle=False, right_obstacle=False, left_turn_blocked=False, right_turn_blocked=False):
+             left_obstacle=False, right_obstacle=False, left_turn_blocked=False, right_turn_blocked=False,
+             still_in_origin_lane: bool | None = None):
+    self.still_in_origin_lane = still_in_origin_lane
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo

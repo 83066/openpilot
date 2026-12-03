@@ -40,6 +40,7 @@ class TurnSignalArbiter:
     self.stalk = StalkFrames()
     self.ch = TeslaChTurnSignals(False, self.stalk)
     self.route_advice_enabled = False
+    self.lane_turn_speed_limit = 0.0  # m/s: when LaneTurnDesire is enabled, match DesireHelper's turn-band floor
     self.route_advice = RouteAdviceLatch()
     self.advice_pulse = False
     self.nav_enabled = False
@@ -71,6 +72,7 @@ class TurnSignalArbiter:
     self.lc_started_ns = 0
     self.lc_prob_seen = False
     self.lc_has_desire_state = False
+    self.lc_driver_stalk = False
     self.cancel_dir = 0  # side of the pending closed-loop cancel (0: none)
     self.cancel_reason = None  # "lane_change" or "stop"
     self.cancel_attempts = 0  # bursts started
@@ -82,10 +84,15 @@ class TurnSignalArbiter:
   def observe_frame(self, now_ns: int, address: int, data: bytes, source: int) -> None:
     # An invalid 0x249 (the driver moved the stalk) or 0x311, or a 0x311 showing the other side or hazards, ends any
     # navigation, auto-overtake, or cancel pulse at once instead of at the next update.
+    if (address, source) == (0x249, 0xC1) and self.cancel_burst:
+      # Panda rejected a cancel clone: stop this burst so a gap cannot split one tap into off-then-relight; retry handles it.
+      self.cancel_burst = False
+      return
     if not self.ch.observe_frame(now_ns, address, data, source):
       if ((address, source) == (0x249, 1) and len(data) == 4 and data[0] == stalk_checksum(data) and
           1 <= (data[2] & 15) <= 8):
         self.physical_stalk = True
+        self.lc_driver_stalk = True
         self.nav_stop_dir = 0  # the driver's stalk owns the lamp now
         self.route_advice.cancel()
         if self.nav_turn_signal.direction:
@@ -169,6 +176,7 @@ class TurnSignalArbiter:
         self.lc_started_ns = now_ns
         self.lc_prob_seen = False
         self.lc_has_desire_state = False
+        self.lc_driver_stalk = False
       if lc_dir_raw == 'left':
         self.lc_active_dir = LEFT
       elif lc_dir_raw == 'right':
@@ -192,14 +200,15 @@ class TurnSignalArbiter:
       own_blinker = cs.leftBlinker if left else cs.rightBlinker
       opposite_blinker = cs.rightBlinker if left else cs.leftBlinker
       stalk_capable = self.ch.enabled or self.nav_enabled or self.auto_overtake.enabled
-      # Driver input, lost lateral and the start-pulse guard hold the cancel in _update_cancel instead of dropping it.
-      if (stalk_capable and duration_ok and prob_ok and not aborted_by_obstacle and car_control.enabled and cs.canValid and
-          own_blinker and not opposite_blinker):
+      # Require active lateral and no driver stalk takeover during the maneuver (lateral drop forces lc_state='off').
+      if (stalk_capable and duration_ok and prob_ok and not aborted_by_obstacle and not self.lc_driver_stalk and
+          car_control.enabled and car_control.latActive and cs.canValid and own_blinker and not opposite_blinker):
         self._arm_cancel(completed_dir, "lane_change")
       self.lc_active_dir = 0
       self.lc_started_ns = 0
       self.lc_prob_seen = False
       self.lc_has_desire_state = False
+      self.lc_driver_stalk = False
 
     self.lc_prev_state = lc_state
 
@@ -379,7 +388,7 @@ class TurnSignalArbiter:
           self._release_nav()
         elif not (own or opposite) and not self.nav_owned_light_seen:
           self.nav_turn_signal.rearm()
-    if self.stopped and self.nav_stop_dir and not self.nav_stop_armed:
+    if self.stopped and self.nav_stop_dir and not self.nav_stop_armed and not self.nav_turn:
       self.nav_stop_armed = True
       self._arm_cancel(self.nav_stop_dir, "stop")
     if self.cancel_dir:
@@ -416,7 +425,7 @@ class TurnSignalArbiter:
       if not (self.route_advice_enabled and safe and car_control.enabled and fresh_nav and nav.routeOk and nav.phoneLocationOk and
               nav.hasNavState and nav.navState.onRoute and not nav.rerouting and
               TURN_DISTANCE_M < nav.navState.distanceToManeuverM < 0xffffffff and
-              turn_speed >= ROUTE_ADVICE_MIN_SPEED and gate and gate.virtualLaneViewRange > 0 and
+              turn_speed >= max(ROUTE_ADVICE_MIN_SPEED, self.lane_turn_speed_limit) and gate and gate.virtualLaneViewRange > 0 and
               gate.leftFork != FORK_SELECTED and gate.rightFork != FORK_SELECTED and
               self.stalk.warning_fresh(now_ns) and self.stalk.template_fresh(now_ns) and not blinkers and
               self.sm.valid.get('modelV2', False) and sm_fresh(self.sm,'modelV2',sm_now_ns,MODEL_FRESH_NS,self.prefer_log_time)):
@@ -486,8 +495,11 @@ class TurnSignalArbiter:
         if self.nav_turn_signal_pulse and not self.nav_pulse_tx_count:
           self._retry_nav_turn()  # no 0x249 frame reached the car
     # Auto-overtake only while 0x24A has nothing pending and navigation neither requests, signals nor owns the blinker,
-    # and never against a qualified AMap lane recommendation.
-    nav_active = bool(self.nav_turn or self.nav_owned or direction in (LEFT, RIGHT) or suggested or self.ch.pending != "none")
+    # and never against a valid, qualified AMap lane recommendation.
+    route_valid = bool(suggested and fresh_nav and nav.routeOk and nav.phoneLocationOk and nav.hasNavState and
+                       getattr(nav.navState, 'onRoute', False) and not nav.rerouting)
+    nav_active = bool(self.nav_turn or self.nav_owned or direction in (LEFT, RIGHT) or
+                      route_valid or self.ch.pending != "none")
     overtake_sends = self._update_overtake(cs, car_control, now_ns, ch_available, gate, ch_conflict, nav_active, sm_now_ns,
                                            traffic_control, route_decision)
     if self.overtake_turn:

@@ -103,9 +103,9 @@ class TurnSignal:
     if (not want or self.fired or self.driver_paused or blinker_on or want == blocked or not TURN_MIN_SPEED <= v_ego < TURN_MAX_SPEED or
         (self.direction and (self.direction != want or abs(self.remaining_m - distance) > TURN_POSITION_MARGIN_M))):
       return 0
-    if (self.restart_from_m is not None and v_ego < TURN_RESTART_SPEED and
-        self.restart_from_m - self.remaining_m < TURN_RESTART_DISTANCE_M):
-      return 0  # queue creep noise after a stop cancel: wait for the restart
+    if (self.restart_from_m is not None and
+        (v_ego < 0.5 or (v_ego < TURN_RESTART_SPEED and self.restart_from_m - self.remaining_m < TURN_RESTART_DISTANCE_M))):
+      return 0  # stay off while crawling inside the stop-cancel band or before real restart movement
     if start_allowed is not None and not start_allowed(want):
       return 0
     self.direction, self.remaining_m, self.closest_m = want, distance, distance

@@ -232,9 +232,10 @@ class TeslaCardAdapter:
     config = self._pending_ch_config  # one atomic read; a newer snapshot is applied on the next call
     if config is None or config is self._applied_ch_config:
       return
-    nav_enabled, checks, near_side_raw, ch_enabled, turn_signal, overtake_min_speed_kph, advice_enabled, auto_overtake = config
+    nav_enabled, checks, near_side_raw, ch_enabled, turn_signal, overtake_min_speed_kph, advice_enabled, lane_turn_speed_limit, auto_overtake = config
     self.turn_signals.nav_enabled = nav_enabled
     self.turn_signals.route_advice_enabled = advice_enabled
+    self.turn_signals.lane_turn_speed_limit = lane_turn_speed_limit
     self.turn_signals.auto_overtake.set_min_speed_kph(overtake_min_speed_kph)
     self.lane_gate.apply_config(checks, near_side_raw)
     if self.enabled:
@@ -249,9 +250,12 @@ class TeslaCardAdapter:
       checks, near_side_raw = self.lane_gate.read_params(params)
       min_speed_kph = int(params.get("TeslaAutoOvertakeMinSpeedKph", return_default=True) or MIN_SPEED_KPH_MIN)
       min_speed_kph = max(MIN_SPEED_KPH_MIN, min(MIN_SPEED_KPH_MAX, min_speed_kph))
+      lane_turn_limit = (min(20.0, float(params.get("LaneTurnValue", return_default=True) or 0.0)) * 0.44704
+                         if params.get_bool("LaneTurnDesire") else 0.0)
       # auto_overtake stays last: callers read _applied_ch_config[-1]
       self._pending_ch_config = (params.get_bool("NavLaneChange"), checks, near_side_raw,
-                                 params.get_bool("TeslaChCan"), turn_signal, min_speed_kph, params.get_bool("BydRouteLaneSignals"), params.get_bool("TeslaAutoOvertake"))
+                                 params.get_bool("TeslaChCan"), turn_signal, min_speed_kph,
+                                 params.get_bool("BydRouteLaneSignals"), lane_turn_limit, params.get_bool("TeslaAutoOvertake"))
       self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
       update_config = getattr(getattr(self.car_interface, "CS", None), "update_config", None)

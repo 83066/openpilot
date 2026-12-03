@@ -352,6 +352,7 @@ def main(demo=False):
   gate_sm = SubMaster(["carState", "carControl", "carStateSP"], frequency=model.constants.MODEL_FREQ)
 
   publish_state = PublishState()
+  param_refresh_t = 0.0  # time-based (not sm.frame) so extra sm.update calls can't starve the 3 s param refresh
 
   # Phone NPU (xlink Chipmunk via bigmodeld): used whenever a reply makes the deadline, the local model
   # runs every frame as hot standby. Not used with chestnut, which already runs the big model locally.
@@ -443,7 +444,8 @@ def main(demo=False):
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
-    if sm.frame % 60 == 0:
+    if time.monotonic() - param_refresh_t >= 3.0:
+      param_refresh_t = time.monotonic()
       model.lat_delay = get_lat_delay(params, sm["lateralDelay"].lateralDelay)
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
       camera_offset_helper.set_offset(params.get("CameraOffset", return_default=True))

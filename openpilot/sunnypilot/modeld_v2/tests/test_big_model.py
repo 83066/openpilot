@@ -104,17 +104,12 @@ def test_source_blender_fade():
 
   for _ in range(3):
     b.step(small, big)                         # 到 w=1.0
-  for _ in range(3):
-    out = b.step(small, None)                  # 1-3 帧超时：w 保持 1.0，原样给 hold 的 big
-    assert b.w == 1.0 and out is big
-  out = b.step(small, None)                    # 第 4 帧兜底：w→0.75，腿 = hold 的 big
-  assert b.w == 0.75
-  np.testing.assert_allclose(out['plan'], 0.75)
+  out = b.step(small, None)                    # 1 帧超时：当帧立即回落纯小模型，不 hold 过期 big
+  assert b.w == 0.0 and out is small
+  out = b.step(small, big)                     # 恢复：从 w=0.25 重新淡入
+  assert b.w == 0.25
+  np.testing.assert_allclose(out['plan'], 0.25)
 
-  for _ in range(3):
-    out = b.step(small, None)                  # 淡出到 w=0
-  assert b.w == 0.0
-  assert out is small
 
 
 class _FakeSM:
@@ -408,7 +403,7 @@ def test_modeld_c3_wiring_source():
   """modeld main loop needs the QCOM GPU; lock the wiring invariants by source text."""
   from pathlib import Path
   src = (Path(__file__).parents[1] / "modeld.py").read_text()
-  assert "BIG_REPLY_DEADLINE_MS = 60." in src
+  assert "BIG_REPLY_DEADLINE_MS = 50." in src
   assert "deadline_after_eof_ms=BIG_REPLY_DEADLINE_MS" in src
   assert "select_frame(" in src
   assert "BigReplyLatch(lambda: SubMaster([\"bigModelReply\"]), warmup_replies=BIG_WARMUP_FRAMES)" in src

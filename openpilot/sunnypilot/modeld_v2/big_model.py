@@ -125,43 +125,31 @@ def get_phone_action_from_model(model_output: dict[str, np.ndarray], prev_action
 
 
 class SourceBlender:
-  """全头交叉淡入：w=1 直通大模型输出、w=0 直通小模型输出，切换沿 fade_frames 线性过渡。
+  """全头交叉淡入：w=1 直通大模型输出、w=0 直通小模型输出。
 
-  兜底帧没有当帧大模型输出，淡出腿用最近一次大模型输出（hold），保证过渡连续；
-  满权重时先 hold_frames 帧原样保持最近大模型输出（手机 1-3 帧超时抖动不混入无导航小模型），之后才淡出。
+  兜底帧（超时/迟到/缺帧）当帧立即回落纯小模型（w=0），不 hold 过期的大模型输出；
+  大模型恢复后沿 fade_frames 线性淡入（3 帧 = 150 ms @20 Hz：w = 1/3、2/3、1）。
   稳定态不做任何滤波（性能优先：直通原值）。
   """
-  def __init__(self, fade_frames: int = 10, hold_frames: int = 3):  # 10 帧 = 0.5 s、3 帧 = 150 ms @20 Hz
+  def __init__(self, fade_frames: int = 3):
     self._fade_frames = max(1, int(fade_frames))
     self._fade_step = 0
-    self._hold_frames = hold_frames
-    self._missed = 0
     self.w = 0.0
     self.last_fresh = False
-    self.big_last: dict[str, np.ndarray] | None = None
 
   def step(self, small: dict[str, np.ndarray], big: dict[str, np.ndarray] | None) -> dict[str, np.ndarray]:
     self.last_fresh = big is not None
-    if big is not None:
-      self._missed = 0
-      self.big_last = big
-      self._fade_step = min(self._fade_frames, self._fade_step + 1)
-      leg = big
-    else:
-      if self.big_last is not None and self._fade_step >= self._fade_frames and self._missed < self._hold_frames:
-        self._missed += 1
-      else:
-        self._fade_step = max(0, self._fade_step - 1)
-      leg = self.big_last
-    self.w = self._fade_step / self._fade_frames
-    if leg is None or self._fade_step <= 0:
+    if big is None:
+      self._fade_step, self.w = 0, 0.0
       return small
+    self._fade_step = min(self._fade_frames, self._fade_step + 1)
+    self.w = self._fade_step / self._fade_frames
     if self._fade_step >= self._fade_frames:
-      return leg
+      return big
     out = {}
     for k, v in small.items():
-      lv = leg.get(k)
-      out[k] = v * (1.0 - self.w) + lv * self.w if lv is not None and lv.shape == v.shape else v
+      bv = big.get(k)
+      out[k] = v * (1.0 - self.w) + bv * self.w if bv is not None and bv.shape == v.shape else v
     return out
 
 
@@ -326,13 +314,13 @@ def select_frame(small_output: dict[str, np.ndarray], *, latch, enabled: bool, r
 
   big_output = parse_outputs(raw) if raw is not None else None
   model_output = blender.step(small_output, big_output)
-  big_leg = big_output if big_output is not None else blender.big_last
-  action = action_for(big_leg, *action_t) if big_leg is not None and blender.w >= 1.0 else action_for(small_output, *action_t)
+  # No big output this frame means w == 0: the action comes from the small model only, never a stale big output.
+  action = action_for(big_output, *action_t) if big_output is not None and blender.w >= 1.0 else action_for(small_output, *action_t)
   curvature = action.desiredCurvature
   acceleration = action.desiredAcceleration
   should_stop = action.shouldStop
-  if big_leg is not None and 0.0 < blender.w < 1.0:
-    big_action = action_for(big_leg, *action_t)
+  if big_output is not None and 0.0 < blender.w < 1.0:
+    big_action = action_for(big_output, *action_t)
     weight = blender.w
     curvature = (1. - weight) * curvature + weight * big_action.desiredCurvature
     acceleration = (1. - weight) * acceleration + weight * big_action.desiredAcceleration

@@ -59,8 +59,9 @@ from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeC
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
 # phone reply deadline after timestamp_eof: anchored to eof, so a steady 20 Hz loop does not drift
-BIG_REPLY_DEADLINE_MS = 60.
+BIG_REPLY_DEADLINE_MS = 50.
 BIG_WARMUP_FRAMES = 5  # first frames after modeld start or a phone sequence reset use the local model
+PHONE_NAV_HOLD_NS = 200_000_000  # as nav_lane_change.py: a single missed phone frame keeps its nav flags
 
 
 def _pkl_exists(path):
@@ -385,7 +386,8 @@ def main(demo=False):
   # Phone action clip: 350 deg steering-wheel angle keeps low-speed turns inside the Model Y 360 deg EPAS limit.
   phone_max_curvature = (math.radians(350.0 / CP.steerRatio) / CP.wheelbase
                          if CP.brand == 'tesla' and CP.wheelbase > 0 and CP.steerRatio > 0 else None)
-  phone_nav_flags = 0  # navigation flags of the last adopted phone frame, preserved while blender.w >= 0.5
+  phone_nav_flags = 0  # navigation flags of the last adopted phone frame, held for PHONE_NAV_HOLD_NS
+  phone_nav_eof = 0  # timestamp_eof of the last adopted phone frame
 
   DH = DesireHelper()
   nav_decider = Decider()
@@ -553,11 +555,13 @@ def main(demo=False):
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
       if frame.big_output is not None:
         phone_nav_flags = latch.navigation_flags(meta_main.timestamp_eof) if latch is not None else 0
-      elif blender.w < .5:
+        phone_nav_eof = meta_main.timestamp_eof
+      elif meta_main.timestamp_eof - phone_nav_eof > PHONE_NAV_HOLD_NS:
         phone_nav_flags = 0
-      nav_flags = phone_nav_flags if (frame.big_output is not None or blender.w >= .5) else 0
+      nav_flags = phone_nav_flags
       # Phone nav model already steers a nav-owned turn signal; a LaneTurnDesire on top would double the turn. Driver blinkers unaffected.
-      suppress_lane_turn = (nav_flags & 12) == 12 and blender.w >= .5 and sp_fresh and sp_state.teslaLaneGate.navOwned
+      # The held flags keep one 50 ms phone timeout from flickering the suppression off mid-turn.
+      suppress_lane_turn = (nav_flags & 12) == 12 and sp_fresh and sp_state.teslaLaneGate.navOwned
       update_desire_helper(DH, sm, CP.brand, lane_change_prob, left_edge, right_edge,
                            modelv2_send.modelV2 if modelv2_send.valid else None, suppress_lane_turn=suppress_lane_turn)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state

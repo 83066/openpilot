@@ -523,18 +523,25 @@ def test_clock_and_stamp(params):
   v, _ = hh.planner.update_targets(hh.sm, V_EGO, 0.0, 5.0)
   check("stamp regression: honors a lower cruise setpoint", hh.safety.active and v == 5.0 and hh.safety.decel_limit(-0.5) == -0.5)
 
-  def entry_with_age(age_ns):
+  def entry_with_age(age_ns, *, confirm_first: bool = False):
     hh = Harness(params)
     hh.adapter.configure_ch(True, False)
+    if confirm_first:
+      hh.step(lead_dx=40.0, vx_rel=-10.0)
     hh.publish(lead_dx=25.0, vx_rel=-10.0, advance_s=1.0)  # frame published, not yet evaluated: entry sees it age_ns old
     hh.clock[0] += age_ns
     hh.publish(lead_dx=None, advance_ns=0)
     return hh.planner.update_targets(hh.sm, V_EGO, 0.0, V_CRUISE)[0], hh
 
-  v, hh = entry_with_age(safety_mod.MAX_AGE_NS)
-  check("age: entry accepts a frame exactly 1.8 s old", hh.safety.active and v < V_CRUISE)
-  v, hh = entry_with_age(safety_mod.MAX_AGE_NS + 1)
-  check("age: entry rejects a frame 1.8 s + 1 ns old", hh.released(v) and hh.safety.reason == "stale")
+  v, hh = entry_with_age(safety_mod.URGENT_MAX_AGE_NS)
+  check("age: single-frame urgent accepts a frame exactly 0.6 s old", hh.safety.active and v < V_CRUISE)
+  v, hh = entry_with_age(safety_mod.URGENT_MAX_AGE_NS + 1)
+  check("age: single-frame urgent rejects a frame 0.6 s + 1 ns old (waits for confirm)",
+        hh.released(v) and hh.safety.reason == "confirming")
+  v, hh = entry_with_age(safety_mod.MAX_AGE_NS, confirm_first=True)
+  check("age: confirmed entry accepts a frame exactly 1.2 s old", hh.safety.active and v < V_CRUISE)
+  v, hh = entry_with_age(safety_mod.MAX_AGE_NS + 1, confirm_first=True)
+  check("age: confirmed entry rejects a frame 1.2 s + 1 ns old", hh.released(v) and hh.safety.reason == "stale")
   v, hh = entry_with_age(2_400_000_000)
   check("age: entry rejects 2.4 s even while the CH gate (2.5 s) is fresh", hh.released(v) and hh.safety.reason == "stale" and
         hh.sm['carStateSP'].teslaLaneGate.carLogMux4Fresh)
@@ -565,8 +572,8 @@ def test_clock_and_stamp(params):
   v, reason = legacy(lead_dx=36.0, vx_rel=-10.0)
   check("legacy: second changed reading activates", reason == "active" and v < V_CRUISE)
   check("legacy: blinker releases", legacy(lead_dx=35.5, vx_rel=-10.0, blinker=True)[1] == "blinker")
-  check("legacy: frame seen during the blinker is not new after it (1.5 s old, unconfirmed)", legacy(advance_s=1.5)[1] == "confirming")
-  check("legacy: ...and goes stale on its own clock, not the blinker's end", legacy(advance_s=0.5)[1] == "stale")
+  check("legacy: frame seen during the blinker is not new after it (1.0 s old, unconfirmed)", legacy(advance_s=1.0)[1] == "confirming")
+  check("legacy: ...and goes stale on its own clock, not the blinker's end", legacy(advance_s=0.3)[1] == "stale")
   legacy(lead_dx=0.0, vx_rel=0.0)
   legacy(lead_dx=40.0, vx_rel=-10.0)
   legacy(lead_dx=36.0, vx_rel=-10.0)

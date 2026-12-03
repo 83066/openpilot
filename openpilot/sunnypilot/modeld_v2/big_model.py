@@ -2,6 +2,7 @@
 # 择优口径：优先大模型、小模型兜底、运行时性能优先（结果一到就发不等截止、
 # 不重试不补发）；无感切换 = 全头交叉淡入（SourceBlender）+ action 共用同一 smooth 平滑链。
 # slices = MODEL_ABI §5 原始输出布局，裁掉 hidden_state/pad（状态在推理服务器，见 research 02）。
+import math
 import threading
 import time
 from collections import deque
@@ -90,20 +91,34 @@ def get_phone_action_from_model(model_output: dict[str, np.ndarray], prev_action
   else:
     raw_accel = model_output['action'][0, 1]
     desired_curvature = model_output['action'][0, 0] / (max(2.5, v_ego))**2
+  raw_accel = float(raw_accel)
+  desired_curvature = float(desired_curvature)
   if blendful is not None:
-    desired_curvature += blendful(desired_curvature)
+    desired_curvature += float(blendful(desired_curvature))
   if max_curvature is not None:
     desired_curvature = float(np.clip(desired_curvature, -max_curvature, max_curvature))
 
   stop = should_stop(v_ego, raw_accel)
-  prev_accel = prev_action.desiredAcceleration
-  long_tau = PHONE_LONG_RELEASE_SMOOTH_SECONDS if prev_accel < 0.0 and raw_accel > prev_accel else PHONE_LONG_SMOOTH_SECONDS
-  desired_accel = smooth_value(raw_accel, prev_accel, long_tau)
+  prev_accel = float(prev_action.desiredAcceleration)
+  if not math.isfinite(prev_accel):
+    prev_accel = raw_accel
+  normal_accel = smooth_value(raw_accel, prev_accel, PHONE_LONG_SMOOTH_SECONDS)
+  if prev_accel < 0.0 and raw_accel > prev_accel:
+    # Unwind braking faster toward 0, but never exceed the normal 0.30 s filter above 0 (prevents positive noise bias).
+    desired_accel = min(smooth_value(raw_accel, prev_accel, PHONE_LONG_RELEASE_SMOOTH_SECONDS), max(0.0, normal_accel))
+  else:
+    desired_accel = normal_accel
+
+  prev_curv = float(prev_action.desiredCurvature)
+  if not math.isfinite(prev_curv):
+    prev_curv = desired_curvature
   if v_ego > PHONE_MIN_LAT_CONTROL_SPEED:
     lat_tau = float(np.interp(v_ego, PHONE_LAT_SMOOTH_BP, PHONE_LAT_SMOOTH_V))
-    desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, lat_tau)
+    desired_curvature = smooth_value(desired_curvature, prev_curv, lat_tau)
   else:
-    desired_curvature = prev_action.desiredCurvature
+    desired_curvature = prev_curv
+  if max_curvature is not None:
+    desired_curvature = float(np.clip(desired_curvature, -max_curvature, max_curvature))
 
   return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel),
                                 shouldStop=bool(stop))
@@ -117,27 +132,31 @@ class SourceBlender:
   稳定态不做任何滤波（性能优先：直通原值）。
   """
   def __init__(self, fade_frames: int = 10, hold_frames: int = 3):  # 10 帧 = 0.5 s、3 帧 = 150 ms @20 Hz
-    self._step = 1.0 / fade_frames
+    self._fade_frames = max(1, int(fade_frames))
+    self._fade_step = 0
     self._hold_frames = hold_frames
     self._missed = 0
     self.w = 0.0
+    self.last_fresh = False
     self.big_last: dict[str, np.ndarray] | None = None
 
   def step(self, small: dict[str, np.ndarray], big: dict[str, np.ndarray] | None) -> dict[str, np.ndarray]:
+    self.last_fresh = big is not None
     if big is not None:
       self._missed = 0
       self.big_last = big
-      self.w = min(1.0, self.w + self._step)
+      self._fade_step = min(self._fade_frames, self._fade_step + 1)
       leg = big
     else:
-      if self.big_last is not None and self.w >= 1.0 and self._missed < self._hold_frames:
+      if self.big_last is not None and self._fade_step >= self._fade_frames and self._missed < self._hold_frames:
         self._missed += 1
       else:
-        self.w = max(0.0, self.w - self._step)
+        self._fade_step = max(0, self._fade_step - 1)
       leg = self.big_last
-    if leg is None or self.w <= 0.0:
+    self.w = self._fade_step / self._fade_frames
+    if leg is None or self._fade_step <= 0:
       return small
-    if self.w >= 1.0:
+    if self._fade_step >= self._fade_frames:
       return leg
     out = {}
     for k, v in small.items():

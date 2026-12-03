@@ -40,8 +40,8 @@ HAZARD_TTC_S = 6.0
 HAZARD_DX_MIN, HAZARD_HEADWAY_S = 18.0, 1.8
 URGENT_DX, URGENT_TTC_S = 30.0, 3.0  # single-frame fast path
 URGENT_MAX_AGE_NS = 600_000_000  # an older frame never brakes on a single report
-BYPASS_C0_M = 0.45  # ego this far off Tesla's virtual lane center while the model keeps accelerating: already going around
-BYPASS_PLAN_OFFSET_M = 0.55  # model plan this far off the model lane center at the target distance
+BYPASS_CLEARANCE_M = 2.0  # model plan lateral offset from lane center at lead_dx: full vehicle width clears a centered lead
+BYPASS_LANE_FRAC = 0.55   # also clear past the lane boundary on wider lanes
 BYPASS_X_MIN, BYPASS_X_MAX = 5.0, 30.0  # m
 CONFIRM_MAX_GAP_NS = 2_000_000_000  # two distinct hazard frames must be this close
 FALLBACK_MIN_GAP_NS = 800_000_000  # gate without carLogMux4MonoTime: a changed reading at least this late counts as a new frame
@@ -101,11 +101,12 @@ class TeslaChLongSafety:
     self._hazard_ns = 0
     self._confirmed = False
 
-  def _release(self, reason: str, v_cruise: float) -> float:
+  def _release(self, reason: str, v_cruise: float, *, reset_confirm: bool = True) -> float:
     self.active, self.reason, self.v_cap, self._binding, self._a_limit = False, reason, v_cruise, False, -A_COMFORT
     self._stopped_hold = False
     self._lead_id = None
-    self._reset_confirm()
+    if reset_confirm:
+      self._reset_confirm()
     return v_cruise
 
   @staticmethod
@@ -127,42 +128,50 @@ class TeslaChLongSafety:
     return None
 
   @staticmethod
-  def _bypassing_obstacle(sm, gate, lead_dx: float) -> bool:
-    """The model is not braking and its trajectory, or ego itself, already goes laterally around the 0x5D9 target."""
-    if not (sm.seen['modelV2'] and sm.valid['modelV2']):
+  def _bypassing_obstacle(sm, lead_dx: float) -> bool:
+    """The model is not braking and its plan clears an in-lane target laterally at the actual target distance."""
+    if not (BYPASS_X_MIN <= lead_dx <= BYPASS_X_MAX) or not (sm.seen['modelV2'] and sm.valid['modelV2']):
       return False
     model = sm['modelV2']
     raw_accel = getattr(getattr(model, 'action', None), 'desiredAcceleration', None)
     if raw_accel is None or not math.isfinite(float(raw_accel)) or float(raw_accel) < 0.0:
       return False
-    if getattr(gate, 'lanesFresh', False) and getattr(gate, 'virtualLaneViewRange', 0) > 0:
-      c0 = float(getattr(gate, 'virtualLaneC0', 0.0))
-      if math.isfinite(c0) and abs(c0) >= BYPASS_C0_M:
-        return True
     try:
       plan_x, plan_y = np.asarray(model.position.x, dtype=float), np.asarray(model.position.y, dtype=float)
       lines, probs = model.laneLines, model.laneLineProbs
       if len(lines) != 4 or len(probs) != 4 or len(plan_x) < 2 or len(plan_x) != len(plan_y):
         return False
       left_y, right_y = np.asarray(lines[1].y, dtype=float), np.asarray(lines[2].y, dtype=float)
+      left_x, right_x = np.asarray(lines[1].x, dtype=float), np.asarray(lines[2].x, dtype=float)
       p_left, p_right = float(probs[1]), float(probs[2])
-      line_x = np.asarray(lines[1].x, dtype=float)
     except (AttributeError, TypeError, ValueError):
       return False
-    if len(left_y) == 0 or len(left_y) != len(right_y):
+    if len(left_y) < 2 or len(right_y) < 2:
       return False
-    if len(line_x) != len(left_y):
-      line_x = np.asarray(ModelConstants.X_IDXS, dtype=float)
-      if len(line_x) != len(left_y):
-        return False
-    if not (np.all(np.isfinite(plan_x)) and np.all(np.isfinite(plan_y)) and np.all(np.isfinite(left_y)) and
-            np.all(np.isfinite(right_y)) and np.all(np.isfinite(line_x)) and math.isfinite(p_left) and math.isfinite(p_right)):
+    if len(left_x) != len(left_y):
+      left_x = np.asarray(ModelConstants.X_IDXS, dtype=float)
+    if len(right_x) != len(right_y):
+      right_x = np.asarray(ModelConstants.X_IDXS, dtype=float)
+    if len(left_x) != len(left_y) or len(right_x) != len(right_y):
+      return False
+    if not (np.all(np.isfinite(plan_x)) and np.all(np.isfinite(plan_y)) and
+            np.all(np.isfinite(left_x)) and np.all(np.isfinite(left_y)) and
+            np.all(np.isfinite(right_x)) and np.all(np.isfinite(right_y)) and
+            math.isfinite(p_left) and math.isfinite(p_right)):
+      return False
+    if not (np.all(np.diff(plan_x) > 0) and np.all(np.diff(left_x) > 0) and np.all(np.diff(right_x) > 0)):
+      return False
+    if not (plan_x[0] <= lead_dx <= plan_x[-1] and left_x[0] <= lead_dx <= left_x[-1] and right_x[0] <= lead_dx <= right_x[-1]):
       return False
     if p_left < 0.4 or p_right < 0.4 or not 2.5 <= right_y[0] - left_y[0] <= 4.5:
       return False
-    x_eval = min(max(lead_dx, BYPASS_X_MIN), BYPASS_X_MAX)
-    offset = float(np.interp(x_eval, plan_x, plan_y)) - float(np.interp(x_eval, line_x, 0.5 * (left_y + right_y)))
-    return math.isfinite(offset) and abs(offset) >= BYPASS_PLAN_OFFSET_M
+    left_at = float(np.interp(lead_dx, left_x, left_y))
+    right_at = float(np.interp(lead_dx, right_x, right_y))
+    lane_width = right_at - left_at
+    if not 2.5 <= lane_width <= 4.5:
+      return False
+    offset = float(np.interp(lead_dx, plan_x, plan_y)) - 0.5 * (left_at + right_at)
+    return math.isfinite(offset) and abs(offset) >= max(BYPASS_CLEARANCE_M, BYPASS_LANE_FRAC * lane_width)
 
   def _clock_ns(self, sm) -> int:
     """carState logMonoTime shares CLOCK_BOOTTIME with the gate stamp and is replayed with the log, so process_replay stays exact."""
@@ -250,12 +259,14 @@ class TeslaChLongSafety:
       return self._release("standstill", v_cruise)
 
     if not 0 <= age_ns <= (ACTIVE_MAX_AGE_NS if self.active else MAX_AGE_NS):
-      return 0.0 if self._stopped_hold_kept(cs, long_enabled, long_override, v_cruise) else self._release("stale", v_cruise)
+      # Keep pending 2-frame confirmation across a brief 1 Hz BLE jitter (> 1.2 s); CONFIRM_MAX_GAP_NS expires truly old hazards.
+      return 0.0 if self._stopped_hold_kept(cs, long_enabled, long_override, v_cruise) else self._release(
+        "stale", v_cruise, reset_confirm=self.active or age_ns < 0)
 
     lead_dx, vx_rel = float(gate.leadTargetDx), float(gate.leadTargetVxRel)
     if not (gate.leadTargetVxRelValid and math.isfinite(lead_dx) and math.isfinite(vx_rel)) or lead_dx <= 0.0:
       return self._release("no_lead", v_cruise)
-    if not self._full_stop(cs) and self._bypassing_obstacle(sm, gate, lead_dx):
+    if not self._full_stop(cs) and self._bypassing_obstacle(sm, lead_dx):
       return self._release("bypass", v_cruise)
     if frame_id != self._lead_id:
       # The lead's own speed is fixed when its frame is first seen: v_ego + a stale vx_rel would read a braking ego as a slowing lead.

@@ -385,7 +385,7 @@ def main(demo=False):
   # Phone action clip: 350 deg steering-wheel angle keeps low-speed turns inside the Model Y 360 deg EPAS limit.
   phone_max_curvature = (math.radians(350.0 / CP.steerRatio) / CP.wheelbase
                          if CP.brand == 'tesla' and CP.wheelbase > 0 and CP.steerRatio > 0 else None)
-  phone_nav_active = False  # last adopted phone frame ran the navigation model with an active route
+  phone_nav_flags = 0  # navigation flags of the last adopted phone frame, preserved while blender.w >= 0.5
 
   DH = DesireHelper()
   nav_decider = Decider()
@@ -526,8 +526,8 @@ def main(demo=False):
         local = output is model_output
         if local == (blender.w >= .5):
           return None
-        nav_active = latch is not None and bool(latch.navigation_flags(meta_main.timestamp_eof) & 8)
-        return partial(blendful.update, output, v_ego, blendful_active and not nav_active,
+        flags = (latch.navigation_flags(meta_main.timestamp_eof) if blender.last_fresh else phone_nav_flags) if not local and latch is not None else 0
+        return partial(blendful.update, output, v_ego, blendful_active and not bool(flags & 8),
                        enabled=blendful_enabled, obstacle_avoid=local and ch_obstacle_avoid_active)
       frame = select_frame(
         model_output, latch=latch, enabled=phone_enabled, run_count=run_count,
@@ -544,18 +544,20 @@ def main(demo=False):
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen, meta_constants)
-      modelv2_send.modelV2.big = model.chestnut or frame.big_output is not None
+      modelv2_send.modelV2.big = model.chestnut or frame.big_output is not None or blender.w >= .5
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
-      nav_flags = latch.navigation_flags(meta_main.timestamp_eof) if latch is not None and frame.big_output is not None else 0
       if frame.big_output is not None:
-        phone_nav_active = (nav_flags & 12) == 12
+        phone_nav_flags = latch.navigation_flags(meta_main.timestamp_eof) if latch is not None else 0
+      elif blender.w < .5:
+        phone_nav_flags = 0
+      nav_flags = phone_nav_flags if (frame.big_output is not None or blender.w >= .5) else 0
       # Phone nav model already steers a nav-owned turn signal; a LaneTurnDesire on top would double the turn. Driver blinkers unaffected.
-      suppress_lane_turn = phone_nav_active and blender.w >= .5 and sp_fresh and sp_state.teslaLaneGate.navOwned
+      suppress_lane_turn = (nav_flags & 12) == 12 and blender.w >= .5 and sp_fresh and sp_state.teslaLaneGate.navOwned
       update_desire_helper(DH, sm, CP.brand, lane_change_prob, left_edge, right_edge,
                            modelv2_send.modelV2 if modelv2_send.valid else None, suppress_lane_turn=suppress_lane_turn)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state

@@ -1,9 +1,10 @@
 """Tesla CH 0x247 / 0x399 lane-change permission, obstacle and junction-turn veto gate.
 
 The frames come from the stock Chassis bus through an ESP32, wired onto Panda bus 1 under CH_BUS1_REMAP IDs or over BLE
-(ch_can_bled); only 8-byte frames are CH frames.
+(ch_can_bled). ch_frames.ChFrameIntake owns every transport rule (DLC, wired priority, ordering, checksums, counters) and
+hands this gate decoded frames; the signal layout and freshness windows are ch_frames.MESSAGES.
 0x5D9 mux 4 can optionally veto a lane-change start. The other diagnostic fields are read-only.
-Rear blind spots come only from native Panda bus 2 0x39B DAS_status (card_adapter decodes it); 0x399's blind-spot bits
+Rear blind spots come only from native Panda bus 2 0x39B DAS_status (the intake decodes it); 0x399's blind-spot bits
 are never read, 0x399 only supplies DAS_autoLaneChangeState.
 
 carStateSP carries the raw inputs (teslaLaneGate) plus boolean verdicts at 100 Hz. Reason text is never built there:
@@ -11,35 +12,24 @@ describe_lane_gate() derives it on demand from the same reason codes that decide
 """
 from types import SimpleNamespace
 
-from opendbc.car.tesla.teslacan import tesla_checksum
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import (  # noqa: F401  (re-exports: other modules import these from here)
+  AUTO_LANE_ADDRESS, CAR_LOG_ADDRESS, CH_ADDRESSES, CH_BUS1_REMAP, CH_FRESH_NS, DAS_STATUS_ADDRESS, DAS_STATUS_BUS,
+  GEOMETRY_FORK_SELECTED, GEOMETRY_LINE_USABLE, GPS_MOTION_ADDRESS, GPS_POSITION_ADDRESS, LANE_ADDRESS, LANES_ADDRESS,
+  MESSAGES, MUX_SIGNAL, ROAD_ADDRESS, STATUS2_ADDRESS, VISUAL_DEBUG_ADDRESS, ZERO_FRAMES, ChFrame, decode, extract,
+  fresh as _fresh, valid_tesla_checksum)
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, TURN_LEFT, TURN_RIGHT
 
-CH_FRESH_NS = 750_000_000
-AUTO_LANE_FRESH_NS = 1_000_000_000  # 0x399 over BLE: R20 had a 978 ms gap between forward, checksum-valid frames
+# Freshness windows live next to each message's period in ch_frames.MESSAGES.
+AUTO_LANE_FRESH_NS = MESSAGES[AUTO_LANE_ADDRESS].fresh_ns
+CAR_LOG_FRESH_NS = MESSAGES[(CAR_LOG_ADDRESS, 4)].fresh_ns
+GPS_FRESH_NS = MESSAGES[GPS_POSITION_ADDRESS].fresh_ns
+ROAD_CONTEXT_FRESH_NS = MESSAGES[ROAD_ADDRESS].fresh_ns
+DAS_STATUS_FRESH_NS = MESSAGES[DAS_STATUS_ADDRESS].fresh_ns
 SELFDRIVED_SP_FRESH_NS = 500_000_000  # selfdrived: max carState to carStateSP age for lane-change alerts
-CAR_LOG_FRESH_NS = 2_500_000_000  # 0x5D9 cycles 5 muxes at ~5 Hz, so each mux repeats at only ~1 Hz
-LANE_ADDRESS, AUTO_LANE_ADDRESS = 0x247, 0x399
-VISUAL_DEBUG_ADDRESS, CAR_LOG_ADDRESS, STATUS2_ADDRESS = 0x24A, 0x5D9, 0x389
-GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS = 0x309, 0x2F8, 0x239
-# Every Chassis bus frame card reads; ch_can_bled relays only these.
-CH_ADDRESSES = (VISUAL_DEBUG_ADDRESS, 0x238, LANE_ADDRESS, AUTO_LANE_ADDRESS, CAR_LOG_ADDRESS, STATUS2_ADDRESS,
-                GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS)
-# Wired link: the ESP32 forwards the same CH frames onto the Vehicle bus (Panda bus 1) under these free IDs, raw 8-byte
-# payload untouched. card restores the original ID before decoding and checksum checks.
-CH_BUS1_REMAP: dict[int, int] = {0x600: 0x238, 0x601: LANES_ADDRESS, 0x602: LANE_ADDRESS, 0x603: VISUAL_DEBUG_ADDRESS,
-                                 0x604: GPS_MOTION_ADDRESS, 0x605: GPS_POSITION_ADDRESS, 0x606: STATUS2_ADDRESS,
-                                 0x607: AUTO_LANE_ADDRESS, 0x608: CAR_LOG_ADDRESS}
-# Other 0x5D9 muxes are valid frames that are not decoded.
-DIAGNOSTIC_KEYS = (LANE_ADDRESS, VISUAL_DEBUG_ADDRESS, STATUS2_ADDRESS, (CAR_LOG_ADDRESS, 0), (CAR_LOG_ADDRESS, 4),
-                   GPS_POSITION_ADDRESS, GPS_MOTION_ADDRESS, LANES_ADDRESS, 0x238)
 NAV_STATE_FRESH_NS = 500_000_000
-GPS_FRESH_NS = 1_500_000_000
-ROAD_CONTEXT_FRESH_NS = 1_500_000_000  # 0x238 UI_driverAssistMapData repeats at 2 Hz; survive 2 missed frames
 NEAR_SIDE_TARGET_NS = 1_500_000_000
 NEAR_SIDE_MIN_M, NEAR_SIDE_MAX_M = 1, 8
 BLINDSPOT_CLEAR, BLINDSPOT_SNA = 0, 3  # 0x39B DAS_blindSpotRear{Left,Right}: 1/2 = warning levels
-DAS_STATUS_ADDRESS, DAS_STATUS_BUS = 0x39B, 2  # native Panda bus 2 (autopilot party); never relayed over BLE
-DAS_STATUS_FRESH_NS = 1_000_000_000
 
 CHECK_BITS = {"TeslaLanePermissionCheck": 1, "TeslaLaneRequestCheck": 2, "TeslaLaneSideCheck": 4,
               "TeslaLaneFrontCheck": 8, "TeslaLaneTtcCheck": 16, "TeslaLaneNearSideCheck": 32}
@@ -95,9 +85,7 @@ FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data
                  "blindspot": "0x39B rear blind spot warning",
                  "no_lane_exists": "0x239 reports no lane on this side"}
 # 0x239 geometry that may stand in for 0x247 NO_LANES (3) / 0x399 NO_LANES (1) on ordinary urban roads.
-GEOMETRY_LINE_USABLE = (1, 2)  # DAS_{left,right}LineUsage AVAILABLE / FUSED
 GEOMETRY_MIN_VIEW_M = 15
-GEOMETRY_FORK_SELECTED = 2
 MANUAL_TURN_APPROACH_M = 30  # a fresh nav turn this close lets a junction turn through CH lane-change blocks
 
 
@@ -120,10 +108,6 @@ def nav_state_fresh(sm, sm_now_ns: int, prefer_log_time: bool = False) -> bool:
 
 def disabled_check_keys(mask: int) -> list[str]:
   return [key for key, bit in CHECK_BITS.items() if mask & bit]
-
-
-def _fresh(stamp: int, now_ns: int, window: int = CH_FRESH_NS) -> bool:
-  return 0 < stamp <= now_ns and now_ns - stamp <= window
 
 
 def ch_geometry_usable(gate, side: str) -> bool:
@@ -187,11 +171,6 @@ def _physical_obstacle(code, side: str) -> bool:
   return (code[0] in ("auto", "blindspot", "near_side") or
           (code[0] == "request" and REQUEST_CHECKS[code[1]] == "TeslaLaneSideCheck") or
           (code[0] == "availability" and code[1] in SIDES[side][3]))
-
-
-def valid_tesla_checksum(address: int, data: bytes, checksum_byte: int = 7) -> bool:
-  """Standard Tesla additive checksum: address bytes plus every other data byte, mod 256."""
-  return len(data) > checksum_byte and tesla_checksum(address, SimpleNamespace(start_bit=checksum_byte * 8), data) == data[checksum_byte]
 
 
 def _reason_text(code, side: str, tr) -> str:
@@ -306,16 +285,15 @@ class TeslaChLaneGate:
     self.request_status = 0
     self.auto_lane_status = 0
     self.auto_lane_status_ns = 0
-    self.auto_lane_counter: int | None = None  # 0x399 data[6] >> 4 rolling counter of the last accepted frame
     self.blindspot_raw = (BLINDSPOT_SNA, BLINDSPOT_SNA)  # last native bus 2 0x39B DAS_blindSpotRear{Left,Right}
     self.blindspot_ns = 0
     self.gps_position_seq = 0  # accepted 0x309 frames; never reset, so a consumer always sees a new frame as a change
-    self.diagnostics = {}  # address or (0x5D9, mux) -> (value, logMonoTime)
+    self.diagnostics: dict = {}  # address or (0x5D9, mux) -> last accepted ChFrame
     self.near_side_target_ns = {}
     self._near_side_in_range_ns: dict[str, int] = {}
     self.near_side_distance_raw = 3 * 16
-    self.enabled = False  # TeslaChCan: consume bus 1 CH frames
-    self.rejected_frames = 0  # bus 1 CH frames with a length other than 8, or a 0x399 with a bad checksum / non-forward counter
+    self.enabled = False  # TeslaChCan: consume CH frames
+    self.rejected_frames = 0  # counted by ch_frames.ChFrameIntake, published as rejectedFrames
 
   @staticmethod
   def read_params(params) -> tuple[dict, int]:
@@ -336,42 +314,26 @@ class TeslaChLaneGate:
 
   def reset(self) -> None:
     self.lane_status_ns = self.auto_lane_status_ns = 0
-    self.auto_lane_counter = None
     self.diagnostics.clear()
     self.near_side_target_ns.clear()
     self._near_side_in_range_ns.clear()
 
-  def observe_status(self, address: int, data: bytes, now_ns: int) -> None:
-    """Cache an 8-byte bus 1 CH frame; each ID (and 0x5D9 mux) keeps its own timestamp, so other frames never renew it."""
-    value = int.from_bytes(data, "little")
-    if address == 0x238 and not valid_tesla_checksum(address, data):
-      self.diagnostics.pop(address, None)
-      return
-    if address == LANE_ADDRESS and now_ns >= self.lane_status_ns:
-      self.lane_status = (value >> 50) & 0x3F
-      self.request_status = (value >> 40) & 0x1F
+  def accept(self, frame: ChFrame) -> None:
+    """Cache one decoded CH frame the intake accepted (checksum, counter and ordering already done); each ID (and 0x5D9
+    mux) keeps its own timestamp, so other frames never renew it."""
+    key, now_ns, raw = frame.key, frame.stamp_ns, frame.raw
+    if key == LANE_ADDRESS:
+      self.lane_status, self.request_status = raw["laneChangeState"], raw["requestedBehaviorStatus"]
       self.lane_status_ns = now_ns
-    elif address == AUTO_LANE_ADDRESS:
-      # A corrupt, repeated or delayed 0x399 must never renew or clear a fresh obstacle veto. While fresh, only a forward
-      # modulo-16 step of 1..7 (normal +1, the 15 -> 0 wrap, up to 6 lost frames) is accepted; 0 is a repeat and 8..15 is
-      # a frame from the past (4 -> 5 -> 4 is a step of 15). A stale gate resyncs on any frame with a valid checksum.
-      counter = (data[6] >> 4) & 0xF
-      fresh = self._auto_lane_fresh(now_ns) and self.auto_lane_counter is not None
-      if not valid_tesla_checksum(address, data) or (fresh and not 1 <= (counter - self.auto_lane_counter) & 0xF <= 7):
-        self.rejected_frames += 1
-        return
-      if now_ns >= self.auto_lane_status_ns:
-        self.auto_lane_status = (value >> 46) & 0x1F
-        self.auto_lane_status_ns = now_ns
-        self.auto_lane_counter = counter
-    key = (address, value & 0xF) if address == CAR_LOG_ADDRESS else address
-    previous, previous_ns = self.diagnostics.get(key, (0, 0))
-    if key == (CAR_LOG_ADDRESS, 4) and now_ns >= previous_ns:
+    elif key == AUTO_LANE_ADDRESS:
+      self.auto_lane_status, self.auto_lane_status_ns = raw["DAS_autoLaneChangeState"], now_ns
+      return  # not a diagnostic
+    elif key == (CAR_LOG_ADDRESS, 4):
       # One 1 Hz frame within range blocks at once. A fresh in-range target that drops to 0 (alongside the B-pillar, out
       # of the sensor's view) holds the block for NEAR_SIDE_TARGET_NS; a following 0 -> 0 frame never re-stamps it.
       # Track in-range timestamps separately from diagnostics so threshold changes in apply_config cannot resurrect old frames.
-      for side, shift in (("Left", 28), ("Right", 40)):
-        new_dx = (value >> shift) & 0xFFF
+      for side, name in (("Left", "leftLaneTargetDx"), ("Right", "rightLaneTargetDx")):
+        new_dx = raw[name]
         prev_in_range_ns = self._near_side_in_range_ns.get(side, 0)
         if 0 < new_dx <= self.near_side_distance_raw:
           self.near_side_target_ns[side] = now_ns
@@ -382,15 +344,24 @@ class TeslaChLaneGate:
           self._near_side_in_range_ns.pop(side, None)
         else:
           self._near_side_in_range_ns.pop(side, None)
-    if key in DIAGNOSTIC_KEYS and now_ns >= previous_ns:
-      self.diagnostics[key] = (value, now_ns)
-      if key == GPS_POSITION_ADDRESS:
-        self.gps_position_seq += 1  # every frame, even a stationary repeat with identical coordinates
+    self.diagnostics[key] = frame
+    if key == GPS_POSITION_ADDRESS:
+      self.gps_position_seq += 1  # every frame, even a stationary repeat with identical coordinates
+
+  def drop(self, key) -> None:
+    """Forget a cached frame (a corrupt one arrived)."""
+    self.diagnostics.pop(key, None)
+
+  def observe_status(self, address: int, data: bytes, now_ns: int) -> None:
+    """Decode and cache an 8-byte CH frame without any transport rule (no checksum, counter or ordering): for tests and
+    replay that drive the gate directly. Cards feed ch_frames.ChFrameIntake instead."""
+    key = (address, extract(int.from_bytes(data, "little"), MUX_SIGNAL[address])) if address in MUX_SIGNAL else address
+    if key in MESSAGES:
+      self.accept(decode(key, data, now_ns))
 
   def observe_das_status(self, left_raw: int, right_raw: int, now_ns: int) -> None:
-    """A checksum-valid native bus 2 0x39B; never renewed or replaced by an older frame. Kept across CH resets."""
-    if now_ns >= self.blindspot_ns:
-      self.blindspot_raw, self.blindspot_ns = (left_raw & 3, right_raw & 3), now_ns
+    """A checksum-valid, in-order native bus 2 0x39B (the intake checks both). Kept across CH resets."""
+    self.blindspot_raw, self.blindspot_ns = (left_raw & 3, right_raw & 3), now_ns
 
   def _blindspot_raw(self, side: str, now_ns: int) -> int | None:
     """Fresh raw native 0x39B level for 'Left'/'Right' (0 clear, 1/2 warning, 3 SNA); None when stale."""
@@ -401,14 +372,22 @@ class TeslaChLaneGate:
   def _near_side_target(self, side: str, now_ns: int) -> bool:
     return _fresh(self.near_side_target_ns.get(side, 0), now_ns, NEAR_SIDE_TARGET_NS)
 
-  def _diagnostic(self, key, now_ns: int, window: int = CH_FRESH_NS) -> tuple[int | None, bool]:
-    """(raw value or None if never seen since reset, fresh)."""
-    value, stamp = self.diagnostics.get(key, (None, 0))
-    return value, _fresh(stamp, now_ns, window)
+  def _diagnostic(self, key, now_ns: int) -> tuple[ChFrame | None, bool]:
+    """(last accepted frame or None if never seen since reset, fresh within the message's window)."""
+    frame = self.diagnostics.get(key)
+    return frame, frame is not None and _fresh(frame.stamp_ns, now_ns, MESSAGES[key].fresh_ns)
+
+  def _stamp(self, key) -> int:
+    """Stamp of the last accepted frame; 0 when never seen since reset."""
+    return self.diagnostics[key].stamp_ns if key in self.diagnostics else 0
+
+  def _values(self, key) -> dict:
+    """Physical values of the last accepted frame; all-zero raw values before the first one, stale ones stay readable."""
+    return (self.diagnostics.get(key) or ZERO_FRAMES[key]).values
 
   def _age_ms(self, key, now_ns: int) -> int:
     """Age of the last accepted frame in ms (UInt32); 0 when never seen since reset."""
-    stamp = self.diagnostics.get(key, (None, 0))[1]
+    stamp = self._stamp(key)
     return min(0xFFFFFFFF, max(0, (now_ns - stamp) // 1_000_000)) if stamp > 0 else 0
 
   def _lane_fresh(self, now_ns: int) -> bool:
@@ -533,10 +512,10 @@ class TeslaChLaneGate:
     raw_left, raw_right = self._blindspot_raw("Left", now_ns), self._blindspot_raw("Right", now_ns)
     level_left = max(raw_left if raw_left in (1, 2) else 0, cs_blindspot_levels[0] if cs_blindspot_levels[0] in (1, 2) else 0)
     level_right = max(raw_right if raw_right in (1, 2) else 0, cs_blindspot_levels[1] if cs_blindspot_levels[1] in (1, 2) else 0)
-    road, fresh = self._diagnostic(0x238, now_ns, ROAD_CONTEXT_FRESH_NS)
-    matched = fresh and bool(road & (1 << 28)) and 1 <= ((road >> 3) & 7) <= 6
-    ordinary_road = not (road & (1 << 37)) if matched else None
-    car_log_mux4_ns = self.diagnostics.get((CAR_LOG_ADDRESS, 4), (None, 0))[1]
+    road, road_fresh = self._diagnostic(ROAD_ADDRESS, now_ns)
+    matched = road_fresh and bool(road.raw["UI_gpsRoadMatch"]) and 1 <= road.raw["UI_roadClass"] <= 6
+    ordinary_road = not road.raw["UI_controlledAccess"] if matched else None
+    car_log_mux4_ns = self._stamp((CAR_LOG_ADDRESS, 4))
     gate = SimpleNamespace(ordinaryRoad=ordinary_road, chEnabled=self.enabled, laneStatusFresh=self._lane_fresh(now_ns), laneStatus=self.lane_status,
                            requestStatus=self.request_status, autoLaneStatusFresh=auto_fresh,
                            autoLaneStatus=self.auto_lane_status, leftLaneExists=False, rightLaneExists=False, virtualLaneWidth=0.0,
@@ -556,57 +535,52 @@ class TeslaChLaneGate:
 
   def _publish_diagnostics(self, gate, now_ns: int) -> None:
     """Stale values stay readable next to their fresh flags. 0x247 extras share laneStatusFresh."""
-    visual, gate.visualDebugFresh = self._diagnostic(VISUAL_DEBUG_ADDRESS, now_ns)
-    gate.plannerState = ((visual or 0) >> 28) & 0xF
-    gate.offsetSide = ((visual or 0) >> 14) & 0x3
-    lane, _ = self._diagnostic(LANE_ADDRESS, now_ns)
-    gate.alcInternalState = ((lane or 0) >> 12) & 0xF
-    gate.behaviorReport = ((lane or 0) >> 16) & 0x7F
-    targets, gate.carLogMux4Fresh = self._diagnostic((CAR_LOG_ADDRESS, 4), now_ns, CAR_LOG_FRESH_NS)
-    gate.carLogMux4MonoTime = self.diagnostics.get((CAR_LOG_ADDRESS, 4), (None, 0))[1]  # can logMonoTime (CLOCK_BOOTTIME)
-    targets = targets or 0
-    gate.leftLaneTargetDx = ((targets >> 28) & 0xFFF) * 0.0625  # 0 = NO_TARGET
-    gate.rightLaneTargetDx = ((targets >> 40) & 0xFFF) * 0.0625
-    lead_dx_raw, vx_raw = (targets >> 4) & 0xFFF, (targets >> 52) & 0x3FF
-    gate.leadTargetDx = lead_dx_raw * 0.0625
-    gate.secondLeadTargetDx = ((targets >> 16) & 0xFFF) * 0.0625
-    gate.leadTargetVxRelValid = lead_dx_raw > 0 and vx_raw > 0
-    gate.leadTargetVxRel = vx_raw * 0.1 - 51.1 if gate.leadTargetVxRelValid else 0.0
-    alc, gate.carLogMux0Fresh = self._diagnostic((CAR_LOG_ADDRESS, 0), now_ns, CAR_LOG_FRESH_NS)
-    gate.carLogAlcAbortReason = ((alc or 0) >> 11) & 0xF
-    gate.carLogAlcState = ((alc or 0) >> 15) & 0x7
+    visual = self._values(VISUAL_DEBUG_ADDRESS)
+    gate.visualDebugFresh = self._diagnostic(VISUAL_DEBUG_ADDRESS, now_ns)[1]
+    gate.plannerState, gate.offsetSide = visual["DAS_plannerState"], visual["DAS_offsetSide"]
+    lane = self._values(LANE_ADDRESS)
+    gate.alcInternalState, gate.behaviorReport = lane["alcInternalState"], lane["behaviorReport"]
+    targets_frame, gate.carLogMux4Fresh = self._diagnostic((CAR_LOG_ADDRESS, 4), now_ns)
+    gate.carLogMux4MonoTime = self._stamp((CAR_LOG_ADDRESS, 4))  # can logMonoTime (CLOCK_BOOTTIME)
+    targets = (targets_frame or ZERO_FRAMES[(CAR_LOG_ADDRESS, 4)])
+    gate.leftLaneTargetDx, gate.rightLaneTargetDx = targets.values["leftLaneTargetDx"], targets.values["rightLaneTargetDx"]  # 0 = NO_TARGET
+    gate.leadTargetDx, gate.secondLeadTargetDx = targets.values["leadTargetDx"], targets.values["secondLeadTargetDx"]
+    gate.leadTargetVxRelValid = targets.raw["leadTargetDx"] > 0 and targets.raw["leadTargetVxRel"] > 0
+    gate.leadTargetVxRel = targets.values["leadTargetVxRel"] if gate.leadTargetVxRelValid else 0.0
+    alc = self._values((CAR_LOG_ADDRESS, 0))
+    gate.carLogMux0Fresh = self._diagnostic((CAR_LOG_ADDRESS, 0), now_ns)[1]
+    gate.carLogAlcAbortReason, gate.carLogAlcState = alc["alcAbortReason"], alc["alcState"]
     status2, gate.status2Fresh = self._diagnostic(STATUS2_ADDRESS, now_ns)
-    gate.ppOffsetDesiredM = (((status2 >> 40) & 0xFF) - 128) * 0.01 if status2 is not None else 0.0  # raw 128 = no offset
+    gate.ppOffsetDesiredM = status2.values["DAS_ppOffsetDesiredRamp"] if status2 is not None else 0.0
     self._publish_lanes(gate, now_ns)
     self._publish_gps(gate, now_ns)
 
   def _publish_lanes(self, gate, now_ns: int) -> None:
     lanes, gate.lanesFresh = self._diagnostic(LANES_ADDRESS, now_ns)
     if lanes is not None:
-      gate.leftLaneExists, gate.rightLaneExists = bool(lanes & 1), bool((lanes >> 1) & 1)
-      gate.virtualLaneWidth = 2.0 + 0.3125 * ((lanes >> 4) & 0xF)
-      gate.virtualLaneViewRange = (lanes >> 8) & 0xFF
-      gate.virtualLaneC0 = 0.035 * ((lanes >> 16) & 0xFF) - 3.5
-      gate.leftLineUsage, gate.rightLineUsage = (lanes >> 48) & 0x3, (lanes >> 50) & 0x3
-      gate.leftFork, gate.rightFork = (lanes >> 52) & 0x3, (lanes >> 54) & 0x3
+      v = lanes.values
+      gate.leftLaneExists, gate.rightLaneExists = bool(v["DAS_leftLaneExists"]), bool(v["DAS_rightLaneExists"])
+      gate.virtualLaneWidth = v["DAS_virtualLaneWidth"]
+      gate.virtualLaneViewRange = v["DAS_virtualLaneViewRange"]
+      gate.virtualLaneC0 = v["DAS_virtualLaneC0"]
+      gate.leftLineUsage, gate.rightLineUsage = v["DAS_leftLineUsage"], v["DAS_rightLineUsage"]
+      gate.leftFork, gate.rightFork = v["DAS_leftFork"], v["DAS_rightFork"]
 
   def _publish_gps(self, gate, now_ns: int) -> None:
     gate.gpsPositionAgeMs = self._age_ms(GPS_POSITION_ADDRESS, now_ns)
     gate.gpsPositionSeq = self.gps_position_seq & 0xFFFFFFFF
-    gate.gpsPositionMonoTime = self.diagnostics.get(GPS_POSITION_ADDRESS, (None, 0))[1]  # can logMonoTime (CLOCK_BOOTTIME)
+    gate.gpsPositionMonoTime = self._stamp(GPS_POSITION_ADDRESS)  # can logMonoTime (CLOCK_BOOTTIME)
     gate.gpsMotionAgeMs = self._age_ms(GPS_MOTION_ADDRESS, now_ns)
-    position, position_fresh = self._diagnostic(GPS_POSITION_ADDRESS, now_ns, GPS_FRESH_NS)
-    position = position or 0
-    lat_raw, lon_raw, accuracy_raw = position & 0xFFFFFFF, (position >> 28) & 0x1FFFFFFF, position >> 57
-    gate.gpsLatitude = (lat_raw - 2 * (lat_raw & (1 << 27))) * 1e-6
-    gate.gpsLongitude = (lon_raw - 2 * (lon_raw & (1 << 28))) * 1e-6
-    gate.gpsAccuracyM = accuracy_raw * 0.2
-    gate.gpsPositionValid = (position_fresh and accuracy_raw != 127 and bool(lat_raw or lon_raw)
+    position_frame, position_fresh = self._diagnostic(GPS_POSITION_ADDRESS, now_ns)
+    position = position_frame or ZERO_FRAMES[GPS_POSITION_ADDRESS]
+    gate.gpsLatitude, gate.gpsLongitude = position.values["latitude"], position.values["longitude"]
+    gate.gpsAccuracyM = position.values["accuracy"]
+    gate.gpsPositionValid = (position_fresh and position.raw["accuracy"] != 127 and bool(position.raw["latitude"] or position.raw["longitude"])
                              and abs(gate.gpsLatitude) <= 90 and abs(gate.gpsLongitude) <= 180)
 
-    motion, motion_fresh = self._diagnostic(GPS_MOTION_ADDRESS, now_ns, GPS_FRESH_NS)
-    motion = motion or 0
-    gate.gpsHeadingDeg = ((motion >> 8) & 0xFFFF) / 128
-    gate.gpsSpeedKph = ((motion >> 24) & 0xFFFF) / 256
-    gate.gpsHdop = (motion & 0xFF) * 0.1
-    gate.gpsMotionValid = motion_fresh and not ((motion >> 53) & 3) and gate.gpsHeadingDeg < 360
+    motion_frame, motion_fresh = self._diagnostic(GPS_MOTION_ADDRESS, now_ns)
+    motion = motion_frame or ZERO_FRAMES[GPS_MOTION_ADDRESS]
+    gate.gpsHeadingDeg = motion.values["UI_gpsVehicleHeading"]
+    gate.gpsSpeedKph = motion.values["UI_gpsVehicleSpeed"]
+    gate.gpsHdop = motion.values["UI_gpsHDOP"]
+    gate.gpsMotionValid = motion_fresh and not motion.raw["UI_gpsNmeaMIA"] and gate.gpsHeadingDeg < 360

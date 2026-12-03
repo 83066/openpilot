@@ -22,7 +22,7 @@ import os
 import sys
 import tempfile
 
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_BUS1_REMAP
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import CH_BUS1_REMAP
 
 CH_BUS = 1
 PARTY_BUSES = (0, 2)

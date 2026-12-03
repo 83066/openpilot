@@ -23,7 +23,7 @@ import websocket
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.common.clock import boottime_ns
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_ADDRESSES
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import CH_ADDRESSES
 from openpilot.sunnypilot.system.xlink_peer import (BGM1_PORT, DEFAULT_BIGMODELD_EXE, TCP_ESTABLISHED, bigmodeld_socket_inodes,  # noqa: F401
                                                     companion_peer, configured_host, find_bgm1_peers)
 

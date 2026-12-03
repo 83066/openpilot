@@ -1,7 +1,7 @@
 """Bus 1 CH CAN 0x24A intent to a bounded stalk pulse on C3's VEHICLE bus."""
 from opendbc.car.can_definitions import CanData
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import INTENT_NAMES, VISUAL_DEBUG_ADDRESS, decode
 
-INTENT_NAMES = ("invalid", "none", "left", "right")  # 0x24A data[7] & 3: 0 unavailable, 1 in-lane (the only neutral)
 INTENT_FRESH_NS = 2_000_000_000
 # 0x24A runs at 10 Hz: a request needs >= 0.6 s of continuous same-direction intent (one frame above 0.5 s),
 # with no inter-frame gap above 350 ms, before it may start a 0x249 pulse.
@@ -85,7 +85,7 @@ class StalkFrames:
 
 def decode_intent(data: bytes) -> str:
   """Direction of an 8-byte CH 0x24A frame; the caller checks bus and length."""
-  return INTENT_NAMES[data[7] & 3]
+  return INTENT_NAMES[decode(VISUAL_DEBUG_ADDRESS, data).raw["DAS_behaviorType"]]
 
 
 class TeslaChTurnSignals:

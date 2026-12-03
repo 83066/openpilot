@@ -10,11 +10,11 @@ from typing import Any, NamedTuple
 
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.common.clock import boottime_ns
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CH_ADDRESSES, CH_BUS1_REMAP, DAS_STATUS_ADDRESS, DAS_STATUS_BUS,
-                                                                    VISUAL_DEBUG_ADDRESS as CH_INTENT_ADDRESS, TeslaChLaneGate,
-                                                                    valid_tesla_checksum)
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import (CH_ADDRESSES, CH_BLE_SOURCE, CH_DLC, CH_WIRED_PRIORITY_NS,  # noqa: F401
+                                                                 ChFrameIntake, ble_can_list)
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import TeslaChLaneGate
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import TurnSignalArbiter
-from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, decode_intent
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (DIRECTION_CODES as OVERTAKE_DIRECTION_CODES,
                                                                           MIN_SPEED_KPH_MAX, MIN_SPEED_KPH_MIN)
 
@@ -31,13 +31,6 @@ LIGHTING_STALE_NS = 2_000_000_000
 LIGHTING_MESSAGE = "ID3F5VCFRONT_lighting"
 DISPLAY_MESSAGE = "UI_status2"
 CONTEXT_SERVICES = ("selfdriveStateSP", "radarState", "modelV2", "modelDataV2SP", "navStateSP", "routeLaneAdvice")
-# Stock Chassis bus frames arrive wired on Panda bus 1 under CH_BUS1_REMAP IDs (0x600-0x608), or over BLE
-# (ch_can_bled -> bleTurnIntent). Bus 1 is the Vehicle bus, whose own 0x24A (1 byte) and 0x399 (3 bytes) must not be read
-# as CH frames, so only remapped IDs are CH frames there. Only 8-byte frames are CH frames.
-CH_BLE_SOURCE = 64  # pseudo can source; pandad sources are 0-3, +128 returned, +192 rejected
-CH_DLC = 8
-# A valid wired frame this recent (can clock) mutes BLE CH frames and BLE disconnects: never mix two links' counters.
-CH_WIRED_PRIORITY_NS = 2_000_000_000
 DIRECTION_CODES = {"invalid": 0, "none": 0, "left": 1, "right": 2}
 
 
@@ -94,20 +87,6 @@ def speed_limit_context(sm, now: float, enabled: bool) -> tuple[float, bool]:
   return (target if valid else 0.0, valid)
 
 
-def ble_can_list(messages) -> list:
-  """bleTurnIntent messages, in arrival order, as can_list entries on CH_BLE_SOURCE stamped on the can clock.
-  An invalid message (ESP32 BOOT / BUS_OFF, BLE disconnect) becomes an empty 0x24A: like any wrong-length CH frame it
-  disarms the intent, and cached gate frames expire on their own."""
-  entries = []
-  for message in messages:
-    ble = message.bleTurnIntent
-    if not message.valid:
-      entries.append((0, [(CH_INTENT_ADDRESS, b"", CH_BLE_SOURCE)]))
-    elif ble.chFlags == 0:
-      entries.append((ble.chReceivedNanos, [(ble.chAddress, bytes(ble.chData), CH_BLE_SOURCE)]))
-  return entries
-
-
 class TeslaCardAdapter:
   SPEED_BUTTON_ADDRESS = 0x3C2
   VEHICLE_BUS = 1
@@ -123,9 +102,9 @@ class TeslaCardAdapter:
     self.ambient = AmbientLightingController() if self.enabled else None
 
     self.lane_gate = TeslaChLaneGate(submaster, prefer_log_time)
-    self._last_wired_ch_ns = 0  # can clock of the newest 8-byte wired (bus 1 remapped) CH frame
     self.nav_param_ns = 0
     self.turn_signals = TurnSignalArbiter(submaster, prefer_log_time)
+    self.ch_intake = ChFrameIntake(self.lane_gate, self.turn_signals)  # every CH transport feeds this
     self._startup_configured = False
     # The params thread only publishes an immutable snapshot; the card thread applies it (no reset mid-update).
     self._pending_ch_config: tuple | None = None
@@ -182,16 +161,7 @@ class TeslaCardAdapter:
 
     for mono_time, frames in can_list + ble_can_list(ble_messages):
       for address, data, source in frames:
-        if source == self.VEHICLE_BUS and address in CH_BUS1_REMAP:
-          if len(data) == CH_DLC and self.lane_gate.enabled:
-            self._last_wired_ch_ns = max(self._last_wired_ch_ns, mono_time)
-          self._observe_ch(mono_time, CH_BUS1_REMAP[address], data)
-        elif source == CH_BLE_SOURCE and address in CH_ADDRESSES:
-          if not self._wired_ch_active(mono_time or now_ns, now_ns):  # invalid BLE entries carry mono_time 0
-            self._observe_ch(mono_time, address, data)
-        elif (source, address) == (DAS_STATUS_BUS, DAS_STATUS_ADDRESS) and len(data) == CH_DLC and valid_tesla_checksum(address, data):
-          # Native DAS_status: the only blind-spot source. DAS_blindSpotRearLeft bits 4..5, ...Right bits 6..7.
-          self.lane_gate.observe_das_status((data[0] >> 4) & 3, (data[0] >> 6) & 3, mono_time)
+        self.ch_intake.feed(mono_time, address, data, source, now_ns)
         self.turn_signals.observe_frame(mono_time, address, data, source)
         if self.ambient is not None:
           self.ambient.observe_frame(mono_time, address, data, source)
@@ -200,30 +170,14 @@ class TeslaCardAdapter:
 
     return self.ambient.take_can_sends(now_ns)
 
-  def _wired_ch_active(self, frame_ns: int, now_ns: int) -> bool:
-    """A delayed BLE frame older than the newest wired one (negative age) is muted too."""
-    last = self._last_wired_ch_ns
-    return 0 < last <= now_ns and frame_ns - last <= CH_WIRED_PRIORITY_NS
-
-  def _observe_ch(self, mono_time: int, address: int, data: bytes) -> None:
-    if not self.lane_gate.enabled:
-      return
-    if len(data) != CH_DLC:
-      self.lane_gate.rejected_frames += 1
-      if address == CH_INTENT_ADDRESS:
-        self.turn_signals.ch.reject()
-      return  # never parsed; cached lane gate frames keep their own timestamps and expire on their own
-    if address == CH_INTENT_ADDRESS:
-      self.turn_signals.ch.observe_intent(decode_intent(data), mono_time)
-    self.lane_gate.observe_status(address, data, mono_time)  # 0x24A also carries read-only planner diagnostics
-
   def configure_ch(self, enabled: bool, turn_signal: bool, auto_overtake: bool = False) -> None:
     """TeslaChCan selects wired bus 1 (preferred) or BLE CH frames; 0x24A may also pulse 0x249 when the CH_TURN_SIGNAL CarParamsSP flag is set.
     TeslaAutoOvertake needs both."""
     if not enabled:
-      self._last_wired_ch_ns = 0
+      self.ch_intake.last_wired_ns = 0
     if not enabled and self.lane_gate.enabled:
       self.lane_gate.reset()
+      self.ch_intake.reset()
       self.turn_signals.ch.reset()
     self.lane_gate.enabled = enabled
     self.turn_signals.ch.enabled = enabled and turn_signal
@@ -299,7 +253,8 @@ class TeslaCardAdapter:
     now = can_now_ns() if now_ns is None else now_ns
     self.lane_gate.publish(state_sp, now, self.turn_signals.nav_owned, self.turn_signals.nav_turn_signal_pulse, sm_now_ns)
     ch, gate = self.turn_signals.ch, state_sp.teslaLaneGate
-    gate.navDriverPaused = self.turn_signals.nav_turn_signal.driver_paused or (self.turn_signals.route_advice_enabled and self.turn_signals.route_advice.paused is not None)
+    gate.navDriverPaused = (self.turn_signals.nav_turn_signal.driver_paused or
+                            (self.turn_signals.route_advice_enabled and self.turn_signals.route_advice.paused is not None))
     gate.turnSignalEnabled = ch.enabled
     gate.turnIntent = DIRECTION_CODES[ch.direction]
     gate.turnIntentFresh = 0 < ch.received_ns <= now and now - ch.received_ns <= INTENT_FRESH_NS

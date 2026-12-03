@@ -14,7 +14,7 @@ Vehicle 总线自带的 1 字节 `0x24A`、3 字节 `0x399` 会原样出现在 `
   服务 `6e400001-b5a3-f393-e0a9-e50e54dccaec` 的通知特征 `6e400003-…`，每条通知一帧：ID uint32 LE、DLC、flags（bit 0 扩展帧、
   bit 1 RTR）、8 字节数据，之后是 2 个零字节（16 字节旧格式）或 recordType、status、源 millis uint32 LE（20 字节）。
   recordType 0 接收帧、1 TX 诊断（忽略）、2 BOOT、3 BUS_OFF。格式错误的单条通知直接丢弃。
-- 只转发 flags 为 0 的标准数据帧，且 ID 属于 `ch_lane_gate.CH_ADDRESSES`：`0x24A`、`0x238`、`0x247`、`0x399`、`0x5D9`（全部 mux）、
+- 只转发 flags 为 0 的标准数据帧，且 ID 属于 `ch_frames.CH_ADDRESSES`：`0x24A`、`0x238`、`0x247`、`0x399`、`0x5D9`（全部 mux）、
   `0x389`、`0x309`、`0x2F8`、`0x239`。ESP32 端用这 9 个 ID 过滤即可，不需要 DBC，解码全部在 card。
 - 每帧发一条 `bleTurnIntent`（Event 槽 138，字段 `chAddress` / `chData` / `chFlags` / `chReceivedNanos` / `sourceMillis` /
   `sourceAddress`）。`chReceivedNanos` 是 `CLOCK_BOOTTIME`，与 pandad 的 `can` 同一时钟：有递增的源 millis 时按源时钟映射，
@@ -40,7 +40,7 @@ ESP32 也可以把同样 9 个 CH 帧转发到 Vehicle 总线（C3 Panda `bus 1`
 | `0x607` | `0x399` | `DAS_statusCH` |
 | `0x608` | `0x5D9` | `DAS_carLog` |
 
-- 映射在 `ch_lane_gate.CH_BUS1_REMAP`。card 先还原原 CH ID，再走与蓝牙相同的解码、`0x238` / `0x399` 校验和（按原 ID 计算）、
+- 映射在 `ch_frames.CH_BUS1_REMAP`。card 先还原原 CH ID，再走与蓝牙相同的解码、`0x238` / `0x399` 校验和（按原 ID 计算）、
   `0x399` 滚动计数器和 `0x24A` 意图逻辑；时间戳就是 pandad `can` 的 `logMonoTime`。ESP32 不能按新 ID 重算校验和。
 - 长度不是 8 的 `0x600–0x608` 与错误长度的蓝牙 CH 帧相同：计入 `rejectedFrames`，`0x603` 解除武装。
 - `bus 1` 上原 ID 的 `0x24A` / `0x399` / `0x238` / `0x309` 等仍完全忽略。
@@ -48,6 +48,19 @@ ESP32 也可以把同样 9 个 CH 帧转发到 Vehicle 总线（C3 Panda `bus 1`
   断连）全部忽略，迟到的蓝牙 `0x399` / `0x24A` 不会打乱滚动计数器或解除有线意图。同一循环里 `can` 先于 `bleTurnIntent` 处理，
   所以同批次也生效。有线超过 2 s 没帧（长于 `0x399` 的 1 s 新鲜期，计数器会重新同步）后蓝牙自动接管。关闭 `TeslaChCan` 清除有线状态。
 - 只用有线时可以清空 `TeslaChBleDevice`，`ch_can_bled` 就不会运行。
+
+## 帧表与入口层（`ch_frames.py`）
+
+- `ch_frames.MESSAGES` 是唯一的报文表：每个 CH ID（`0x5D9` 按 mux 分条）和原生 bus 2 的 `0x39B` 各一条，写明名义周期、新鲜窗口
+  （`fresh_ns`，各处的 `*_FRESH_NS` 常量都由它派生）和信号 `(lsb 起始位, 位宽, scale, offset, signed)`，约定同下文
+  `val = int.from_bytes(data, "little")`。所有解码都走表里的 `decode()`；gate、card、`turn_signals.decode_intent` 里没有手写的移位/掩码。
+  信号名用 Tesla DBC 名（如 `DAS_blindSpotRearLeft`），DBC 没有的用下文字段名。
+- `ch_frames.ChFrameIntake` 是唯一的入口：蓝牙（`ch_can_bled` 与 `phonelinkd` 都是 `bleTurnIntent`）、有线 bus 1 重映射、原生 bus 2 `0x39B`
+  都调用 `feed(stamp_ns, address, data, source, now_ns)`。它负责还原重映射 ID、8 字节规则与 `rejectedFrames`、有线优先
+  （`CH_WIRED_PRIORITY_NS`，含屏蔽蓝牙 invalid）、每个 ID（`0x5D9` 每个 mux）“不接受更旧时间戳”、`0x238` / `0x399` / `0x39B` 校验和和
+  `0x399` 滚动计数器；通过的帧以解码后的 `ChFrame` 交给 `TeslaChLaneGate.accept()`，`0x24A` 方向交给 `turn_signals.ch`。gate 不再认识传输层。
+- 校验：`python -m openpilot.sunnypilot.selfdrive.car.tesla.tests.ch_signal_table_check` 用 opendbc 的 DBC 解析器逐信号比对起始位、位宽、
+  factor、offset、符号，并用随机帧交叉解码。已知偏差：`0x2F8` 的 `UI_gpsNmeaMIA` 表里读 2 位（`(motion >> 53) & 3`），DBC 只有 1 位。
 
 ## 报文约定
 

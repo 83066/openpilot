@@ -11,7 +11,8 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.common.clock import boottime_ns
 from openpilot.sunnypilot.system.lane_fusion_shadow import LANE_OBSERVATION_TTL_NS, LaneShadow
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_can_bled import ReceiveClock, ble_message
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_ADDRESSES, ch_side_open
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import CH_ADDRESSES
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_open
 from openpilot.sunnypilot.system.ch_gps_xlink import ChGpsBridge, MdnsPhone, XlinkCompanionGpsPusher, companion_peer, companion_token
 
 

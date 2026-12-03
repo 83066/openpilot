@@ -12,7 +12,7 @@ from openpilot.cereal import messaging
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.common.clock import boottime_ns
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_ADDRESSES
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import CH_ADDRESSES
 
 DEVICE_PARAM = "TeslaChBleDevice"
 SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e54dccaec"

@@ -22,6 +22,7 @@ from enum import IntEnum
 
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import GEOMETRY_FORK_SELECTED, GEOMETRY_LINE_USABLE
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import overtake_side_blocks, sm_fresh
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
 from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import DistanceLatch
@@ -77,8 +78,7 @@ SIDE_HARD_MIN_M = 20.0  # a side target this close is occupied whatever its spee
 SIDE_PENDING_MAX_NS = 1_500_000_000  # a lone blocking side estimate holds the pulse this long for the next 1 Hz estimate
 SIDE_TRACK_DT_MIN_S, SIDE_TRACK_DT_MAX_S = 0.25, 2.5
 SIDE_TRACK_JUMP_M, SIDE_TRACK_MAX_VREL = 25.0, 40.0
-FORK_SELECTED = 2
-LINE_USABLE = (1, 2)  # 0x239 DAS_{left,right}LineUsage AVAILABLE / FUSED; 0 REJECTED_UNAVAILABLE, 3 BLACKLISTED
+FORK_SELECTED, LINE_USABLE = GEOMETRY_FORK_SELECTED, GEOMETRY_LINE_USABLE
 MODEL_FRESH_NS = 200_000_000
 DIRECTION_CODES = {0: 0, LEFT: 1, RIGHT: 2}
 # Traffic control (Layer A): STOP_SIGN, TRAFFIC_LIGHT, YIELD, CROSSWALK, PEDESTRIAN_CROSSING, ALL_WAY_STOP_SIGN.

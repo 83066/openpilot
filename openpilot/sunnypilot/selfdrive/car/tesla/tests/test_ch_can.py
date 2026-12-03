@@ -552,9 +552,9 @@ class TestChCan(TestCase):
                      (True, False, 3))
     adapter.observe_can([(BASE + 1_150 * MS, [lane_frame(10), auto_frame(0, counter=6)])])
     state = self.published(adapter, BASE + 1_150 * MS)
-    self.assertEqual((state.teslaLaneGate.autoLaneStatus, state.laneChangeLeftAllowed, adapter.lane_gate.auto_lane_counter), (0, True, 6))
+    self.assertEqual((state.teslaLaneGate.autoLaneStatus, state.laneChangeLeftAllowed, adapter.ch_intake.auto_lane_counter), (0, True, 6))
     adapter.configure_ch(False, True)
-    self.assertIsNone(adapter.lane_gate.auto_lane_counter)
+    self.assertIsNone(adapter.ch_intake.auto_lane_counter)
 
   def test_replay_freshness_uses_log_time(self):
     # Replay: recv_time is host time, sm_now_ns is recorded log time; live keeps recv_time (immune to BOOTTIME skew).
@@ -574,7 +574,7 @@ class TestChCan(TestCase):
     state = self.published(adapter, BASE + 200 * MS)
     self.assertEqual((state.teslaLaneGate.autoLaneStatus, state.teslaLaneGate.rejectedFrames), (11, 1))
     self.assertFalse(state.laneChangeLeftAllowed or adapter.lane_gate.ch_available(-1, BASE + 200 * MS))
-    self.assertEqual((adapter.lane_gate.auto_lane_counter, adapter.lane_gate.auto_lane_status_ns), (5, BASE + 100 * MS))
+    self.assertEqual((adapter.ch_intake.auto_lane_counter, adapter.lane_gate.auto_lane_status_ns), (5, BASE + 100 * MS))
 
     # Forward steps 1..7 are accepted (the 15 -> 0 wrap, up to 6 lost frames); 0 and 8..15 are rejected while fresh.
     for previous, counter, accepted in ((15, 0, True), (14, 1, True), (3, 10, True), (3, 11, False), (9, 9, False), (0, 15, False)):
@@ -590,7 +590,7 @@ class TestChCan(TestCase):
     adapter.observe_can([(BASE, [lane_frame(10), auto_frame(11, counter=5)])])
     adapter.observe_can([(BASE + 1_050 * MS, [lane_frame(10), auto_frame(0, counter=4)])])
     gate = self.published(adapter, BASE + 1_050 * MS).teslaLaneGate
-    self.assertEqual((gate.autoLaneStatus, gate.autoLaneStatusFresh, gate.rejectedFrames, adapter.lane_gate.auto_lane_counter),
+    self.assertEqual((gate.autoLaneStatus, gate.autoLaneStatusFresh, gate.rejectedFrames, adapter.ch_intake.auto_lane_counter),
                      (0, True, 0, 4))
 
   def test_0x399_new_side_and_ttc_codes(self):
@@ -937,7 +937,7 @@ class TestWiredBus1(TestCase):
     self.assertEqual((gate.turnIntentFresh, gate.autoLaneStatusFresh, gate.laneStatusSeen, gate.carLogMux4Fresh), (False, False, False, False))
     self.assertEqual((gate.gpsPositionAgeMs, gate.rejectedFrames), (0, 0))
     self.assertIsNone(adapter.lane_gate.snapshot(BASE).ordinaryRoad)
-    self.assertEqual(adapter._last_wired_ch_ns, 0)  # native frames never count as a wired link
+    self.assertEqual(adapter.ch_intake.last_wired_ns, 0)  # native frames never count as a wired link
     adapter.observe_can([(BASE + 10 * MS, [intent_frame("left"), auto_frame(14)])], now_ns=BASE + 10 * MS)  # BLE still works
     self.assertEqual((self.published(adapter, BASE + 10 * MS).teslaLaneGate.autoLaneStatus, adapter.turn_signals.ch.direction), (14, "left"))
 
@@ -978,7 +978,7 @@ class TestWiredBus1(TestCase):
     adapter = make_adapter()
     adapter.observe_can([(BASE, [wired(intent_frame("none"))])], now_ns=BASE)
     adapter.configure_ch(False, True)
-    self.assertEqual(adapter._last_wired_ch_ns, 0)
+    self.assertEqual(adapter.ch_intake.last_wired_ns, 0)
     adapter.configure_ch(True, True)
     adapter.observe_can([(BASE + 10 * MS, [intent_frame("none")])], now_ns=BASE + 10 * MS)
     self.assertTrue(adapter.turn_signals.ch.armed)
@@ -990,4 +990,4 @@ class TestWiredBus1(TestCase):
     self.assertEqual(self.published(adapter, BASE - 1).teslaLaneGate.autoLaneStatus, 14)
     adapter = make_adapter(ch=False)
     adapter.observe_can([(BASE, [wired(intent_frame("none"))])], now_ns=BASE)
-    self.assertEqual(adapter._last_wired_ch_ns, 0)
+    self.assertEqual(adapter.ch_intake.last_wired_ns, 0)

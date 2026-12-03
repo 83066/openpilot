@@ -1,5 +1,5 @@
 """Debounce independent map observations and spend a single adjacent-lane request."""
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import NAV_RULE_ON_ROUTE, read_maneuver
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import read_maneuver
 
 ADVANCE_MAX_GAP_NS = 2_000_000_000  # dead-reckon across arbiter gaps up to this long (a CH pulse skips advance() for 350 ms)
 ROUTE_ADVICE_MIN_SPEED = 20 / 3.6  # advice lane changes from 20 km/h, the auto-overtake floor
@@ -24,7 +24,7 @@ class RouteAdviceLatch:
     else:
       self.last_distance = None
     self.clock = now
-    m = read_maneuver(nav, NAV_RULE_ON_ROUTE)
+    m = read_maneuver(nav, v_ego=speed)
     if advice is None or not 0 <= now-advice.sampleMonoTime < 1_500_000_000 or not m.valid or m.distance_m is None:
       return
     distance = m.distance_m

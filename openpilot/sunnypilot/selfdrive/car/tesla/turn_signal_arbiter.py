@@ -4,7 +4,7 @@ from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_N
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import FORK_SELECTED, MODEL_FRESH_NS, TeslaAutoOvertake
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import (LEFT, RIGHT, SPACING_NS, TURN_DISTANCE_M, TURN_MIN_SPEED,
                                                                        TURN_POSITION_MARGIN_M, TurnSignal)
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import NAV_RULE_ON_ROUTE, read_maneuver
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import read_maneuver
 from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import RouteLanePolicy
 from openpilot.sunnypilot.selfdrive.car.tesla.route_advice_signal import ROUTE_ADVICE_MIN_SPEED, RouteAdviceLatch
 
@@ -389,7 +389,7 @@ class TurnSignalArbiter:
     self.nav_turn_signal.advance(now_ns, turn_speed if cs.canValid else 0.)
     fresh_nav = self.nav_enabled and nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)
     if fresh_nav:
-      self.nav_turn_signal.observe(self.sm['navStateSP'], self.physical_stalk)
+      self.nav_turn_signal.observe(self.sm['navStateSP'], self.physical_stalk, turn_speed)
     self.physical_stalk = False
     self._track_c3_lamp(cs, now_ns)
     verdicts = self._verdicts(cs, gate)
@@ -451,7 +451,7 @@ class TurnSignalArbiter:
         self.sm, 'routeLaneAdvice', sm_now_ns, MODEL_FRESH_NS, self.prefer_log_time):
       advice = self.sm['routeLaneAdvice']
     nav = self.sm['navStateSP'] if fresh_nav else None
-    nav_m = read_maneuver(nav, NAV_RULE_ON_ROUTE)
+    nav_m = read_maneuver(nav, v_ego=turn_speed)
     self.route_advice.advance(now_ns, turn_speed, nav, advice)
     suggested = self.route_advice.observe(advice, now_ns)
     def advice_allowed(d, mid_pulse=False):

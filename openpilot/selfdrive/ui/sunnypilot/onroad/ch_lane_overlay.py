@@ -14,7 +14,7 @@ import pyray as rl
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.sunnypilot.common.clock import boottime_ns
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import NAV_RULE_BADGE, read_maneuver
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import read_maneuver
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import TURN_LEFT, TURN_RIGHT
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import car_state_sp_fresh
 from openpilot.selfdrive.ui.sunnypilot.onroad.traffic_control import traffic_card_rect
@@ -110,19 +110,19 @@ def _nav(sm):
   return nav if sm.valid.get('navStateSP', False) and recv > 0 and time.monotonic() - recv <= NAV_FRESH_S else None
 
 
-def _nav_badge(nav) -> dict:
+def _nav_badge(nav, v_ego: float = 0.0) -> dict:
   """The road speed limit and upcoming turn from fresh navStateSP; each None when unknown."""
   limit_kph = turn = turn_m = None
   if nav is not None and nav.phoneLocationOk:
     kph = nav.roadAttributes.speedLimitKph
     limit_kph = int(kph) if nav.hasRoadAttributes and 1 <= kph <= 250 else None  # 0 unknown, 254 no limit
-    m = read_maneuver(nav, NAV_RULE_BADGE)
+    m = read_maneuver(nav, v_ego=v_ego)
     if m.valid and m.maneuver_type in TURN_LABELS and m.distance_m is not None and 0 < m.distance_m:
       turn, turn_m = TURN_LABELS[m.maneuver_type], int(m.distance_m)
   return {'limit_kph': limit_kph, 'turn': turn, 'turn_m': turn_m}
 
 
-def _route_state(shadow: dict, nav) -> dict:
+def _route_state(shadow: dict, nav, v_ego: float = 0.0) -> dict:
   lanes, goals = shadow["lanes"], shadow["goals"]
   actions = shadow["actions"]
   direction = actions[0] if len(actions) == 1 and actions[0] in (-1, 1) else 0
@@ -140,7 +140,7 @@ def _route_state(shadow: dict, nav) -> dict:
     'qualified': bool(shadow.get("signal_qualified")) and shadow["move"] != 0,
     'title': LINK_ONLY_TITLE if link_only else ROUTE_TITLES[direction],
     'detail': detail,
-    **_nav_badge(nav),
+    **_nav_badge(nav, v_ego),
   }
 
 
@@ -152,7 +152,7 @@ def build_lane_strip_state(sm, is_tesla: bool, started_frame: int, shadow: dict 
   lanes, targets = bool(gate.lanesFresh), bool(gate.carLogMux4Fresh)
   car_state = sm['carState']
   nav = _nav(sm)
-  badge = None if shadow else _nav_badge(nav)
+  badge = None if shadow else _nav_badge(nav, getattr(car_state, 'vEgo', 0.0))
 
   def target(value: float) -> float:
     return float(value) if targets else 0.0  # stale 0x5D9 targets are hidden, never drawn at their last position
@@ -179,7 +179,7 @@ def build_lane_strip_state(sm, is_tesla: bool, started_frame: int, shadow: dict 
     'overtake_state': int(gate.autoOvertakeState),
     'overtake_dir': int(gate.autoOvertakeDirection),
     'overtake_reason': int(gate.autoOvertakeReason),
-    'route': _route_state(shadow, nav) if shadow else None,
+    'route': _route_state(shadow, nav, getattr(car_state, 'vEgo', 0.0)) if shadow else None,
     'nav_badge': badge if badge and (badge['limit_kph'] or badge['turn']) else None,  # without a shadow: badge row only
   }
 

@@ -263,7 +263,7 @@ class TestTurnSignalPriority(TestCase):
     """Route left turn (or the given maneuver) ahead below lane-change speed; navStateSP stamped with the given
     BOOTTIME/MONOTONIC times."""
     nav = messaging.new_message("navStateSP").navStateSP
-    nav.phoneLocationOk = nav.routeOk = nav.hasNavState = True
+    nav.phoneLocationOk = nav.routeOk = nav.hasNavState = nav.navState.onRoute = True
     nav.navState.maneuverType, nav.navState.distanceToManeuverM = maneuver, 50.
     self.sm["navStateSP"] = nav
     self.sm.valid["navStateSP"] = True

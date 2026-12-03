@@ -1,4 +1,3 @@
-from dataclasses import replace
 import json
 import math
 import platform
@@ -13,7 +12,7 @@ from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.navd.helpers import Coordinate
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import NAV_RULE_ON_ROUTE, NavManeuverTracker
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import NavManeuverTracker
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import TURN_LEFT, TURN_RIGHT
 
 MapState = VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.MapState
@@ -35,7 +34,6 @@ JUNCTION_SPEEDS = {TURN_LEFT[2]: 20 / 3.6, TURN_RIGHT[0]: 16 / 3.6, **dict.fromk
 JUNCTION_MAX_M = 180  # start the turn slowdown no farther out than this
 JUNCTION_HOLD_NS = 3_000_000_000  # dead-reckon a latched junction through a nav dropout this long
 JUNCTION_PAST_M = -15.0  # ... or until this far past it
-JUNCTION_MAX_AGE_MS = 2000  # bigmodeld drops navState this old (host_io.h); 0xFFFE saturated / 0xFFFF unknown are older
 TARGET_MATCH_M = 20.0  # a coordinate-less (curvature / junction) target is the same point within this distance
 MOTORWAY = 0  # navStateSP roadAttributes.roadClass (Valhalla): 0 motorway ... 7 service_other, 255 invalid
 
@@ -91,7 +89,7 @@ class SmartCruiseControlMap:
     self.junction = None  # [remaining_m, v_turn, last_sample_ns, maneuverType]
     self.junction_key = None  # (distanceToManeuverM, maneuverType) of the latched phone distance
     self.nav_sample = None
-    self.nav_tracker = NavManeuverTracker(replace(NAV_RULE_ON_ROUTE, max_age_ms=JUNCTION_MAX_AGE_MS))
+    self.nav_tracker = NavManeuverTracker()
     self.frame = -1
     self.clock = clock or (time.monotonic_ns if platform.system() == "Darwin" else
                            lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME))

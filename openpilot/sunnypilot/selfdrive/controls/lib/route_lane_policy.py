@@ -9,7 +9,7 @@ import math
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import nav_state_fresh
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import (DistanceLatch, INVALID_DISTANCE, LEFT,  # noqa: F401  (re-exported)
-                                                                      NAV_RULE_POLICY, NavManeuverTracker, RIGHT)
+                                                                      NavManeuverTracker, RIGHT)
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import (ROUTE_ALL_JUNCTIONS, ROUTE_LEFT,  # noqa: F401  (re-exported)
                                                                         ROUTE_NEUTRAL_JUNCTION, ROUTE_RIGHT)
 
@@ -35,7 +35,7 @@ def _zones(v_ego: float) -> tuple[float, float]:
 
 class RouteLanePolicy:
   def __init__(self):
-    self.nav = NavManeuverTracker(NAV_RULE_POLICY)
+    self.nav = NavManeuverTracker()
     self.latch = self.nav.latch
     self.maneuver = 0
     self.forbidden_dir = 0
@@ -63,7 +63,7 @@ class RouteLanePolicy:
     if not isinstance(valid_map, dict) or 'navStateSP' not in valid_map or not nav_state_fresh(sm, sm_now_ns, prefer_log_time):
       return self._from_latch(v_ego, now_ns)
     nav = sm['navStateSP']
-    m = self.nav.update(nav)
+    m = self.nav.update(nav, v_ego=v_ego)
     if m.rerouting:
       return self._from_latch(v_ego, now_ns)  # brief reroute: keep the latched junction
     if m.status in ('arrived', 'idle', 'mapMissing', 'fault') or not m.valid:

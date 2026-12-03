@@ -1,9 +1,10 @@
 """One reader of the phone navigation maneuver (navStateSP) for every process: a pure NavManeuverTracker, no SubMaster.
 
-The caller passes the navStateSP reader (or None) and whether it is fresh; the answer is one immutable NavManeuver. Each
-consumer names the validity rule it needs (NAV_RULE_*) so a looser reader can say so. DistanceLatch dead-reckons a
-distance through brief dropouts and lives here so the nav readers and route_lane_policy share it."""
-from dataclasses import dataclass, replace
+The caller passes the navStateSP reader (or None), whether it is fresh and ego speed; the answer is one immutable
+NavManeuver. Every maneuver consumer shares one validity rule and one age-compensated distance. Speed-limit-only readers
+(speed_limit_resolver, the UI badge's limit) need no maneuver and keep their own looser rule. DistanceLatch dead-reckons a
+distance through brief dropouts and lives here so route_lane_policy and the traffic-control latch share it."""
+from dataclasses import dataclass
 import math
 
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import TURN_LEFT, TURN_RIGHT
@@ -11,6 +12,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import TURN_LEFT,
 LEFT, RIGHT = -1, 1
 INVALID_DISTANCE = 0xFFFFFFFF
 INVALID_MANEUVER = 255
+NAV_MAX_AGE_MS = 2000  # bigmodeld drops navState this old (host_io.h); 0xFFFE saturated / 0xFFFF unknown are older
 
 
 class DistanceLatch:
@@ -60,24 +62,6 @@ class DistanceLatch:
 
 
 @dataclass(frozen=True)
-class NavRule:
-  """Which navStateSP facts make a maneuver usable. max_age_ms: ageMs must be below it (0xFFFE saturated and 0xFFFF
-  unknown are older than any limit)."""
-  phone_ok: bool = True
-  route_ok: bool = True
-  has_state: bool = True
-  no_reroute: bool = True
-  on_route: bool = False
-  max_age_ms: int | None = None
-
-
-NAV_RULE_TURN = NavRule()                                  # TurnSignal, ch_lane_gate MANUAL_TURN
-NAV_RULE_ON_ROUTE = replace(NAV_RULE_TURN, on_route=True)  # route advice, arbiter advice gates
-NAV_RULE_POLICY = replace(NAV_RULE_TURN, no_reroute=False)  # route_lane_policy: a reroute keeps the latch (reads .rerouting)
-NAV_RULE_BADGE = NavRule(route_ok=False, no_reroute=False)  # UI badge: phone position and a maneuver only
-
-
-@dataclass(frozen=True)
 class NavManeuver:
   valid: bool = False
   maneuver_type: int = INVALID_MANEUVER
@@ -93,34 +77,32 @@ class NavManeuver:
 NO_MANEUVER = NavManeuver()
 
 
-def read_maneuver(nav, rule: NavRule, *, fresh: bool = True, v_ego: float | None = None) -> NavManeuver:
-  """nav: navStateSP reader or None; fresh: the caller's receive-time freshness verdict; v_ego (m/s): compensate the
-  distance for ageMs. Unknown fields read as invalid, never raise."""
+def read_maneuver(nav, *, v_ego: float, fresh: bool = True) -> NavManeuver:
+  """nav: navStateSP reader or None; fresh: the caller's receive-time freshness verdict; v_ego (m/s) compensates the
+  distance for the ageMs the phone took to send it (ageMs unknown / stale is an invalid maneuver, as in map_controller).
+  Unknown fields read as invalid, never raise."""
   if nav is None or not fresh:
     return NO_MANEUVER
   state = getattr(nav, 'navState', None)
   age_ms = int(getattr(state, 'ageMs', 0) or 0)
-  on_route = bool(getattr(state, 'onRoute', False))
+  on_route = bool(getattr(state, 'onRoute', True))  # a stub without the field cannot say it is off route
   rerouting = bool(getattr(nav, 'rerouting', False))
-  valid = bool((getattr(nav, 'phoneLocationOk', False) or not rule.phone_ok) and (getattr(nav, 'routeOk', False) or not rule.route_ok) and
-               (getattr(nav, 'hasNavState', False) or not rule.has_state) and not (rule.no_reroute and rerouting) and
-               (on_route or not rule.on_route) and (rule.max_age_ms is None or age_ms < rule.max_age_ms))
+  valid = bool(getattr(nav, 'phoneLocationOk', False) and getattr(nav, 'routeOk', False) and getattr(nav, 'hasNavState', False) and
+               not rerouting and on_route and age_ms < NAV_MAX_AGE_MS)
   reported = getattr(state, 'distanceToManeuverM', INVALID_DISTANCE)
   reported_m = None if reported >= INVALID_DISTANCE else reported
-  distance_m = reported_m
-  if v_ego is not None and reported_m is not None:
-    distance_m = max(0.0, reported_m - max(v_ego, 0.0) * age_ms / 1000.0)
+  speed = max(v_ego, 0.0) if math.isfinite(v_ego) else 0.0
+  distance_m = None if reported_m is None else max(0.0, reported_m - speed * age_ms / 1000.0)
   maneuver = getattr(state, 'maneuverType', INVALID_MANEUVER)
   return NavManeuver(valid, maneuver, LEFT if maneuver in TURN_LEFT else RIGHT if maneuver in TURN_RIGHT else 0,
                      distance_m, reported_m, on_route, rerouting, age_ms, str(getattr(state, 'status', '')))
 
 
 class NavManeuverTracker:
-  """A consumer's view of the phone maneuver: its rule plus the DistanceLatch it dead-reckons with."""
+  """A consumer's view of the phone maneuver plus the DistanceLatch it dead-reckons with."""
 
-  def __init__(self, rule: NavRule):
-    self.rule = rule
+  def __init__(self):
     self.latch = DistanceLatch()
 
-  def update(self, nav, *, fresh: bool = True, v_ego: float | None = None) -> NavManeuver:
-    return read_maneuver(nav, self.rule, fresh=fresh, v_ego=v_ego)
+  def update(self, nav, *, v_ego: float, fresh: bool = True) -> NavManeuver:
+    return read_maneuver(nav, v_ego=v_ego, fresh=fresh)

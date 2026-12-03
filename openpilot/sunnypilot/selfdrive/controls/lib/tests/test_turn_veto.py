@@ -147,7 +147,7 @@ class TestTurnVeto(TestCase):
     adapter.publish_state(state, 1_000_000_001)
     self.assertTrue(state.laneTurnLeftBlocked)
     self.assertTrue(state.laneTurnRightBlocked)
-    nav.phoneLocationOk = nav.routeOk = nav.hasNavState = True
+    nav.phoneLocationOk = nav.routeOk = nav.hasNavState = nav.navState.onRoute = True
     nav.navState.maneuverType = 15
     adapter.lane_gate.lane_status = 2  # Low speed / missing lanes / inactive stock AP are normal at junctions.
     adapter.publish_state(state, 1_000_000_001)

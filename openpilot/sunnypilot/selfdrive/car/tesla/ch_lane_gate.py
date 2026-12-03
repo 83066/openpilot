@@ -22,7 +22,7 @@ from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import (  # noqa: F401  
   MESSAGES, MUX_SIGNAL, ROAD_ADDRESS, STATUS2_ADDRESS, VISUAL_DEBUG_ADDRESS, ZERO_FRAMES, ChFrame, decode, extract,
   fresh as _fresh, valid_tesla_checksum)
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import NAV_RULE_TURN, read_maneuver
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import read_maneuver
 
 # Freshness windows live next to each message's period in ch_frames.MESSAGES.
 AUTO_LANE_FRESH_NS = MESSAGES[AUTO_LANE_ADDRESS].fresh_ns
@@ -441,6 +441,7 @@ def blindspot_clear(raw: int | None, cs_level: int | None) -> bool:
 class TeslaChLaneGate:
   def __init__(self, sm, prefer_log_time: bool = False):
     self.sm = sm
+    self.v_ego = 0.0  # last ego speed the card reported, for the nav distance age compensation
     self.prefer_log_time = prefer_log_time  # replay: navStateSP freshness on logMonoTime, see sm_fresh
     self.checks = dict.fromkeys(CHECK_KEYS, True)
     self.lane_status = 0
@@ -603,7 +604,7 @@ class TeslaChLaneGate:
 
   def _turn_nav(self, side: str, sm_now_ns: int, pulse: bool) -> TurnNav:
     fresh = nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)  # checked first: sm may not carry navStateSP
-    m = read_maneuver(self.sm["navStateSP"] if fresh else None, NAV_RULE_TURN)
+    m = read_maneuver(self.sm["navStateSP"] if fresh else None, v_ego=self.v_ego)
     same_turn = bool(m.valid and m.turn == (LEFT if side == "Left" else RIGHT))
     dist_valid = bool(m.valid and m.distance_m is not None)
     return TurnNav(pulse, same_turn, dist_valid, bool(same_turn and dist_valid and m.distance_m <= MANUAL_TURN_APPROACH_M))

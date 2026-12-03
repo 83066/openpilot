@@ -131,15 +131,16 @@ def check(cond, msg):
     raise AssertionError(msg)
 
 
-def nav_args(maneuver, distance):
-  return {"maneuver": maneuver, "distance": distance}
+def nav_args(maneuver, distance, **extra):
+  return {"maneuver": maneuver, "distance": distance, **extra}
 
 
-def nav_message(rig, maneuver=15, distance=50, valid=True, rerouting=False, stamp=None):
+def nav_message(rig, maneuver=15, distance=50, valid=True, rerouting=False, stamp=None, age_ms=0, on_route=True):
   nav = messaging.new_message("navStateSP").navStateSP
   nav.phoneLocationOk = nav.routeOk = nav.hasNavState = True
   nav.rerouting = rerouting
-  nav.navState.maneuverType, nav.navState.distanceToManeuverM, nav.navState.onRoute = maneuver, distance, True
+  nav.navState.maneuverType, nav.navState.distanceToManeuverM, nav.navState.onRoute = maneuver, distance, on_route
+  nav.navState.ageMs = age_ms
   rig.sm["navStateSP"], rig.sm.valid["navStateSP"] = nav, valid
   rig.sm.logMonoTime["navStateSP"] = rig.t if stamp is None else stamp
 
@@ -478,13 +479,18 @@ def s11_manual_turn():
       ("left turn inside it", nav_args(15, 10), "left", left),
       ("route turns right, blinker left", nav_args(10, 10), "left", 0),
       ("left turn beyond the limit", nav_args(15, near + 1), "left", 0),
+      ("1 s old report of 34 m at 5 m/s is 29 m: inside the limit", nav_args(15, near + 4, age_ms=1000), "left", left),
+      ("1 s old report of 36 m at 5 m/s is 31 m: still beyond it", nav_args(15, near + 6, age_ms=1000), "left", 0),
       ("straight route", nav_args(8, 10), "left", 0),
       ("right turn, blinker right", nav_args(10, 10), "right", right),
       ("route turns left, blinker right", nav_args(15, 10), "right", 0)):
     desires, _ = run(nav, blinker)
     check(desires[-1] == expected, f"{name}: desires {desires}, expected {expected}")
   for name, nav, kw in (("absent nav", None, {}), ("stale nav", nav_args(10, 200), {"stale": True}),
-                        ("invalid nav", nav_args(10, 200), {"valid": False})):
+                        ("invalid nav", nav_args(10, 200), {"valid": False}),
+                        ("off-route nav", nav_args(10, 10, on_route=False), {}),
+                        ("nav of unknown age", nav_args(10, 10, age_ms=0xFFFF), {}),
+                        ("nav of saturated age", nav_args(10, 10, age_ms=0xFFFE), {})):
     desires, state = run(nav, **kw)
     check(desires[-1] == left and not state.laneTurnLeftBlocked, f"{name} must never block a manual turn: {desires}")
   return "fresh valid nav needs a same-direction turn within 30 m for a turn desire; absent / stale / invalid nav never blocks"

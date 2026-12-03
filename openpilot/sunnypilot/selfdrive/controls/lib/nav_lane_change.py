@@ -1,6 +1,6 @@
 """Phone-model blinker/desire intent; ready supplies vehicle/control gates. No phone road attributes are available."""
 from openpilot.sunnypilot.modeld_v2.constants import Meta
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import LEFT, NAV_RULE_TURN, RIGHT, read_maneuver
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import LEFT, RIGHT, read_maneuver
 
 INTENT_HOLD_NS = 1_000_000_000
 SPACING_NS = 8_000_000_000
@@ -67,8 +67,8 @@ class TurnSignal:
       self.remaining_m -= speed * min(1., max(0., (now_ns - self.last_ns) / 1e9))
     self.last_ns = now_ns
 
-  def observe(self, nav, physical_stalk=False):
-    m = read_maneuver(nav, NAV_RULE_TURN)
+  def observe(self, nav, physical_stalk=False, v_ego=0.):
+    m = read_maneuver(nav, v_ego=v_ego)
     want, distance = m.turn, m.distance_m
     if not (m.valid and want and distance is not None):
       return 0
@@ -94,8 +94,8 @@ class TurnSignal:
     return want if distance > 0 else 0
 
   def update(self, nav, v_ego, blinker_on, blocked=0, start_allowed=None):
-    want = self.observe(nav)
-    distance = read_maneuver(nav, NAV_RULE_TURN).distance_m
+    want = self.observe(nav, v_ego=v_ego)
+    distance = read_maneuver(nav, v_ego=v_ego).distance_m
     if (not want or self.fired or self.driver_paused or blinker_on or want == blocked or not TURN_MIN_SPEED <= v_ego < TURN_MAX_SPEED or
         (self.direction and (self.direction != want or abs(self.remaining_m - distance) > TURN_POSITION_MARGIN_M))):
       return 0

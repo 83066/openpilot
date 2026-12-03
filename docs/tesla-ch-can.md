@@ -194,6 +194,16 @@ HUD 会按侧显示 `0x5D9 车头侧方有近距离目标`，并注明已阻止�
 
 CarState 自己的 `leftBlindspot/rightBlindspot` 通过 `Verdict.with_blindspot()` 并入同一裁决。
 
+## 导航机动：一个读取器（`nav_maneuver.read_maneuver`）
+
+所有进程（card、plannerd、modeld、UI）都通过 `controls/lib/nav_maneuver.py` 读 `navStateSP` 的机动，不再各自手写判断。
+一个有效规则：`phoneLocationOk`、`routeOk`、`hasNavState`、非 `rerouting`、`navState.onRoute`、`ageMs < 2000`，再加调用方给的接收新鲜度（`NavManeuver.valid`）。
+`ageMs` 未知（0xFFFF）或饱和（0xFFFE）= 机动无效（沿用 `map_controller`）。
+`distance_m` 已扣除电话端延迟：`max(0, distanceToManeuverM - v_ego * ageMs / 1000)`，未知为 `None`；`reported_m` 为原值。
+`ch_lane_gate.MANUAL_TURN_APPROACH_M`（30 m）、路线建议 / 导航转向灯的 80 m、路线车道策略区、UI 徽章都用补偿后的距离。
+只读限速的消费者（`speed_limit_resolver`、UI 徽章的限速）不需要机动，保持自己较宽松的规则。
+`DistanceLatch` 也放在该模块（`route_lane_policy` 重新导出）。
+
 ## 调试信息
 
 `carStateSP.teslaLaneGate` 新增字段（只追加，旧字段编号不变）：`chEnabled`、`turnSignalEnabled`、`turnIntent`、

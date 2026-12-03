@@ -325,7 +325,7 @@ def link_only_shadow(**kw):
 
 
 def nav_sm(sm, kph=60, maneuver=15, distance=120, age=0.1):
-  sm['navStateSP'] = SimpleNamespace(phoneLocationOk=True, hasRoadAttributes=True, hasNavState=True,
+  sm['navStateSP'] = SimpleNamespace(phoneLocationOk=True, routeOk=True, hasRoadAttributes=True, hasNavState=True,
                                      roadAttributes=SimpleNamespace(speedLimitKph=kph),
                                      navState=SimpleNamespace(maneuverType=maneuver, distanceToManeuverM=distance))
   sm.valid['navStateSP'] = True

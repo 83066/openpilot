@@ -197,6 +197,7 @@ class TeslaCardAdapter:
     right_level = int(cs_levels[1] if cs_levels[1] is not None else 2 if getattr(car_state, "rightBlindspot", False) else 0)
     self.ambient.update_blindspot(left_level, right_level, self._night_mode(now_nanos), now_nanos)
     sends = self.ambient.take_can_sends(now_nanos)
+    self.lane_gate.v_ego = float(getattr(car_state, 'vEgo', 0.0))
     gate = self.lane_gate.snapshot(now_nanos, cs_levels, (bool(getattr(car_state, "leftBlindspot", False)), bool(getattr(car_state, "rightBlindspot", False))))
     traffic_control = self.traffic_control_observer.snapshot(now_nanos) if self.traffic_control_observer is not None else None
     return sends + self.turn_signals.update(car_state, car_control, now_nanos, lambda d, t: self.lane_gate.allows(Action.CH_0X24A, d, t),

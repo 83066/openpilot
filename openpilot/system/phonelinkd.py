@@ -8,9 +8,41 @@ from openpilot.common.params import Params
 from openpilot.common.utils import atomic_write
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.common.clock import boottime_ns
 from openpilot.sunnypilot.system.lane_fusion_shadow import LANE_OBSERVATION_TTL_NS, LaneShadow
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_open
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_can_bled import ReceiveClock, ble_message
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_ADDRESSES, ch_side_open
 from openpilot.sunnypilot.system.ch_gps_xlink import ChGpsBridge, MdnsPhone, XlinkCompanionGpsPusher, companion_peer, companion_token
+
+
+def should_relay_ch_ble(params) -> bool:
+  """Own `bleTurnIntent` from phone companion whenever C3 is paired with xlink or has no local BLE peer."""
+  return bool(params.get("XlinkCompanionToken")) or not bool(params.get("TeslaChBleDevice", return_default=True))
+
+
+class ChCompanionRelay:
+  """Publishes phone-relayed ESP32 CH CAN frames onto `bleTurnIntent` so `card` reuses the stock 0x249 turn-signal path."""
+
+  def __init__(self, publish, clock_ns=boottime_ns):
+    self._publish = publish
+    self._clock_ns = clock_ns
+    self._clock = ReceiveClock()
+
+  def handle(self, frames: list[dict] | None, source: str) -> None:
+    if frames is None:
+      self._clock.reset()
+      self._publish(ble_message(source, None, 0))
+      return
+    for frame in frames:
+      if frame.get("flags", 0) != 0 or frame.get("id") not in CH_ADDRESSES:
+        continue
+      try:
+        received_ns = self._clock.stamp(frame.get("source_ms"), self._clock_ns())
+      except ValueError:
+        self._clock.reset()
+        self._publish(ble_message(source, None, 0))
+        continue
+      self._publish(ble_message(source, frame, received_ns))
 
 
 def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
@@ -86,13 +118,20 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
 def main():
   ch_gps = ChGpsBridge()
   params = Params()
+  ch_relay = None
+  if should_relay_ch_ble(params):
+    ble_pm = messaging.PubMaster(["bleTurnIntent"])
+    ch_relay = ChCompanionRelay(lambda msg: ble_pm.send("bleTurnIntent", msg))
   pusher = XlinkCompanionGpsPusher(ch_gps, lambda: companion_peer(params), lambda: params.get("XlinkCompanionToken") or companion_token(),
-                                   params.get("DongleId") or "", params=params, branch=params.get("GitBranch") or "", discover=MdnsPhone())
+                                   params.get("DongleId") or "", params=params, branch=params.get("GitBranch") or "", discover=MdnsPhone(),
+                                   on_ch_can=ch_relay.handle if ch_relay is not None else None)
   threading.Thread(target=pusher.run, daemon=True).start()
   try:
     sample_loop(ch_gps, pusher)
   finally:
     pusher.stop()
+    if ch_relay is not None:
+      ch_relay.handle(None, "shutdown")
 
 
 if __name__ == '__main__':

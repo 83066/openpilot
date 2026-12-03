@@ -225,3 +225,57 @@ def test_lane_shadow_holds_through_unchecked_model_frame(monkeypatch, tmp_path, 
   assert [(m.valid, m.routeLaneAdvice.direction) for m in sent] == [(True, 1), (False, 0), (True, 1)]
   assert tracker.observe.call_count == 2
   assert snapshots == [dict(result, stamp_ns=GPS_NOW_NS)] * 3 + [None]
+
+
+def test_ch_companion_relay_and_process_arbitration():
+  from openpilot.sunnypilot.system.ch_gps_xlink import parse_ch_can_frames
+  from openpilot.system.manager.process_config import ch_can_ble
+
+  class FakeParams:
+    def __init__(self, **values):
+      self._values = values
+    def get(self, key, return_default=False):
+      return self._values.get(key, "" if return_default else None)
+    def get_bool(self, key):
+      return bool(self._values.get(key, False))
+
+  cp = SimpleNamespace(brand="tesla")
+  # Paired xlink disables C3 local ch_can_bled and gives phonelinkd ownership of bleTurnIntent.
+  paired = FakeParams(TeslaChCan=True, TeslaChBleDevice="AA:BB:CC:DD:EE:FF", XlinkCompanionToken="a" * 64)
+  assert not ch_can_ble(True, paired, cp)
+  assert phonelinkd.should_relay_ch_ble(paired)
+  # Unpaired C3 with local BLE peer keeps ch_can_bled owning bleTurnIntent (zero msgq collision).
+  local_only = FakeParams(TeslaChCan=True, TeslaChBleDevice="AA:BB:CC:DD:EE:FF", XlinkCompanionToken="")
+  assert ch_can_ble(True, local_only, cp)
+  assert not phonelinkd.should_relay_ch_ble(local_only)
+
+  # Batch parsing + ChCompanionRelay publishes valid bleTurnIntent frames and resets on disconnect/regression.
+  batch = {
+    "type": "ch_can",
+    "src": "T2CAN-CH",
+    "frames": [
+      {"id": 0x24A, "d": "0000000000000002", "f": 0, "ms": 1000},
+      {"id": 0x399, "d": "0102030405060708", "f": 0, "ms": 1100},
+      {"id": 0x999, "d": "0102030405060708", "f": 0, "ms": 1200},  # ignored: not in CH_ADDRESSES
+      {"id": 0x24A, "d": "zz", "f": 0, "ms": 1250},  # ignored: malformed hex
+    ],
+  }
+  frames = parse_ch_can_frames(batch)
+  assert len(frames) == 2 and frames[0]["id"] == 0x24A and frames[1]["id"] == 0x399
+
+  published = []
+  ticks = iter([GPS_NOW_NS, GPS_NOW_NS + 100 * MS, GPS_NOW_NS + 150 * MS])
+  relay = phonelinkd.ChCompanionRelay(published.append, clock_ns=lambda: next(ticks))
+  relay.handle(frames, "T2CAN-CH")
+  assert len(published) == 2
+  assert all(m.valid for m in published)
+  assert published[0].bleTurnIntent.chAddress == 0x24A and bytes(published[0].bleTurnIntent.chData) == bytes.fromhex("0000000000000002")
+  assert published[1].bleTurnIntent.chReceivedNanos - published[0].bleTurnIntent.chReceivedNanos == 100 * MS
+
+  # Backwards source_ms publishes an invalid bleTurnIntent reset so card disarms 0x24A.
+  relay.handle([{"id": 0x24A, "dlc": 8, "flags": 0, "data": bytes(8), "source_ms": 1050}], "T2CAN-CH")
+  assert len(published) == 3 and not published[2].valid
+
+  # Explicit reset (BLE disconnect / WebSocket drop) also publishes invalid bleTurnIntent.
+  relay.handle(None, "disconnect")
+  assert len(published) == 4 and not published[3].valid and published[3].bleTurnIntent.sourceAddress == "disconnect"

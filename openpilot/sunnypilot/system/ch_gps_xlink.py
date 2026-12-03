@@ -23,6 +23,7 @@ import websocket
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.common.clock import boottime_ns
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_ADDRESSES
 from openpilot.sunnypilot.system.xlink_peer import (BGM1_PORT, DEFAULT_BIGMODELD_EXE, TCP_ESTABLISHED, bigmodeld_socket_inodes,  # noqa: F401
                                                     companion_peer, configured_host, find_bgm1_peers)
 
@@ -231,6 +232,48 @@ def _pending(ws) -> bool:
   return bool(select.select([ws.sock], [], [], 0)[0]) or any(ws.frame_buffer.recv_buffer)
 
 
+def parse_ch_can_frames(msg: dict) -> list[dict]:
+  """Validate a phone-relayed `ch_can` WebSocket batch into `ch_can_bled`-compatible frame dicts."""
+  raw_frames = msg.get("frames")
+  if not isinstance(raw_frames, list) or len(raw_frames) > 64:
+    return []
+  parsed = []
+  for item in raw_frames:
+    if not isinstance(item, dict):
+      continue
+    address = item.get("id")
+    data_hex = item.get("d")
+    flags = item.get("f", 0)
+    source_ms = item.get("ms")
+    if (type(address) is not int or address not in CH_ADDRESSES or
+        type(flags) is not int or flags != 0 or
+        not isinstance(data_hex, str) or len(data_hex) > 16 or len(data_hex) % 2 != 0):
+      continue
+    if source_ms is not None and (type(source_ms) is not int or not 0 <= source_ms <= 0xFFFFFFFF):
+      continue
+    try:
+      data = bytes.fromhex(data_hex)
+    except ValueError:
+      continue
+    parsed.append({"id": address, "dlc": len(data), "flags": flags, "data": data, "source_ms": source_ms})
+  return parsed
+
+
+def _wait_for_rx_or_gps(ws, bridge: ChGpsBridge, last_seq: int, timeout: float, fast_rx: bool) -> int:
+  """Wake immediately when the phone sends CH CAN frames on `ws.sock`, otherwise wake on GPS or timeout."""
+  if fast_rx and timeout > 0:
+    if any(ws.frame_buffer.recv_buffer):
+      return bridge.snapshot().seq
+    try:
+      ready, _, _ = select.select([ws.sock], [], [], min(0.02, timeout))
+      if ready:
+        return bridge.snapshot().seq
+      return bridge.snapshot().seq
+    except (OSError, TypeError, ValueError):
+      pass
+  return bridge.wait_for_update(last_seq, timeout)
+
+
 def companion_token(params=None) -> str | None:
   """XLINK_COMPANION_TOKEN env, else Param XlinkCompanionToken when this build knows the key."""
   token = os.environ.get("XLINK_COMPANION_TOKEN")
@@ -270,7 +313,7 @@ class MdnsPhone:
 
 class XlinkCompanionGpsPusher:
   def __init__(self, bridge: ChGpsBridge, peer_fn, token_fn=lambda: None, device: str = "", port: int = COMPANION_PORT,
-               *, params=None, branch: str = "", discover=None):
+               *, params=None, branch: str = "", discover=None, on_ch_can=None):
     self.bridge = bridge
     self.peer_fn = peer_fn
     self.token_fn = token_fn
@@ -278,6 +321,7 @@ class XlinkCompanionGpsPusher:
     self.params = params
     self.identity = {"dongle_id": device, "branch": branch}
     self.discover = discover
+    self.on_ch_can = on_ch_can
     self.vehicle = (False, "unknown", 0.0)
     self.status = None
     self._peer = None
@@ -337,61 +381,78 @@ class XlinkCompanionGpsPusher:
     last_tx_log = None
     last_tx_valid = None
     last_stale_log = None
-    while not stop.is_set():
-      now = time.monotonic()
-      if now >= next_status:
-        if self._code():
-          return
-        moved = self.peer_fn()
-        if moved and moved != peer:
-          return
-        onroad, gear, speed = self.vehicle
-        lane_req = self.bridge.clock_ns()
-        send({"type": "device_status", "lane_shadow_req": lane_req, **self.identity, "onroad": onroad, "gear": gear, "v_ego_mps": speed})
-        next_status = now + 1
-      seq = self.bridge.wait_for_update(last_seq, min(0.1, max(0, next_status - time.monotonic())))
-      if seq != last_seq:
-        last_seq = seq
-        message = self.bridge.companion_gps_message(self.bridge.clock_ns())
-        if message is not None:
-          log_now = time.monotonic()
-          if message["fix_age_ms"] is not None and message["fix_age_ms"] < COMPANION_MAX_AGE_MS:
-            send(message)
-            self.sent += 1
-            interval = VALID_FLIP_LOG_INTERVAL_S if message["valid"] != last_tx_valid else DIAG_LOG_INTERVAL_S
-            if last_tx_log is None or log_now - last_tx_log >= interval:
-              cloudlog.info("xlink companion gps: %s", format_gps_diag("tx", message, peer, self.sent, self.dropped_stale))
-              last_tx_log, last_tx_valid = log_now, message["valid"]
-          else:
-            self.dropped_stale += 1
-            if last_stale_log is None or log_now - last_stale_log >= DIAG_LOG_INTERVAL_S:
-              cloudlog.info("xlink companion gps: %s", format_gps_diag("drop_stale", message, peer, self.sent, self.dropped_stale))
-              last_stale_log = log_now
-      while _pending(ws):  # drain: websocket-client answers pings and close itself; leave on close
-        opcode, frame = ws.recv_data_frame(control_frame=True)
-        if opcode == websocket.ABNF.OPCODE_TEXT:
-          try:
-            msg = json.loads(frame.data)
-          except (ValueError, UnicodeError):
-            continue
-          if isinstance(msg, dict) and msg.get("type") == "lane_shadow" and type(msg.get("req")) is int and msg["req"] == lane_req:
-            self.lane_observation = (lane_req, msg)
-            available = "path" in msg
-            if available != lane_stream:
-              cloudlog.info("xlink lane shadow: paired reply, route lane evidence=%s", available)
-              lane_stream = available
-            front = msg.get("front")
-            reply_key = (msg.get("path"), msg.get("group"), msg.get("count"), msg.get("raw"),
-                         msg.get("link_lanes"), msg.get("rec_active"), len(front) if isinstance(front, list) else None)
-            if reply_key != lane_reply_key:
-              cloudlog.info(
-                "xlink lane shadow: rx path=%s group=%s count=%s raw=%s link_lanes=%s front_len=%s rec_active=%s rec_age_ms=%s lane_age_ms=%s",
-                reply_key[0], reply_key[1], reply_key[2], reply_key[3], reply_key[4], reply_key[6],
-                reply_key[5], msg.get("rec_age_ms"), msg.get("lane_age_ms"),
-              )
-              lane_reply_key = reply_key
-        if opcode == websocket.ABNF.OPCODE_CLOSE:
-          return
+    ch_can_seen = False
+    try:
+      while not stop.is_set():
+        now = time.monotonic()
+        if now >= next_status:
+          if self._code():
+            return
+          moved = self.peer_fn()
+          if moved and moved != peer:
+            return
+          onroad, gear, speed = self.vehicle
+          lane_req = self.bridge.clock_ns()
+          send({"type": "device_status", "lane_shadow_req": lane_req, **self.identity, "onroad": onroad, "gear": gear, "v_ego_mps": speed})
+          next_status = now + 1
+        seq = _wait_for_rx_or_gps(ws, self.bridge, last_seq, min(0.1, max(0, next_status - time.monotonic())), self.on_ch_can is not None)
+        if seq != last_seq:
+          last_seq = seq
+          message = self.bridge.companion_gps_message(self.bridge.clock_ns())
+          if message is not None:
+            log_now = time.monotonic()
+            if message["fix_age_ms"] is not None and message["fix_age_ms"] < COMPANION_MAX_AGE_MS:
+              send(message)
+              self.sent += 1
+              interval = VALID_FLIP_LOG_INTERVAL_S if message["valid"] != last_tx_valid else DIAG_LOG_INTERVAL_S
+              if last_tx_log is None or log_now - last_tx_log >= interval:
+                cloudlog.info("xlink companion gps: %s", format_gps_diag("tx", message, peer, self.sent, self.dropped_stale))
+                last_tx_log, last_tx_valid = log_now, message["valid"]
+            else:
+              self.dropped_stale += 1
+              if last_stale_log is None or log_now - last_stale_log >= DIAG_LOG_INTERVAL_S:
+                cloudlog.info("xlink companion gps: %s", format_gps_diag("drop_stale", message, peer, self.sent, self.dropped_stale))
+                last_stale_log = log_now
+        while _pending(ws):  # drain: websocket-client answers pings and close itself; leave on close
+          opcode, frame = ws.recv_data_frame(control_frame=True)
+          if opcode == websocket.ABNF.OPCODE_TEXT:
+            try:
+              msg = json.loads(frame.data)
+            except (ValueError, UnicodeError):
+              continue
+            if not isinstance(msg, dict):
+              continue
+            msg_type = msg.get("type")
+            if msg_type == "ch_can" and self.on_ch_can is not None:
+              frames = parse_ch_can_frames(msg)
+              if frames:
+                ch_can_seen = True
+                src = msg.get("src") if isinstance(msg.get("src"), str) and msg.get("src") else "xlink-ble"
+                self.on_ch_can(frames, src)
+            elif msg_type == "ch_can_reset" and self.on_ch_can is not None:
+              src = msg.get("src") if isinstance(msg.get("src"), str) and msg.get("src") else "xlink-ble"
+              self.on_ch_can(None, src)
+            elif msg_type == "lane_shadow" and type(msg.get("req")) is int and msg["req"] == lane_req:
+              self.lane_observation = (lane_req, msg)
+              available = "path" in msg
+              if available != lane_stream:
+                cloudlog.info("xlink lane shadow: paired reply, route lane evidence=%s", available)
+                lane_stream = available
+              front = msg.get("front")
+              reply_key = (msg.get("path"), msg.get("group"), msg.get("count"), msg.get("raw"),
+                           msg.get("link_lanes"), msg.get("rec_active"), len(front) if isinstance(front, list) else None)
+              if reply_key != lane_reply_key:
+                cloudlog.info(
+                  "xlink lane shadow: rx path=%s group=%s count=%s raw=%s link_lanes=%s front_len=%s rec_active=%s rec_age_ms=%s lane_age_ms=%s",
+                  reply_key[0], reply_key[1], reply_key[2], reply_key[3], reply_key[4], reply_key[6],
+                  reply_key[5], msg.get("rec_age_ms"), msg.get("lane_age_ms"),
+                )
+                lane_reply_key = reply_key
+          if opcode == websocket.ABNF.OPCODE_CLOSE:
+            return
+    finally:
+      if ch_can_seen and self.on_ch_can is not None:
+        self.on_ch_can(None, "disconnect")
 
   def run(self, stop: threading.Event | None = None) -> None:
     """Until stop (or self.stop()) is set."""

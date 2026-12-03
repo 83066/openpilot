@@ -78,7 +78,8 @@ def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
 
 def ch_can_ble(started: bool, params: Params, CP: car.CarParams) -> bool:
   return (started and CP.brand == "tesla" and params.get_bool("TeslaChCan") and
-          bool(params.get("TeslaChBleDevice", return_default=True)))
+          bool(params.get("TeslaChBleDevice", return_default=True)) and
+          not bool(params.get("XlinkCompanionToken")))
 
 def navigation(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and params.get_bool("NavigationEnabled")

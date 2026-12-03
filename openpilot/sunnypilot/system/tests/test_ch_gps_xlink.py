@@ -226,15 +226,19 @@ def read_client_frame(conn) -> tuple[int, bytes]:
 
 
 def server_frame(payload: bytes, opcode: int = 0x1) -> bytes:
-  """One unmasked FIN server frame, payload < 126 bytes."""
-  return bytes((0x80 | opcode, len(payload))) + payload
+  """One unmasked FIN server frame (supports payloads up to 65535 bytes)."""
+  n = len(payload)
+  if n < 126:
+    return bytes((0x80 | opcode, n)) + payload
+  return bytes((0x80 | opcode, 126)) + struct.pack("!H", n) + payload
 
 
 class MockCompanionServer:
   """Minimal RFC 6455 server standing in for xlink's C3CompanionServer at ws://<phone>:7071/v1."""
 
-  def __init__(self, bad_accept=False, ping=False, ack=None):
+  def __init__(self, bad_accept=False, ping=False, ack=None, push_after_hello=()):
     self.ack = ack or {"type": "hello_ack", "ok": True}
+    self.push_after_hello = list(push_after_hello)
     self.sock = socket.create_server(("127.0.0.1", 0))
     self.port = self.sock.getsockname()[1]
     self.messages: queue.Queue = queue.Queue()
@@ -275,6 +279,8 @@ class MockCompanionServer:
                 conn.sendall(server_frame(json.dumps(self.ack, separators=(",", ":")).encode()))
                 if self.ping:
                   conn.sendall(server_frame(b"hi", 0x9))
+                for extra in self.push_after_hello:
+                  conn.sendall(server_frame(json.dumps(extra, separators=(",", ":")).encode()))
               self.messages.put(msg)
         except OSError:
           pass
@@ -584,3 +590,32 @@ def test_gps_diag_format_and_rate_limited_logging(monkeypatch):
   assert len(tx_logs) == 1 and "if_wgs_gcj=" in tx_logs[0] and "if_gcj_wgs=" in tx_logs[0], tx_logs
   assert len(stale_logs) == 1 and "stale=1" in stale_logs[0], stale_logs
   assert any("status=Connected" in entry for entry in status_logs), status_logs
+
+
+def test_companion_ch_can_relay_and_disconnect_disarm():
+  events: queue.Queue = queue.Queue()
+  pushed = [
+    {"type": "ch_can", "src": "T2CAN-CH", "frames": [
+      {"id": 0x24A, "d": "0000000000000002", "f": 0, "ms": 100},
+      {"id": 0x309, "d": "0102030405060708", "f": 0, "ms": 150},
+    ]},
+    {"type": "ch_can_reset", "src": "T2CAN-CH", "reason": "boot"},
+  ]
+  server = MockCompanionServer(push_after_hello=pushed)
+  bridge = ChGpsBridge(lambda: BASE)
+  pusher = XlinkCompanionGpsPusher(bridge, lambda: "127.0.0.1", lambda: "a" * 64, port=server.port,
+                                   on_ch_can=lambda frames, src: events.put((frames, src)))
+  thread = threading.Thread(target=pusher.run, daemon=True)
+  thread.start()
+  try:
+    frames, src = events.get(timeout=3)
+    assert src == "T2CAN-CH" and [f["id"] for f in frames] == [0x24A, 0x309]
+    reset_frames, reset_src = events.get(timeout=3)
+    assert reset_frames is None and reset_src == "T2CAN-CH"
+  finally:
+    pusher.stop()
+    thread.join(3)
+    server.close()
+  # Stopping the session after ch_can traffic always emits a disconnect reset so card disarms 0x24A.
+  disc_frames, disc_src = events.get(timeout=3)
+  assert disc_frames is None and disc_src == "disconnect"

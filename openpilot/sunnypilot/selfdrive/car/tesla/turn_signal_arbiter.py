@@ -170,8 +170,10 @@ class TurnSignalArbiter:
       left = completed_dir == LEFT
       duration_ok = self.lc_started_ns > 0 and now_ns - self.lc_started_ns >= LANE_CHANGE_MIN_COMPLETE_NS
       prob_ok = (not self.lc_has_desire_state) or self.lc_prob_seen
+      near_side_abort = bool(gate is not None and getattr(gate, "nearSideCheckEnabled", False) and
+                             (gate.nearSideTargetLeft if left else gate.nearSideTargetRight))
       aborted_by_obstacle = bool((cs.leftBlindspot if left else cs.rightBlindspot) or raw_blindspot_warn(gate, completed_dir) or
-                                 (turn_available is not None and not turn_available(completed_dir, now_ns)))
+                                 near_side_abort or (turn_available is not None and not turn_available(completed_dir, now_ns)))
       own_blinker = cs.leftBlinker if left else cs.rightBlinker
       opposite_blinker = cs.rightBlinker if left else cs.leftBlinker
       stalk_capable = self.ch.enabled or self.nav_enabled or self.auto_overtake.enabled
@@ -432,7 +434,8 @@ class TurnSignalArbiter:
                   not 0 <= now_ns-advice.sampleMonoTime < 1_500_000_000 or
                   self.route_advice.spent != ((advice.pathId,advice.groupId,advice.segment,advice.link),self.nav_turn))
       else:
-        nav_obstructed = not ch_available(self.nav_turn, now_ns)
+        nav_obstructed = ((cs.leftBlindspot if nav_left else cs.rightBlindspot) or
+                          raw_blindspot_warn(gate, self.nav_turn) or not ch_available(self.nav_turn, now_ns))
         cancel = not safe or not fresh or not model.navigationActive or not model.navigationModel or nav_obstructed
       if (self.nav_turn_signal_pulse and self.nav_owned_light_seen and cs.brakePressed and not cs.steeringPressed and
           not nav_obstructed and self.nav_enabled and car_control.enabled and self.nav_turn != ch_conflict):

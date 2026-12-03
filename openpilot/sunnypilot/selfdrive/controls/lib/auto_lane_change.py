@@ -54,6 +54,7 @@ class AutoLaneChangeController:
     self.prev_lane_change = False
     self.lane_change_blocked = False
     self.bsm_clear_timer = BSM_CLEAR_DEBOUNCE_S
+    self._prev_bsm_dir = log.LaneChangeDirection.none
 
     self.read_params()
 
@@ -65,6 +66,7 @@ class AutoLaneChangeController:
       self.prev_brake_pressed = False
       self.prev_lane_change = False
       self.bsm_clear_timer = BSM_CLEAR_DEBOUNCE_S
+      self._prev_bsm_dir = log.LaneChangeDirection.none
 
   def read_params(self) -> None:
     self.lane_change_bsm_delay = self.params.get_bool("AutoLaneChangeBsmDelay")
@@ -112,13 +114,17 @@ class AutoLaneChangeController:
     return bool(self.lane_change_wait_timer > self.lane_change_delay)
 
   def update_lane_change(self, blindspot_detected: bool, edge_detected: bool, brake_pressed: bool,
-                         torque_applied: bool = False) -> None:
+                         torque_applied: bool = False, *, obstacle_detected: bool = False, direction=None) -> None:
     if brake_pressed and not self.prev_brake_pressed:
       self.prev_brake_pressed = brake_pressed
 
+    if direction is not None and direction != self._prev_bsm_dir:
+      self.bsm_clear_timer = BSM_CLEAR_DEBOUNCE_S
+      self._prev_bsm_dir = direction
+
     self.update_lane_change_timers(blindspot_detected, edge_detected)
 
-    self.bsm_clear_timer = 0.0 if blindspot_detected else self.bsm_clear_timer + DT_MDL
+    self.bsm_clear_timer = 0.0 if (blindspot_detected or obstacle_detected) else self.bsm_clear_timer + DT_MDL
     self.auto_lane_change_allowed = self.update_allowed() and self.bsm_clear_timer + 1e-6 >= BSM_CLEAR_DEBOUNCE_S
 
     # BSM always blocks. Edge blocks auto mode but nudge can override.

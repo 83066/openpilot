@@ -1,3 +1,5 @@
+import math
+
 from openpilot.cereal import log, custom
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
@@ -13,13 +15,14 @@ LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 1.0
 # Point of no return: past this much laneChangeStarting the obstacle recheck stops aborting the active side, so the car
-# finishes the lane change instead of reversing mid-straddle. Lane geometry moves it: once ego leaves its origin lane
-# aborts stop at LANE_CHANGE_START_TIME; while geometry shows ego still in it they run to the _GEOM cap.
+# finishes the lane change instead of reversing mid-straddle. Lane geometry moves it: once ego crosses the target-side
+# lane boundary aborts stop at LANE_CHANGE_START_TIME; while geometry shows ego still in it they run to the _GEOM cap.
 LANE_CHANGE_RECHECK_TIME_MAX = 1.8  # no usable lane geometry
 LANE_CHANGE_RECHECK_TIME_MAX_GEOM = 2.5
 LANE_WIDTH_MIN, LANE_WIDTH_MAX = 2.5, 4.5
 LANE_LINE_PROB_MIN = 0.4
-ORIGIN_LANE_SHIFT_FRAC = 0.35  # of lane width; the 0.5 lane-line jump is implied by this smaller bound
+ORIGIN_LANE_SHIFT_FRAC = 0.35  # fallback Tesla C0 shift fraction when model lane lines are unavailable
+ORIGIN_BOUNDARY_MARGIN_M = 0.35  # ego center still at least this far inside the target-side model lane line
 
 TURN_DESIRES = {
   TurnDirection.none: log.Desire.none,
@@ -28,33 +31,54 @@ TURN_DESIRES = {
 }
 
 def _lane_measurements(model, gate) -> dict:
-  """{source: (lane center offset m, lane width m)} from the model's near lane lines and fresh Tesla 0x239."""
+  """Signed near lane-line bounds from modelV2 and fallback virtualLaneC0 from fresh Tesla 0x239."""
   out = {}
-  if model is not None and len(model.laneLines) == 4 and min(model.laneLineProbs[1], model.laneLineProbs[2]) >= LANE_LINE_PROB_MIN:
-    left, right = model.laneLines[1].y[0], model.laneLines[2].y[0]
-    if LANE_WIDTH_MIN <= right - left <= LANE_WIDTH_MAX:
-      out['model'] = ((left + right) / 2, right - left)
-  if gate is not None and gate.lanesFresh and LANE_WIDTH_MIN <= gate.virtualLaneWidth <= LANE_WIDTH_MAX and gate.virtualLaneViewRange > 0:
-    out['tesla'] = (gate.virtualLaneC0, gate.virtualLaneWidth)
+  if (model is not None and len(model.laneLines) == 4 and len(model.laneLineProbs) == 4 and
+      len(model.laneLines[1].y) > 0 and len(model.laneLines[2].y) > 0):
+    p_left, p_right = float(model.laneLineProbs[1]), float(model.laneLineProbs[2])
+    left, right = float(model.laneLines[1].y[0]), float(model.laneLines[2].y[0])
+    if (all(math.isfinite(v) for v in (p_left, p_right, left, right)) and
+        p_left >= LANE_LINE_PROB_MIN and p_right >= LANE_LINE_PROB_MIN and
+        LANE_WIDTH_MIN <= right - left <= LANE_WIDTH_MAX):
+      out['model'] = (left, right, right - left)
+  if gate is not None and gate.lanesFresh and gate.virtualLaneViewRange > 0:
+    c0, width = float(gate.virtualLaneC0), float(gate.virtualLaneWidth)
+    if math.isfinite(c0) and math.isfinite(width) and LANE_WIDTH_MIN <= width <= LANE_WIDTH_MAX:
+      out['tesla'] = (c0, width)
   return out
 
 
 def still_in_origin_lane(DH, measurements: dict) -> bool | None:
-  """True/False once laneChangeStarting has an entry lane center to compare against; None without geometry.
-  The shift is unsigned (0x239 C0 sign is unverified), and leaving the origin lane latches until the lane change ends,
-  since a centered ego in the target lane reads like the entry center again."""
+  """True/False once laneChangeStarting has an entry baseline to compare against; None without geometry.
+  Model lane lines give the exact signed distance to the target-side boundary (handles off-center starts cleanly).
+  Tesla 0x239 C0 is used only when model lines are absent so a single disagreeing source cannot spuriously latch."""
   if DH.lane_change_state != LaneChangeState.laneChangeStarting:
-    DH.origin_lane_centers = {source: center for source, (center, _) in measurements.items()}
+    DH.origin_lane_centers = {}
+    if 'model' in measurements:
+      DH.origin_lane_centers['model'] = measurements['model'][:2]
+    if 'tesla' in measurements:
+      DH.origin_lane_centers['tesla'] = measurements['tesla'][0]
     DH.left_origin_lane = False
     return None
   if DH.left_origin_lane:
     return False
-  verdicts = [abs(center - DH.origin_lane_centers[source]) < ORIGIN_LANE_SHIFT_FRAC * width
-              for source, (center, width) in measurements.items() if source in DH.origin_lane_centers]
-  if not verdicts:
-    return None
-  DH.left_origin_lane = not all(verdicts)
-  return not DH.left_origin_lane
+  if 'model' in measurements and 'model' in DH.origin_lane_centers:
+    left, right, width = measurements['model']
+    orig_left, orig_right = DH.origin_lane_centers['model']
+    if DH.lane_change_direction == LaneChangeDirection.left:
+      in_origin = left < -ORIGIN_BOUNDARY_MARGIN_M and abs(left - orig_left) < 0.5 * width
+    elif DH.lane_change_direction == LaneChangeDirection.right:
+      in_origin = right > ORIGIN_BOUNDARY_MARGIN_M and abs(right - orig_right) < 0.5 * width
+    else:
+      in_origin = abs((left + right) / 2 - (orig_left + orig_right) / 2) < ORIGIN_LANE_SHIFT_FRAC * width
+    DH.left_origin_lane = not in_origin
+    return in_origin
+  if 'tesla' in measurements and 'tesla' in DH.origin_lane_centers:
+    c0, width = measurements['tesla']
+    in_origin = abs(c0 - DH.origin_lane_centers['tesla']) < ORIGIN_LANE_SHIFT_FRAC * width
+    DH.left_origin_lane = not in_origin
+    return in_origin
+  return None
 
 
 def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge: bool, right_edge: bool, model=None) -> None:
@@ -104,9 +128,10 @@ class DesireHelper:
 
   @property
   def in_committed_lane_change(self) -> bool:
-    """laneChangeStarting past the point of no return: finishes even if speed dips into the turn band."""
+    """laneChangeStarting past LANE_CHANGE_START_TIME: finishes even if speed dips into the turn band (independent of
+    the extended obstacle-recheck window so a low-speed dip never swaps an active lane change into a junction turn)."""
     return (self.lane_change_state == LaneChangeState.laneChangeStarting and
-            self.lane_change_timer >= LANE_CHANGE_START_TIME and not self.in_abortable_lane_change)
+            self.lane_change_timer >= LANE_CHANGE_START_TIME)
 
   @property
   def in_abortable_lane_change(self) -> bool:
@@ -166,11 +191,14 @@ class DesireHelper:
 
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
+        obstacle_detected = ((left_obstacle and self.lane_change_direction == LaneChangeDirection.left) or
+                             (right_obstacle and self.lane_change_direction == LaneChangeDirection.right))
 
         edge_detected = ((left_edge_detected and self.lane_change_direction == LaneChangeDirection.left) or
                          (right_edge_detected and self.lane_change_direction == LaneChangeDirection.right))
 
-        self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
+        self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied,
+                                    obstacle_detected=obstacle_detected, direction=self.lane_change_direction)
 
         if not one_blinker or below_lane_change_speed:
           self.lane_change_state = LaneChangeState.off

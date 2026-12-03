@@ -124,17 +124,17 @@ def ch_geometry_usable(gate, side: str) -> bool:
               (gate.leftFork if left else gate.rightFork) != GEOMETRY_FORK_SELECTED)
 
 
-def _permission_relaxed(gate, side: str, code) -> bool:
-  """A NO_LANES / opposite-only permission code that does not veto this side: fresh 10 Hz 0x247 explicitly permits the
-  side over a slower 2 Hz 0x399 1/6/7, or usable 0x239 geometry overrides NO_LANES (0x247 3 / 0x399 1).
-  Solid-line and obstacle codes are never relaxed."""
+def _permission_relaxed(gate, side: str, code, lane_newer: bool | None = None) -> bool:
+  """Fresh 10 Hz 0x247 explicit permission overrides a slower, older 2 Hz 0x399 non-solid-line code (1/6/7).
+  Double-solid NO_LANES (0x247 3 / 0x399 1 when 0x247 does not explicitly permit), solid-line and obstacle codes never relax."""
   kind, value = code[0], code[-1]
-  if kind == "auto_permission" and value in NO_LANE_AUTO and gate.laneStatusFresh and gate.laneStatus in SIDES[side][0]:
-    return True
-  return (kind, value) in (("availability", 3), ("auto_permission", 1)) and ch_geometry_usable(gate, side)
+  if lane_newer is None:
+    lane_newer = getattr(gate, "laneNewerThanAuto", True)
+  return bool(kind == "auto_permission" and value in NO_LANE_AUTO and lane_newer and
+              gate.laneStatusFresh and gate.laneStatus in SIDES[side][0])
 
 
-def _side_codes(gate, side: str, blindspot_warn: bool | None = None) -> tuple[list, list]:
+def _side_codes(gate, side: str, blindspot_warn: bool | None = None, lane_newer: bool | None = None) -> tuple[list, list]:
   """(blocking, ignored) reason codes in display order. Codes are tuples, so 100 Hz callers build no text.
   blindspot_warn: raw fresh 0x399 rear blind-spot warning; None reads gate.blindSpotWarn{side} (absent on capnp)."""
   available, requests, obstacles, explicit_blocks = SIDES[side]
@@ -162,7 +162,7 @@ def _side_codes(gate, side: str, blindspot_warn: bool | None = None) -> tuple[li
   elif gate.laneStatus not in available:
     explicit = gate.laneStatus in LANE_PERMISSION_BLOCKS[side]
     (blocks if explicit and check_permission else ignored).insert(0, ("availability", gate.laneStatus))
-  relaxed = [code for code in blocks if _permission_relaxed(gate, side, code)]
+  relaxed = [code for code in blocks if _permission_relaxed(gate, side, code, lane_newer)]
   return [code for code in blocks if code not in relaxed], relaxed + ignored
 
 
@@ -395,6 +395,7 @@ class TeslaChLaneGate:
       nearSideTargetRight=self._near_side_target("Right", now_ns),
       blindSpotWarnLeft=self._raw_blindspot_warn("Left", auto_fresh),
       blindSpotWarnRight=self._raw_blindspot_warn("Right", auto_fresh),
+      laneNewerThanAuto=self.lane_status_ns >= self.auto_lane_status_ns,
       chEnabled=self.enabled, leftLaneExists=False, rightLaneExists=False, virtualLaneWidth=0.0, virtualLaneViewRange=0,
       virtualLaneC0=0.0, leftLineUsage=0, rightLineUsage=0, leftFork=0, rightFork=0,
     )
@@ -447,8 +448,9 @@ class TeslaChLaneGate:
     self._publish_diagnostics(gate, now_ns)
     gate.nearSideTargetLeft = self._near_side_target("Left", now_ns)
     gate.nearSideTargetRight = self._near_side_target("Right", now_ns)
-    left, _ = _side_codes(gate, "Left", self._raw_blindspot_warn("Left", gate.autoLaneStatusFresh))
-    right, _ = _side_codes(gate, "Right", self._raw_blindspot_warn("Right", gate.autoLaneStatusFresh))
+    lane_newer = self.lane_status_ns >= self.auto_lane_status_ns
+    left, _ = _side_codes(gate, "Left", self._raw_blindspot_warn("Left", gate.autoLaneStatusFresh), lane_newer)
+    right, _ = _side_codes(gate, "Right", self._raw_blindspot_warn("Right", gate.autoLaneStatusFresh), lane_newer)
     raw = self.auto_lane_value if gate.autoLaneStatusFresh else None
     gate.blindSpotClearLeft = raw is not None and ((raw >> 4) & 3) == BLINDSPOT_CLEAR
     gate.blindSpotClearRight = raw is not None and ((raw >> 6) & 3) == BLINDSPOT_CLEAR
@@ -478,7 +480,9 @@ class TeslaChLaneGate:
                            blindSpotClearLeft=blindspot_clear(raw_left, cs_blindspot_levels[0]),
                            blindSpotClearRight=blindspot_clear(raw_right, cs_blindspot_levels[1]),
                            blindSpotWarnLeft=(raw_left in (1, 2) or cs_blindspot_levels[0] in (1, 2)),
-                           blindSpotWarnRight=(raw_right in (1, 2) or cs_blindspot_levels[1] in (1, 2)))
+                           blindSpotWarnRight=(raw_right in (1, 2) or cs_blindspot_levels[1] in (1, 2)),
+                           laneNewerThanAuto=self.lane_status_ns >= self.auto_lane_status_ns,
+                           nearSideCheckEnabled=bool(self.checks["TeslaLaneNearSideCheck"]))
     self._publish_diagnostics(gate, now_ns)
     gate.nearSideTargetLeft = self._near_side_target("Left", now_ns)
     gate.nearSideTargetRight = self._near_side_target("Right", now_ns)

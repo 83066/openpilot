@@ -310,6 +310,8 @@ class TestOvertakeStateMachine(TestCase):
       "blind spots": ({"cs": car_state(leftBlindspot=True, rightBlindspot=True)}, S.BLOCKED, R.LANE_BLOCKED),
       "CH block": ({"available": lambda d, t: False}, S.BLOCKED, R.LANE_BLOCKED),
       "solid 0x247": ({"gate": good_gate(laneStatusFresh=True, laneStatus=16)}, S.BLOCKED, R.LANE_BLOCKED),
+      "no lanes 0x247": ({"gate": good_gate(laneStatusFresh=True, laneStatus=3)}, S.BLOCKED, R.LANE_BLOCKED),
+      "no lanes 0x399": ({"gate": good_gate(laneStatusFresh=True, laneStatus=4, autoLaneStatusFresh=True, autoLaneStatus=1)}, S.BLOCKED, R.LANE_BLOCKED),
       "occupied": ({"gate": good_gate(leftLaneTargetDx=30.0, rightLaneExists=False)}, S.BLOCKED, R.TARGET_LANE_OCCUPIED),
       "steering": ({"cs": car_state(steeringPressed=True)}, S.OFF, R.NONE),
       "blinker": ({"cs": car_state(rightBlinker=True)}, S.OFF, R.NONE),
@@ -359,11 +361,10 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual(tc_update(BASE + 2 * STEP, 27.55, available=False), (S.BLOCKED, R.TRAFFIC_CONTROL))
 
   def test_overtake_side_block_diagnostics(self):
-    # Usable 0x239 geometry overrides NO_LANES (0x247 3 / 0x399 1); without it NO_LANES still vetoes. _pick_side already
-    # requires that geometry, so the veto only matters mid-pulse once geometry degrades.
-    self.assertEqual(overtake_side_blocks(good_gate(laneStatus=3, autoLaneStatus=1, virtualLaneViewRange=22), "Left"), ())
-    for fields in ({"laneStatus": 3}, {"laneStatus": 4, "autoLaneStatus": 1}):  # 0x247 10 would outrank 0x399 1
-      self.assertEqual(overtake_side_blocks(good_gate(virtualLaneViewRange=14, **fields), "Left"), ("no_lanes",), fields)
+    gate = good_gate(laneStatus=3, autoLaneStatus=1, virtualLaneViewRange=22, rightLaneExists=False)
+    self.assertEqual(overtake_side_blocks(gate, "Left"), ("no_lanes",))
+    self.assertEqual(self.run_for(4.0, gate=gate, cs=car_state(vEgo=17.0)), [])
+    self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.LANE_BLOCKED))
 
     for fields, side, expected in (
       ({"laneStatus": 16}, "Right", ("solid_line",)),

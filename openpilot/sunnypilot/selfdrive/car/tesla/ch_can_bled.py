@@ -3,7 +3,7 @@
 Replaces the CAN gateway that forwarded Chassis CAN to Panda bus 1. This process never sends CAN; card owns all decoding.
 ESP32 record (Nordic UART notify): ID uint32 LE, DLC, flags (bit 0 extended, bit 1 RTR), 8 data bytes, then either
 2 zero bytes (16-byte legacy) or recordType, status, source millis uint32 LE (20 bytes). recordType 0 RX frame,
-1 TX diagnostic, 2 BOOT, 3 BUS_OFF.
+1 TX diagnostic, 2 BOOT, 3 BUS_OFF. Newer ESP32 firmware coalesces N 20-byte records into one N * 20-byte notification.
 """
 import struct
 import time
@@ -19,6 +19,7 @@ SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e54dccaec"
 TX_UUID = "6e400003-b5a3-f393-e0a9-e50e54dccaec"
 RX, TX_DIAGNOSTIC, BOOT, BUS_OFF = range(4)
 RETRY_MIN_S, RETRY_MAX_S = 1.0, 30.0  # reconnect backoff; a link that delivered frames restarts it
+RECORD_SIZE = 20
 
 
 def decode_notification(packet: bytes) -> dict:
@@ -36,6 +37,16 @@ def decode_notification(packet: bytes) -> dict:
     raise ValueError("Invalid CH CAN ID, DLC, flags or record type/status")
   return {"id": address, "dlc": dlc, "flags": flags, "data": packet[6:6 + dlc],
           "record_type": record_type, "source_ms": source_ms}
+
+
+def decode_notifications(packet: bytes) -> list[dict]:
+  """Every record of one notification, in order: a 16-byte legacy record, or N 20-byte records (N >= 1).
+  Any invalid record rejects the whole notification (ValueError), so a corrupt packet never yields a partial batch."""
+  if len(packet) == 16:
+    return [decode_notification(packet)]
+  if not packet or len(packet) % RECORD_SIZE:
+    raise ValueError("Expected a 16-byte record or a multiple of 20-byte CH CAN records")
+  return [decode_notification(packet[i:i + RECORD_SIZE]) for i in range(0, len(packet), RECORD_SIZE)]
 
 
 class ReceiveClock:
@@ -90,24 +101,25 @@ def relay(packets, publish, clock: ReceiveClock | None = None) -> None:
   clock = ReceiveClock() if clock is None else clock
   for packet in packets:
     try:
-      frame = decode_notification(packet)
+      frames = decode_notifications(packet)
     except ValueError:
       continue  # one corrupt BLE notification must not end the stream
-    if frame["record_type"] == TX_DIAGNOSTIC:
-      continue
-    if frame["record_type"] in (BOOT, BUS_OFF):
-      clock.reset()
-      publish(None, 0)
-      continue
-    try:
-      received_ns = clock.stamp(frame["source_ms"], boottime_ns())
-    except ValueError:
-      # A regressed record may be delayed data. Re-anchor on the next record, not this one.
-      clock.reset()
-      publish(None, 0)
-      continue
-    if frame["flags"] == 0 and frame["id"] in CH_ADDRESSES:
-      publish(frame, received_ns)
+    for frame in frames:  # coalesced records in source order
+      if frame["record_type"] == TX_DIAGNOSTIC:
+        continue
+      if frame["record_type"] in (BOOT, BUS_OFF):
+        clock.reset()
+        publish(None, 0)
+        continue
+      try:
+        received_ns = clock.stamp(frame["source_ms"], boottime_ns())
+      except ValueError:
+        # A regressed record may be delayed data. Re-anchor on the next record, not this one.
+        clock.reset()
+        publish(None, 0)
+        continue
+      if frame["flags"] == 0 and frame["id"] in CH_ADDRESSES:
+        publish(frame, received_ns)
 
 
 def main():

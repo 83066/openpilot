@@ -6,7 +6,7 @@ from openpilot.cereal import messaging
 
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import intent_frame, lane_frame, auto_frame
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import intent_frame, lane_frame, auto_frame, das_status_frame
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, controller, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import TeslaChTurnSignals
 
@@ -328,7 +328,7 @@ class TestTurnSignalPriority(TestCase):
     for name, obstruct in (
       ("0x247 BLOCKED_LEFT", lambda now: setattr(self.adapter.lane_gate, "lane_status", 29) or setattr(self.adapter.lane_gate, "lane_status_ns", now)),
       ("leftBlindspot", lambda _now: setattr(self.cs, "leftBlindspot", True)),
-      ("0x399 raw left warning", lambda now: self.adapter.observe_can([(now, [auto_frame(8, blindspot=(1, 0))])])),
+      ("0x39B native left warning", lambda now: self.adapter.observe_can([(now, [das_status_frame(1, 0)])])),
     ):
       with self.subTest(name=name):
         self.setUp()
@@ -341,10 +341,10 @@ class TestTurnSignalPriority(TestCase):
         self.assertEqual(self.send(now), [])
         self.assertEqual((self.arbiter.nav_turn, self.arbiter.nav_owned, self.arbiter.nav_owned_dir), (0, False, 0))
 
-    # Raw 0x399 warning also blocks starting the nav turn even when cs.leftBlindspot is False.
+    # Native 0x39B warning also blocks starting the nav turn even when cs.leftBlindspot is False.
     self.setUp()
     self.nav_turn_left(BASE, BASE / 1e9)
-    self.adapter.observe_can([(BASE, [auto_frame(8, blindspot=(2, 0))])])
+    self.adapter.observe_can([(BASE, [das_status_frame(2, 0)])])
     self.assertEqual(self.send(), [])
     self.assertFalse(self.arbiter.nav_owned)
 

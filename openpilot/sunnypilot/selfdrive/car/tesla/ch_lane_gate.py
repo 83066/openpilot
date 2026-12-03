@@ -2,6 +2,8 @@
 
 The frames come from the stock Chassis bus through an ESP32 over BLE (ch_can_bled); only 8-byte frames are CH frames.
 0x5D9 mux 4 can optionally veto a lane-change start. The other diagnostic fields are read-only.
+Rear blind spots come only from native Panda bus 2 0x39B DAS_status (card_adapter decodes it); 0x399's blind-spot bits
+are never read, 0x399 only supplies DAS_autoLaneChangeState.
 
 carStateSP carries the raw inputs (teslaLaneGate) plus boolean verdicts at 100 Hz. Reason text is never built there:
 describe_lane_gate() derives it on demand from the same reason codes that decide the verdicts.
@@ -29,7 +31,9 @@ GPS_FRESH_NS = 1_500_000_000
 ROAD_CONTEXT_FRESH_NS = 1_500_000_000  # 0x238 UI_driverAssistMapData repeats at 2 Hz; survive 2 missed frames
 NEAR_SIDE_TARGET_NS = 1_500_000_000
 NEAR_SIDE_MIN_M, NEAR_SIDE_MAX_M = 1, 8
-BLINDSPOT_CLEAR, BLINDSPOT_SNA = 0, 3  # 0x399 DAS_blindSpotRear{Left,Right}: 1/2 = warning levels
+BLINDSPOT_CLEAR, BLINDSPOT_SNA = 0, 3  # 0x39B DAS_blindSpotRear{Left,Right}: 1/2 = warning levels
+DAS_STATUS_ADDRESS, DAS_STATUS_BUS = 0x39B, 2  # native Panda bus 2 (autopilot party); never relayed over BLE
+DAS_STATUS_FRESH_NS = 1_000_000_000
 
 CHECK_BITS = {"TeslaLanePermissionCheck": 1, "TeslaLaneRequestCheck": 2, "TeslaLaneSideCheck": 4,
               "TeslaLaneFrontCheck": 8, "TeslaLaneTtcCheck": 16, "TeslaLaneNearSideCheck": 32}
@@ -82,7 +86,7 @@ NO_LANE_AVAILABILITY, NO_LANE_AUTO = (3, 8, 9), (1, 6, 7)
 OVERTAKE_AUTO_SOLID = {"Left": (21, 26), "Right": (21, 27)}
 FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data received",
                  "nav": "Navigation lane change: 0x247 has not confirmed availability",
-                 "blindspot": "0x399 rear blind spot warning"}
+                 "blindspot": "0x39B rear blind spot warning"}
 # 0x239 geometry that may stand in for 0x247 NO_LANES (3) / 0x399 NO_LANES (1) on ordinary urban roads.
 GEOMETRY_LINE_USABLE = (1, 2)  # DAS_{left,right}LineUsage AVAILABLE / FUSED
 GEOMETRY_MIN_VIEW_M = 15
@@ -136,7 +140,7 @@ def _permission_relaxed(gate, side: str, code, lane_newer: bool | None = None) -
 
 def _side_codes(gate, side: str, blindspot_warn: bool | None = None, lane_newer: bool | None = None) -> tuple[list, list]:
   """(blocking, ignored) reason codes in display order. Codes are tuples, so 100 Hz callers build no text.
-  blindspot_warn: raw fresh 0x399 rear blind-spot warning; None reads gate.blindSpotWarn{side} (absent on capnp)."""
+  blindspot_warn: raw fresh native 0x39B rear blind-spot warning; None reads gate.blindSpotWarn{side} (absent on capnp)."""
   available, requests, obstacles, explicit_blocks = SIDES[side]
   mask = gate.disabledChecksMask
   check_permission = not (mask & CHECK_BITS["TeslaLanePermissionCheck"])
@@ -216,7 +220,8 @@ def lane_change_block_category(gate, side: str) -> str | None:
 
 
 def overtake_side_blocks(gate, side: str, *, blindspot: bool = False) -> tuple[str, ...]:
-  """Hard overtake vetoes for 'Left'/'Right', independent of TeslaLanePermissionCheck and stalk readiness."""
+  """Hard overtake vetoes for 'Left'/'Right', independent of TeslaLanePermissionCheck and stalk readiness.
+  Blind-spot freshness is native 0x39B's (gate.blindSpotFresh), never 0x399's."""
   blocks = []
   lane_fresh, auto_fresh = gate.laneStatusFresh, gate.autoLaneStatusFresh
   if ((lane_fresh and gate.laneStatus == 3 and not _permission_relaxed(gate, side, ("availability", 3))) or
@@ -225,11 +230,12 @@ def overtake_side_blocks(gate, side: str, *, blindspot: bool = False) -> tuple[s
   if (lane_fresh and (gate.laneStatus in SOLID_LINE_AVAILABILITY or gate.requestStatus == REQUEST_LINE_TYPE_BLOCKS[side]) or
       auto_fresh and gate.autoLaneStatus in OVERTAKE_AUTO_SOLID[side]):
     blocks.append("solid_line")
-  if not auto_fresh:
+  blindspot_fresh = getattr(gate, "blindSpotFresh", False)
+  if not blindspot_fresh:
     blocks.append("blindspot_stale")
   if blindspot or getattr(gate, f"blindSpotWarn{side}", False):
     blocks.append("blindspot_occupied")
-  elif auto_fresh and not getattr(gate, f"blindSpotClear{side}"):
+  elif blindspot_fresh and not getattr(gate, f"blindSpotClear{side}"):
     blocks.append("blindspot_unconfirmed")
   return tuple(blocks)
 
@@ -273,7 +279,7 @@ def ch_side_open(cs_sp, side: str) -> bool:
 
 
 def blindspot_clear(raw: int | None, cs_level: int | None) -> bool:
-  """Affirmative clear: a fresh raw 0x399 reading of 0 and no warning from CarState's level. CarState's level cannot
+  """Affirmative clear: a fresh raw native 0x39B reading of 0 and no warning from CarState's level. CarState's level cannot
   confirm a clear, since opendbc folds raw 3 (SNA) into 0, so it only vetoes."""
   return raw == BLINDSPOT_CLEAR and cs_level not in (1, 2)
 
@@ -290,7 +296,8 @@ class TeslaChLaneGate:
     self.auto_lane_status = 0
     self.auto_lane_status_ns = 0
     self.auto_lane_counter: int | None = None  # 0x399 data[6] >> 4 rolling counter of the last accepted frame
-    self.auto_lane_value = 0  # last accepted raw 0x399
+    self.blindspot_raw = (BLINDSPOT_SNA, BLINDSPOT_SNA)  # last native bus 2 0x39B DAS_blindSpotRear{Left,Right}
+    self.blindspot_ns = 0
     self.gps_position_seq = 0  # accepted 0x309 frames; never reset, so a consumer always sees a new frame as a change
     self.diagnostics = {}  # address or (0x5D9, mux) -> (value, logMonoTime)
     self.near_side_target_ns = {}
@@ -343,7 +350,6 @@ class TeslaChLaneGate:
         self.auto_lane_status = (value >> 46) & 0x1F
         self.auto_lane_status_ns = now_ns
         self.auto_lane_counter = counter
-        self.auto_lane_value = value
     key = (address, value & 0xF) if address == CAR_LOG_ADDRESS else address
     previous, previous_ns = self.diagnostics.get(key, (0, 0))
     if key == (CAR_LOG_ADDRESS, 4) and previous_ns < now_ns and _fresh(previous_ns, now_ns, NEAR_SIDE_TARGET_NS):
@@ -355,6 +361,17 @@ class TeslaChLaneGate:
       self.diagnostics[key] = (value, now_ns)
       if key == GPS_POSITION_ADDRESS:
         self.gps_position_seq += 1  # every frame, even a stationary repeat with identical coordinates
+
+  def observe_das_status(self, left_raw: int, right_raw: int, now_ns: int) -> None:
+    """A checksum-valid native bus 2 0x39B; never renewed or replaced by an older frame. Kept across CH resets."""
+    if now_ns >= self.blindspot_ns:
+      self.blindspot_raw, self.blindspot_ns = (left_raw & 3, right_raw & 3), now_ns
+
+  def _blindspot_raw(self, side: str, now_ns: int) -> int | None:
+    """Fresh raw native 0x39B level for 'Left'/'Right' (0 clear, 1/2 warning, 3 SNA); None when stale."""
+    if not _fresh(self.blindspot_ns, now_ns, DAS_STATUS_FRESH_NS):
+      return None
+    return self.blindspot_raw[0 if side == "Left" else 1]
 
   def _near_side_target(self, side: str, now_ns: int) -> bool:
     return _fresh(self.near_side_target_ns.get(side, 0), now_ns, NEAR_SIDE_TARGET_NS)
@@ -375,9 +392,14 @@ class TeslaChLaneGate:
   def _auto_lane_fresh(self, now_ns: int) -> bool:
     return _fresh(self.auto_lane_status_ns, now_ns, AUTO_LANE_FRESH_NS)
 
-  def _raw_blindspot_warn(self, side: str, auto_fresh: bool) -> bool:
-    """Fresh raw 0x399 DAS_blindSpotRear{Left,Right} at a warning level (1/2); 0 clear and 3 SNA do not warn."""
-    return auto_fresh and ((self.auto_lane_value >> (4 if side == "Left" else 6)) & 3) in (1, 2)
+  def _raw_blindspot_warn(self, side: str, now_ns: int) -> bool:
+    """Fresh native 0x39B DAS_blindSpotRear{Left,Right} at a warning level (1/2); 0 clear and 3 SNA do not warn."""
+    return self._blindspot_raw(side, now_ns) in (1, 2)
+
+  def _blindspot_level(self, side: str, now_ns: int) -> int:
+    """carStateSP blindSpotLevel{Left,Right}: the fresh native warning level, 0 when clear, SNA or stale."""
+    raw = self._blindspot_raw(side, now_ns)
+    return raw if raw in (1, 2) else 0
 
   def _gate_ns(self, now_ns: int) -> SimpleNamespace:
     """The teslaLaneGate fields _side_codes / _turn_blocked read, built without a carStateSP message."""
@@ -393,8 +415,8 @@ class TeslaChLaneGate:
       navOwned=False,
       nearSideTargetLeft=self._near_side_target("Left", now_ns),
       nearSideTargetRight=self._near_side_target("Right", now_ns),
-      blindSpotWarnLeft=self._raw_blindspot_warn("Left", auto_fresh),
-      blindSpotWarnRight=self._raw_blindspot_warn("Right", auto_fresh),
+      blindSpotWarnLeft=self._raw_blindspot_warn("Left", now_ns),
+      blindSpotWarnRight=self._raw_blindspot_warn("Right", now_ns),
       laneNewerThanAuto=self.lane_status_ns >= self.auto_lane_status_ns,
       chEnabled=self.enabled, leftLaneExists=False, rightLaneExists=False, virtualLaneWidth=0.0, virtualLaneViewRange=0,
       virtualLaneC0=0.0, leftLineUsage=0, rightLineUsage=0, leftFork=0, rightFork=0,
@@ -410,15 +432,15 @@ class TeslaChLaneGate:
   def turn_available(self, direction: int, now_ns: int) -> bool:
     """Junction-turn gate (-1 left, 1 right): only a fresh physical obstruction blocks, as laneTurn*Blocked does.
     NO_LANES, one-side-only, lane-marking type and slow-target states restrict lane changes, not turns."""
-    return not self._turn_blocked("Left" if direction == LEFT else "Right", self._gate_ns(now_ns), 0, False)
+    return not self._turn_blocked("Left" if direction == LEFT else "Right", self._gate_ns(now_ns), now_ns, 0, False)
 
-  def _turn_blocked(self, side: str, gate, sm_now_ns: int, nav_turn_signal: bool) -> bool:
+  def _turn_blocked(self, side: str, gate, now_ns: int, sm_now_ns: int, nav_turn_signal: bool) -> bool:
     # Junction turns use physical obstruction states, not lane-change speed/line/AP requirements.
     # Slow-target 0x247 requests (20/21) are not physical obstructions; 0x247 side obstacles are.
     _, requests, obstacles, turn_states = SIDES[side]
     mask = gate.disabledChecksMask
     side_request = (self.request_status in requests and REQUEST_CHECKS[self.request_status] == "TeslaLaneSideCheck")
-    blocked = (self._raw_blindspot_warn(side, gate.autoLaneStatusFresh) or
+    blocked = (self._raw_blindspot_warn(side, now_ns) or
                (gate.laneStatusFresh and self.lane_status in turn_states and not mask & CHECK_BITS["TeslaLanePermissionCheck"]) or
                (gate.laneStatusFresh and side_request and not mask & CHECK_BITS["TeslaLaneSideCheck"]) or
                (gate.autoLaneStatusFresh and self.auto_lane_status in obstacles and
@@ -449,25 +471,28 @@ class TeslaChLaneGate:
     gate.nearSideTargetLeft = self._near_side_target("Left", now_ns)
     gate.nearSideTargetRight = self._near_side_target("Right", now_ns)
     lane_newer = self.lane_status_ns >= self.auto_lane_status_ns
-    left, _ = _side_codes(gate, "Left", self._raw_blindspot_warn("Left", gate.autoLaneStatusFresh), lane_newer)
-    right, _ = _side_codes(gate, "Right", self._raw_blindspot_warn("Right", gate.autoLaneStatusFresh), lane_newer)
-    raw = self.auto_lane_value if gate.autoLaneStatusFresh else None
-    gate.blindSpotClearLeft = raw is not None and ((raw >> 4) & 3) == BLINDSPOT_CLEAR
-    gate.blindSpotClearRight = raw is not None and ((raw >> 6) & 3) == BLINDSPOT_CLEAR
+    left, _ = _side_codes(gate, "Left", self._raw_blindspot_warn("Left", now_ns), lane_newer)
+    right, _ = _side_codes(gate, "Right", self._raw_blindspot_warn("Right", now_ns), lane_newer)
+    gate.blindSpotClearLeft = self._blindspot_raw("Left", now_ns) == BLINDSPOT_CLEAR
+    gate.blindSpotClearRight = self._blindspot_raw("Right", now_ns) == BLINDSPOT_CLEAR
+    gate.blindSpotLevelLeft = self._blindspot_level("Left", now_ns)
+    gate.blindSpotLevelRight = self._blindspot_level("Right", now_ns)
     state_sp.laneChangeLeftAllowed = not left
     state_sp.laneChangeRightAllowed = not right
     state_sp.laneChangeLeftObstacle = any(_physical_obstacle(code, "Left") for code in left)
     state_sp.laneChangeRightObstacle = any(_physical_obstacle(code, "Right") for code in right)
     nav_turn_signal = nav_owned and nav_turn_signal_pulse
-    state_sp.laneTurnLeftBlocked = self._turn_blocked("Left", gate, sm_now_ns, nav_turn_signal)
-    state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, sm_now_ns, nav_turn_signal)
+    state_sp.laneTurnLeftBlocked = self._turn_blocked("Left", gate, now_ns, sm_now_ns, nav_turn_signal)
+    state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, now_ns, sm_now_ns, nav_turn_signal)
 
   def snapshot(self, now_ns: int, cs_blindspot_levels: tuple = (None, None)) -> SimpleNamespace:
     """The decoded teslaLaneGate fields auto-overtake reads, built on the card thread without a carStateSP message.
-    cs_blindspot_levels: CarState tesla_blindspot_{left,right}_level, None when the CarState has none."""
+    cs_blindspot_levels: CarState tesla_blindspot_{left,right}_level (opendbc's decode of the same bus 2 0x39B), None
+    when the CarState has none."""
     auto_fresh = self._auto_lane_fresh(now_ns)
-    raw_left = (self.auto_lane_value >> 4) & 3 if auto_fresh else None
-    raw_right = (self.auto_lane_value >> 6) & 3 if auto_fresh else None
+    raw_left, raw_right = self._blindspot_raw("Left", now_ns), self._blindspot_raw("Right", now_ns)
+    level_left = max(raw_left if raw_left in (1, 2) else 0, cs_blindspot_levels[0] if cs_blindspot_levels[0] in (1, 2) else 0)
+    level_right = max(raw_right if raw_right in (1, 2) else 0, cs_blindspot_levels[1] if cs_blindspot_levels[1] in (1, 2) else 0)
     road, fresh = self._diagnostic(0x238, now_ns, ROAD_CONTEXT_FRESH_NS)
     matched = fresh and bool(road & (1 << 28)) and 1 <= ((road >> 3) & 7) <= 6
     ordinary_road = not (road & (1 << 37)) if matched else None
@@ -479,8 +504,9 @@ class TeslaChLaneGate:
                            carLogMux4Ns=car_log_mux4_ns,
                            blindSpotClearLeft=blindspot_clear(raw_left, cs_blindspot_levels[0]),
                            blindSpotClearRight=blindspot_clear(raw_right, cs_blindspot_levels[1]),
-                           blindSpotWarnLeft=(raw_left in (1, 2) or cs_blindspot_levels[0] in (1, 2)),
-                           blindSpotWarnRight=(raw_right in (1, 2) or cs_blindspot_levels[1] in (1, 2)),
+                           blindSpotWarnLeft=level_left > 0, blindSpotWarnRight=level_right > 0,
+                           blindSpotLevelLeft=level_left, blindSpotLevelRight=level_right,
+                           blindSpotFresh=_fresh(self.blindspot_ns, now_ns, DAS_STATUS_FRESH_NS),
                            laneNewerThanAuto=self.lane_status_ns >= self.auto_lane_status_ns,
                            nearSideCheckEnabled=bool(self.checks["TeslaLaneNearSideCheck"]))
     self._publish_diagnostics(gate, now_ns)

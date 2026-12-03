@@ -111,7 +111,8 @@ class TestLanePermission(OpenpilotTestCase):
       assert args == ('cs', True, .5, False, True, *allowed), brand
       assert kwargs == {'lane_change_speed_min': speed, 'left_obstacle': obstacles[0], 'right_obstacle': obstacles[1],
                         'left_turn_blocked': turn_blocked[0], 'right_turn_blocked': turn_blocked[1],
-                        'still_in_origin_lane': None, 'suppress_lane_turn': False}, (brand, fresh)
+                        'still_in_origin_lane': None, 'suppress_lane_turn': False,
+                        'left_blindspot_critical': False, 'right_blindspot_critical': False}, (brand, fresh)
 
     # Fresh CH affirmatively confirming left lane suppresses a false-positive model road-edge block on that side only;
     # solid line, AP inactive, missing adjacent lane, or CH block keeps RELC active.
@@ -141,6 +142,61 @@ class TestLanePermission(OpenpilotTestCase):
       dh2 = Mock()
       update_desire_helper(dh2, sm2, 'tesla', .5, True, False)
       assert dh2.update.call_args.args[3] is True
+
+  def test_critical_blindspot_wiring_from_native_level(self):
+    from openpilot.selfdrive.controls.lib.desire_helper import update_desire_helper
+
+    class SM(dict):
+      fresh = True
+      def all_checks(self, _):
+        return self.fresh
+
+    state = messaging.new_message('carStateSP').carStateSP
+    state.laneChangeLeftAllowed = state.laneChangeRightAllowed = True
+    sm = SM(carStateSP=state, carState='cs', carControl=SimpleNamespace(latActive=True))
+    for level_left, level_right, fresh, brand, expected in ((2, 1, True, 'tesla', (True, False)), (1, 2, True, 'tesla', (False, True)),
+                                                            (2, 2, False, 'tesla', (False, False)), (2, 2, True, 'toyota', (False, False))):
+      state.teslaLaneGate.blindSpotLevelLeft, state.teslaLaneGate.blindSpotLevelRight = level_left, level_right
+      sm.fresh = fresh
+      dh = Mock()
+      update_desire_helper(dh, sm, brand, .5, False, False)
+      kwargs = dh.update.call_args.kwargs
+      assert (kwargs['left_blindspot_critical'], kwargs['right_blindspot_critical']) == expected, (level_left, level_right, fresh, brand)
+
+  def test_level2_blindspot_aborts_unconditionally_and_latches_until_blinker_off(self):
+    for left in (True, False):
+      for recheck in (True, False):
+        dh = DesireHelper()
+        dh.alc.update_params = lambda: None
+        dh.alc.lane_change_set_timer = AutoLaneChangeMode.HALF_SECOND
+        dh.alc.lane_change_recheck = recheck
+        dh.lane_turn_controller.update_params = lambda: None
+        dh.lane_turn_controller.enabled = False
+        cs = SimpleNamespace(vEgo=15., leftBlinker=left, rightBlinker=not left, leftBlindspot=False, rightBlindspot=False,
+                             brakePressed=False, steeringPressed=False, steeringTorque=0.)
+        critical = {'left_blindspot_critical': left, 'right_blindspot_critical': not left}
+        clear = {'left_blindspot_critical': False, 'right_blindspot_critical': False}
+        for _ in range(60):  # 3 s: well past every recheck point of no return
+          dh.update(cs, True, 1., lane_change_speed_min=0., **clear)
+        assert dh.lane_change_state == LaneChangeState.laneChangeStarting and dh.lane_change_timer > dh.recheck_time_max
+        assert dh.desire != 0
+        # The other side's level 2 is irrelevant.
+        dh.update(cs, True, 1., lane_change_speed_min=0., left_blindspot_critical=not left, right_blindspot_critical=left)
+        assert dh.lane_change_state == LaneChangeState.laneChangeStarting
+        dh.update(cs, True, 1., lane_change_speed_min=0., **critical)
+        assert (dh.lane_change_state, dh.lane_change_direction, dh.desire) == (LaneChangeState.off, 0, 0), (left, recheck)
+        # Latched while the blinker stays on, even once level 2 clears: never a second cut-in.
+        for _ in range(40):
+          dh.update(cs, True, 1., lane_change_speed_min=0., **clear)
+          assert dh.lane_change_state == LaneChangeState.off and dh.desire == 0
+        dh.update(cs, False, 1., lane_change_speed_min=0., **clear)  # a lateral blip resets prev_one_blinker ...
+        dh.update(cs, True, 1., lane_change_speed_min=0., **clear)
+        assert dh.lane_change_state == LaneChangeState.off  # ... but the latch holds until the blinker goes off
+        cs.leftBlinker = cs.rightBlinker = False
+        dh.update(cs, True, 1., lane_change_speed_min=0., **clear)
+        cs.leftBlinker, cs.rightBlinker = left, not left
+        dh.update(cs, True, 1., lane_change_speed_min=0., **clear)
+        assert dh.lane_change_state == LaneChangeState.preLaneChange  # a fresh blinker starts a new request
 
   def test_old_party_status_is_not_a_blocker(self):
     adapter = TeslaCardAdapter('tesla', SimpleNamespace(CS=None), {})

@@ -5,7 +5,7 @@ overtaking a lead that is pulling away or whose vxRel is invalid; the wrong side
 solid line, a missing lane or a selected fork; ignoring an occupied target lane, a blind spot or a CH block; running next to
 a navigation or 0x24A request; a repeat inside the 15 s cooldown; an unbounded or unabortable pulse; starting inside the
 shared 3 s stalk gap; running without CH turn signals; overtaking without affirmative fresh perception (NaN inputs, a stale or
-invalid modelV2, a raw 0x399 blind spot that is SNA rather than clear, an unusable 0x239 line, 0x247 and 0x399 both stale);
+invalid modelV2, a native 0x39B blind spot that is SNA rather than clear, an unusable 0x239 line, 0x247 and 0x399 both stale);
 a pulse that keeps sending after a manual stalk move, the feature being switched off, a new blind spot or a new CH block.
 """
 import math
@@ -13,14 +13,15 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from openpilot.cereal import messaging
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import TeslaChLaneGate, overtake_side_blocks
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import CH, auto_frame, intent_frame, lane_frame, make_adapter
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import overtake_side_blocks
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import CH, auto_frame, das_status_frame, intent_frame, lane_frame, make_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import PULSE_NS, create_stalk_frame
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
 from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import _zones
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (
-  INVALIDATE_GRACE_NS, OVERTAKE_CONFIRM_MAX_NS, OVERTAKE_CONFIRM_MIN_NS, OVERTAKE_CONFIRM_NS, OVERTAKE_COOLDOWN_NS,
+  BLINDSPOT_CLEAR_HOLD_NS, INVALIDATE_GRACE_NS, NEAR_SIDE_VANISH_HOLD_NS, OVERTAKE_CONFIRM_MAX_NS, OVERTAKE_CONFIRM_MIN_NS,
+  OVERTAKE_CONFIRM_NS, OVERTAKE_COOLDOWN_NS,
   OvertakeReason as R, OvertakeState as S, TeslaAutoOvertake, confirm_duration_ns, lead_speed_margin, min_view_range)
 
 STEP = 50 * MS
@@ -47,7 +48,7 @@ def good_gate(**kw):
               "lanesFresh": True, "virtualLaneViewRange": 60, "leftLaneExists": True, "rightLaneExists": True, "leftFork": 0, "rightFork": 0,
               "leftLaneTargetDx": 0.0, "rightLaneTargetDx": 0.0, "laneStatusFresh": True, "laneStatus": 10, "requestStatus": 0,
               "autoLaneStatusFresh": True, "autoLaneStatus": 0, "leftLineUsage": 2, "rightLineUsage": 2,
-              "blindSpotClearLeft": True, "blindSpotClearRight": True}
+              "blindSpotFresh": True, "blindSpotClearLeft": True, "blindSpotClearRight": True}
   return SimpleNamespace(**{**gate, **kw})
 
 
@@ -373,7 +374,8 @@ class TestOvertakeStateMachine(TestCase):
       ({"autoLaneStatus": 21}, "Left", ("solid_line",)),
       ({"autoLaneStatus": 26}, "Right", ()),
       ({"autoLaneStatus": 27}, "Right", ("solid_line",)),
-      ({"autoLaneStatusFresh": False}, "Left", ("blindspot_stale",)),
+      ({"blindSpotFresh": False}, "Left", ("blindspot_stale",)),  # native 0x39B stale
+      ({"autoLaneStatusFresh": False}, "Left", ()),  # 0x399 says nothing about blind spots
       ({"blindSpotClearRight": False, "blindSpotWarnRight": True}, "Right", ("blindspot_occupied",)),
       ({"blindSpotClearLeft": False}, "Left", ("blindspot_unconfirmed",)),
     ):
@@ -405,26 +407,91 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual(self.run_for(3.1, gate=good_gate(laneStatusFresh=False, autoLaneStatusFresh=True))[0][1], LEFT)  # 0x399 alone
 
 
+  def step_gates(self, seconds, gate_at, cs_at=None, start=BASE):
+    """Evaluate every 50 ms with gate_at(t) / cs_at(t); returns [(t, direction)] and the (state, reason) per step."""
+    fired, trace, sm = [], {}, model_sm()
+    for t in range(start, start + int(seconds * 1e9) + 1, STEP):
+      sm.logMonoTime['modelV2'] = t
+      direction = self.ot.update(cs_at(t) if cs_at else car_state(), CC, gate_at(t), sm, t, lambda d, now: True, 0, False)
+      trace[t] = (self.ot.state, self.ot.reason)
+      if direction:
+        fired.append((t, direction))
+    return fired, trace
+
+  @staticmethod
+  def side_sequence(side, samples):
+    """gate_at(t) for a one-passing-lane road whose 0x5D9 mux 4 side target follows samples [(frame_t, dx)]."""
+    def gate_at(t):
+      frame_t, dx = max((s for s in samples if s[0] <= t), key=lambda s: s[0])
+      left = side == "Left"
+      return good_gate(leftLaneExists=left, rightLaneExists=not left, carLogMux4Ns=frame_t,
+                       **{"leftLaneTargetDx" if left else "rightLaneTargetDx": dx})
+    return gate_at
+
+  def test_near_side_target_vanishing_into_blind_spot_holds_3_5_s(self):
+    # Field 0000002a segment 7: 0x5D9 mux 4 right reports 0.625 m, 0.53 s later the car slides into the blind-spot
+    # transition zone and mux 4 reports 0 (then a far car at 52.75 m). The overtake fired 0.6 s after the 0 and 0x39B only
+    # reported the right blind spot 1.14 s after that. The side stays latched 3.5 s from the vanish (0.55 s: 50 ms grid).
+    vanish = BASE + 550 * MS
+    gate_at = self.side_sequence("Right", [(BASE, 0.625), (vanish, 0.0), (BASE + 1_530 * MS, 52.75)])
+    fired, trace = self.step_gates(6.0, gate_at)
+    self.assertTrue(fired, "the hold must expire")
+    self.assertEqual(fired[0][1], RIGHT)
+    self.assertGreaterEqual(fired[0][0], vanish + NEAR_SIDE_VANISH_HOLD_NS)
+    for t in (vanish, vanish + 600 * MS, vanish + 1_150 * MS, vanish + 3_450 * MS):
+      self.assertEqual(trace[t], (S.BLOCKED, R.TARGET_LANE_OCCUPIED), (t - BASE) / 1e6)
+    # A jump of more than 15 m away from a near (<= 12 m) target also latches, here on the left.
+    self.setUp()
+    jump = BASE + 1_000 * MS
+    fired, trace = self.step_gates(6.0, self.side_sequence("Left", [(BASE, 8.0), (jump, 31.0)]), start=BASE)
+    self.assertTrue(fired and fired[0][1] == LEFT and fired[0][0] >= jump + NEAR_SIDE_VANISH_HOLD_NS, fired)
+    self.assertEqual(trace[jump + 3_000 * MS], (S.BLOCKED, R.TARGET_LANE_OCCUPIED))
+    # A side target farther than 12 m is no near-side target: once it is gone, the normal dwell applies.
+    self.setUp()
+    fired, _ = self.step_gates(2.0, self.side_sequence("Right", [(BASE, 13.0), (vanish, 0.0)]))
+    self.assertTrue(fired and fired[0][0] < vanish + 1_000 * MS, fired)
+
+  def test_blind_spot_clear_hysteresis_1_5_s(self):
+    cleared = BASE + 1_000 * MS
+    for name, cs_at, gate_at in (
+      ("carState", lambda t: car_state(rightBlindspot=t < cleared), lambda t: good_gate(leftLaneExists=False)),
+      ("gate warning", None, lambda t: good_gate(leftLaneExists=False, blindSpotWarnRight=t < cleared,
+                                                    blindSpotClearRight=t >= cleared)),
+    ):
+      with self.subTest(source=name):
+        self.setUp()
+        fired, trace = self.step_gates(4.0, gate_at, cs_at)
+        self.assertTrue(fired and fired[0][1] == RIGHT, fired)
+        self.assertGreaterEqual(fired[0][0], cleared - STEP + BLINDSPOT_CLEAR_HOLD_NS)
+        self.assertEqual(trace[cleared + 1_400 * MS], (S.BLOCKED, R.LANE_BLOCKED))
+    # The hold is per side: a left blind spot never delays a right overtake.
+    self.setUp()
+    fired, _ = self.step_gates(1.0, lambda t: good_gate(), lambda t: car_state(leftBlindspot=t < BASE + 200 * MS))
+    self.assertEqual(fired[0], (BASE + OVERTAKE_CONFIRM_MIN_NS, RIGHT))
+
+
 class TestRawBlindSpotClear(TestCase):
-  """TeslaChLaneGate.snapshot(): only a fresh raw 0x399 0 is clear; SNA (3), a warning, a CarState warning or a stale frame is not."""
+  """TeslaChLaneGate.snapshot(): only a fresh native bus 2 0x39B 0 is clear; SNA (3), a warning, a CarState warning, a stale
+  frame or any BLE 0x399 blind-spot bits are not."""
 
   def snapshot(self, *frames, now=BASE, cs_levels=(None, None)):
-    gate = TeslaChLaneGate(None)
-    gate.enabled = True
+    adapter = make_adapter()
     for t, frame in frames:
-      gate.observe_status(frame[0], frame[1], t)
-    snap = gate.snapshot(now, cs_levels)
+      adapter.observe_can([(t, [frame])])
+    snap = adapter.lane_gate.snapshot(now, cs_levels)
     return snap.blindSpotClearLeft, snap.blindSpotClearRight
 
   def test_raw_levels(self):
-    self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(0, 0)))), (True, True))
-    self.assertEqual(self.snapshot((BASE, auto_frame(8))), (False, False))  # noise: raw 3 SNA on both sides
-    self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(3, 0)))), (False, True))  # opendbc would read SNA as False
-    self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(1, 2)))), (False, False))
-    self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(0, 0))), cs_levels=(2, 0)), (False, True))
-    self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(0, 0))), cs_levels=(0, 0)), (True, True))
+    self.assertEqual(self.snapshot((BASE, das_status_frame(0, 0))), (True, True))
+    self.assertEqual(self.snapshot((BASE, das_status_frame(3, 3))), (False, False))  # SNA on both sides
+    self.assertEqual(self.snapshot((BASE, das_status_frame(3, 0))), (False, True))  # opendbc would read SNA as False
+    self.assertEqual(self.snapshot((BASE, das_status_frame(1, 2))), (False, False))
+    self.assertEqual(self.snapshot((BASE, das_status_frame(0, 0)), cs_levels=(2, 0)), (False, True))
+    self.assertEqual(self.snapshot((BASE, das_status_frame(0, 0)), cs_levels=(0, 0)), (True, True))
     self.assertEqual(self.snapshot(cs_levels=(0, 0)), (False, False))  # CarState 0 alone may be SNA: never clear
-    self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(0, 0))), now=BASE + 1_001 * MS), (False, False))  # stale
+    self.assertEqual(self.snapshot((BASE, das_status_frame(0, 0)), now=BASE + 1_001 * MS), (False, False))  # stale
+    self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(0, 0)))), (False, False))  # BLE 0x399 bits never clear
+    self.assertEqual(self.snapshot((BASE, auto_frame(8, blindspot=(2, 2))), (BASE, das_status_frame(0, 0))), (True, True))
 
 
 class TestOvertakePulse(TestCase):
@@ -437,15 +504,16 @@ class TestOvertakePulse(TestCase):
     self.cs = car_state()
     self.counter = 0
 
-  def tick(self, t, *extra, mux4=True, blindspot=(0, 0), auto=True):
-    """blindspot: raw 0x399 (left, right) levels; None leaves the noise bits, raw 3 (SNA)."""
+  def tick(self, t, *extra, mux4=True, blindspot=(0, 0), auto=True, status=None):
+    """blindspot: native bus 2 0x39B (left, right) raw levels; None sends no 0x39B. 0x399 keeps its noise blind-spot bits
+    (raw 3 SNA), which must never matter. status: the 0x311 payload (default: both lamps off)."""
     self.counter += 1
     self.adapter.turn_signals.sm.logMonoTime['modelDataV2SP'] = t  # modelDataV2SP and modelV2 stay fresh
     self.adapter.turn_signals.sm.logMonoTime['modelV2'] = t
     # Matched ordinary road, map class 2, Tesla additive checksum.
     frames = [(0x238, bytes.fromhex("100000100000005a"), CH), lanes_frame(), lane_frame(10),
-              *([auto_frame(8, blindspot=blindspot)] if auto else []),
-              (0x249, stock(self.counter & 15), 1), (0x311, warning(), 0), *extra]
+              *([auto_frame(8)] if auto else []), *([das_status_frame(*blindspot)] if blindspot is not None else []),
+              (0x249, stock(self.counter & 15), 1), (0x311, status or warning(), 0), *extra]
     if mux4:
       frames.append(mux4_frame(40.0, vx=-5.0))
     self.adapter.observe_can([(t, frames)])
@@ -509,26 +577,30 @@ class TestOvertakePulse(TestCase):
     self.assertEqual(self.drive(4.0, mux4=False), [])
 
   def test_no_raw_blind_spot_reading_never_pulses(self):
-    self.assertEqual(self.drive(4.0, blindspot=None), [])  # CarState reads raw SNA as no blind spot; overtake must not
-    self.assertEqual(self.adapter.turn_signals.auto_overtake.reason, R.LANE_BLOCKED)
+    for blindspot in (None, (3, 3)):
+      with self.subTest(blindspot=blindspot):
+        self.setUp()
+        self.assertEqual(self.drive(4.0, blindspot=blindspot), [])  # CarState reads raw SNA as no blind spot; overtake must not
+        self.assertEqual(self.adapter.turn_signals.auto_overtake.reason, R.LANE_BLOCKED)
 
-  def test_ble_gap_during_right_overtake_pulse(self):
+  def test_native_0x39b_gap_during_right_overtake_pulse(self):
+    # Native 0x39B arrives at only ~2 Hz: one sample keeps the blind-spot clear fresh for 1 s, then the pulse aborts.
     pulse_start = BASE + OVERTAKE_CONFIRM_NS
     first = pulse_start - 694 * MS
     right_only = lanes_frame(left=False)
     for next_sample in (True, False):
       with self.subTest(next_sample=next_sample):
         self.setUp()
-        self.adapter.observe_can([(first, [auto_frame(8, counter=12, blindspot=(0, 0))])])
-        sends = [t for t in range(BASE, pulse_start + 1, STEP) if self.tick(t, right_only, auto=False)]
+        self.adapter.observe_can([(first, [das_status_frame(0, 0)])])
+        sends = [t for t in range(BASE, pulse_start + 1, STEP) if self.tick(t, right_only, blindspot=None)]
         self.assertEqual(sends, [pulse_start])
         self.assertEqual(self.adapter.turn_signals.auto_overtake.direction, RIGHT)
-        self.assertEqual(self.tick(pulse_start + 57 * MS, right_only, auto=False), [2])
+        self.assertEqual(self.tick(pulse_start + 57 * MS, right_only, blindspot=None), [2])
         if next_sample:
-          self.assertEqual(self.tick(first + 978 * MS, right_only, auto_frame(8, counter=14, blindspot=(0, 0)), auto=False), [2])
-          self.assertEqual(self.tick(first + 978 * MS + STEP, right_only, auto=False), [2])
+          self.assertEqual(self.tick(first + 978 * MS, right_only, das_status_frame(0, 0), blindspot=None), [2])
+          self.assertEqual(self.tick(first + 978 * MS + STEP, right_only, blindspot=None), [2])
         else:
-          self.assertEqual(self.tick(first + 1_001 * MS, right_only, auto=False), [])
+          self.assertEqual(self.tick(first + 1_001 * MS, right_only, blindspot=None), [])
           self.assertEqual(self.adapter.turn_signals.auto_overtake.reason, R.LANE_BLOCKED)
 
   def test_solid_line_aborts_pulse_even_with_permission_check_off(self):
@@ -583,7 +655,7 @@ class TestOvertakePulse(TestCase):
     self.setUp()
     t0 = self.start_pulse()
     self.assert_aborted(t0, lane_frame(29))  # fresh explicit 0x247 BLOCKED_LEFT
-    for name, bs in (("0x399 raw warning", (1, 0)), ("0x399 raw SNA", (3, 0))):
+    for name, bs in (("0x39B raw warning", (1, 0)), ("0x39B raw SNA", (3, 0))):
       with self.subTest(name=name):
         self.setUp()
         t0 = self.start_pulse()
@@ -707,3 +779,51 @@ class TestOvertakePulse(TestCase):
       # Callers that omit turn_available keep the old behavior: a non-obstacle ch_available block is not an abort.
       with self.subTest(direction=direction, caller="no turn_available"):
         self.assertEqual(self.finish_lane_change(direction, ch_available=lambda d, t: False), baseline)
+
+
+  def c3_lane_change(self, t0, state="laneChangeStarting", blindspot=(0, 0), until_ms=1_000, start_ms=400):
+    """After the left overtake pulse at t0 the car lights the left lamp and the model starts the lane change.
+    Returns {t: 0x249 turns} for ticks from t0 + start_ms to t0 + until_ms."""
+    meta = self.adapter.turn_signals.sm['modelV2'].meta
+    meta.laneChangeState, meta.laneChangeDirection, meta.desireState = state, "left", [0.0, 0.0, 0.0, 0.8, 0.0]
+    self.cs.leftBlinker = True
+    return {t: self.tick(t, status=warning(bits=0b0001), blindspot=blindspot)
+            for t in range(t0 + start_ms * MS, t0 + until_ms * MS + 1, STEP)}
+
+  def test_level2_blind_spot_cancels_c3_blinker_after_start_guard(self):
+    for state in ("laneChangeStarting", "preLaneChange"):
+      with self.subTest(state=state):
+        self.setUp()
+        t0 = self.start_pulse()
+        self.assertFalse(any(self.c3_lane_change(t0, state, until_ms=450).values()))
+        sends = self.c3_lane_change(t0, state, blindspot=(2, 0), start_ms=500, until_ms=1_100)
+        # Armed at once, but held off until POST_START_CANCEL_GUARD_NS after the start pulse, then a same-side tap.
+        self.assertFalse(any(turns for t, turns in sends.items() if t < t0 + 1_000 * MS), sends)
+        self.assertEqual(sends[t0 + 1_000 * MS], [6])
+        self.assertEqual(self.adapter.turn_signals.cancel_reason, "obstacle_abort")
+    # Level 1 alone in preLaneChange is not an abort: DesireHelper waits, the lamp stays on.
+    self.setUp()
+    t0 = self.start_pulse()
+    self.assertFalse(any(self.c3_lane_change(t0, "preLaneChange", blindspot=(1, 0), until_ms=1_500).values()))
+
+  def test_c3_lane_change_withdrawn_for_blind_spot_cancels_blinker(self):
+    t0 = self.start_pulse()
+    self.assertFalse(any(self.c3_lane_change(t0, until_ms=1_050).values()))
+    meta = self.adapter.turn_signals.sm['modelV2'].meta
+    meta.laneChangeState = "preLaneChange"  # DesireHelper withdrew the desire for a level 1 blind spot
+    sends = self.tick(t0 + 1_100 * MS, status=warning(bits=0b0001), blindspot=(1, 0))
+    self.assertEqual(sends, [6])
+    # Withdrawn without any obstacle (model never committed): not an abort, no cancel.
+    self.setUp()
+    t0 = self.start_pulse()
+    self.c3_lane_change(t0, until_ms=1_050)
+    self.adapter.turn_signals.sm['modelV2'].meta.laneChangeState = "preLaneChange"
+    self.assertEqual(self.tick(t0 + 1_100 * MS, status=warning(bits=0b0001)), [])
+
+  def test_driver_stalk_lamp_is_never_cancelled_for_level2(self):
+    t0 = self.start_pulse()
+    self.c3_lane_change(t0, until_ms=450)
+    manual = create_stalk_frame(stock(3), "left")  # the driver takes the lamp over with the physical stalk
+    self.adapter.observe_can([(t0 + 460 * MS, [(0x249, manual, 1)])])
+    sends = self.c3_lane_change(t0, blindspot=(2, 0), start_ms=500, until_ms=2_000)
+    self.assertFalse(any(sends.values()), sends)

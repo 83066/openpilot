@@ -7,6 +7,7 @@ ADDRESS = 0x679
 BUS = 1
 FRESH_NS = 1_000_000_000
 INTERVAL_NS = 100_000_000
+LEVEL2_BLINK_FRAMES = 2  # level 2 toggles every 2 frames: 200 ms on / 200 ms off (2.5 Hz)
 BLINDSPOT_DURATION_NS = 15_000_000_000
 BLINDSPOT_MAX_FRAMES = 150
 MAX_BRIGHTNESS = 100
@@ -29,10 +30,11 @@ def _lighting_frame(template: bytes, side: str, color: tuple[int, int, int], bri
   return bytes(data)
 
 
-def alert_frame(template: bytes, side: str, *, level: int, brightness: int) -> bytes:
+def alert_frame(template: bytes, side: str, *, level: int, brightness: int, blink_on: bool = True) -> bytes:
+  """Red at brightness; blink_on False is the dark half of the level 2 blink (black, brightness 0)."""
   if level not in (1, 2) or not 0 <= brightness <= 100:
     raise ValueError("盲区灯光等级或亮度无效")
-  return _lighting_frame(template, side, (255, 0, 0), brightness)
+  return _lighting_frame(template, side, (255, 0, 0), brightness) if blink_on else _lighting_frame(template, side, (0, 0, 0), 0)
 
 
 class AmbientLightingController:
@@ -107,7 +109,9 @@ class AmbientLightingController:
     if ADDRESS not in self.frames or not 0 <= now_ns - self.frames[ADDRESS][1] <= FRESH_NS:
       return []
     brightness = self.blindspot_brightness if self.blindspot_night else self.blindspot_day_brightness
-    data = alert_frame(self.frames[ADDRESS][0], self.blindspot_side, level=self.blindspot_level, brightness=brightness)
+    blink_on = self.blindspot_level != 2 or (self.blindspot_count // LEVEL2_BLINK_FRAMES) % 2 == 0
+    data = alert_frame(self.frames[ADDRESS][0], self.blindspot_side, level=self.blindspot_level, brightness=brightness,
+                       blink_on=blink_on)
     self.blindspot_count += 1
     self.blindspot_next_ns = now_ns + INTERVAL_NS
     return [CanData(ADDRESS, data, BUS)]

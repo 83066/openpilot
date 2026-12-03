@@ -11,8 +11,11 @@ lead stopping, or close to a navigation junction (RouteLanePolicy: both sides ne
 approach, where a lead slower than ~11 km/h or braking hard also blocks both sides).
 
 Unlike the permissive 0x24A path (only an explicit fresh CH block stops it), a self-initiated overtake needs affirmative fresh
-evidence: finite inputs, a fresh valid modelV2, a fresh raw 0x399 blind-spot clear for the passing side, 0x239 actively
-using that side's line, and fresh 0x247 or 0x399 status.
+evidence: finite inputs, a fresh valid modelV2, a fresh native bus 2 0x39B blind-spot clear for the passing side, 0x239
+actively using that side's line, and fresh 0x247 or 0x399 status.
+
+A side stays latched after a near 0x5D9 mux 4 side target (<= 12 m) was seen or vanished / jumped away, since that is a car
+sliding into the blind-spot transition zone before 0x39B reports it, and for 1.5 s after any blind-spot warning clears.
 """
 import math
 from enum import IntEnum
@@ -91,6 +94,11 @@ LEAD_PROJECT_S = 3.0  # the lead must still be slow this far ahead (its own acce
 LEAD_STOPPED_MS = 1.0  # 1 Hz 0x5D9 lags: never overtake a lead the radar already sees stopped
 TURN_SLOW_LEAD_MS = 3.0  # ~11 km/h: near a navigation turn, a lead this slow is queueing for the junction
 TURN_LEAD_BRAKE_MS2 = -1.0
+# Field 0000002a seg 7: mux 4 right 0.625 m, 0.53 s later 0 (then a far 52.75 m car); 0x39B warned only 1.74 s after the 0.
+NEAR_SIDE_VANISH_DX_M = 12.0
+NEAR_SIDE_VANISH_JUMP_M = 15.0
+NEAR_SIDE_VANISH_HOLD_NS = 3_500_000_000
+BLINDSPOT_CLEAR_HOLD_NS = 1_500_000_000
 
 
 def lead_speed_margin(v_lead: float, active: bool = False) -> float:
@@ -172,6 +180,30 @@ class TeslaAutoOvertake:
     self._side_trackers = {LEFT: _SideTargetTracker(), RIGHT: _SideTargetTracker()}
     self.min_speed_ms = MIN_SPEED
     self._tc_latch = DistanceLatch()
+    self._reset_side_holds()
+
+  def _reset_side_holds(self) -> None:
+    self._near_side_dx = {LEFT: 0.0, RIGHT: 0.0}  # last fresh mux 4 near (0, 12 m] side target, 0: none
+    self._near_side_frame_ns = 0
+    self._near_side_hold_until = {LEFT: 0, RIGHT: 0}
+    self._blindspot_hold_until = {LEFT: 0, RIGHT: 0}
+
+  def _update_side_holds(self, cs, gate, now_ns: int) -> None:
+    """Every enabled cycle: latch a side NEAR_SIDE_VANISH_HOLD_NS on a near mux 4 side target or its vanish / jump away,
+    and BLINDSPOT_CLEAR_HOLD_NS past any blind-spot warning on it."""
+    for direction, side in ((LEFT, "Left"), (RIGHT, "Right")):
+      if getattr(cs, f"{side.lower()}Blindspot", False) or getattr(gate, f"blindSpotWarn{side}", False):
+        self._blindspot_hold_until[direction] = now_ns + BLINDSPOT_CLEAR_HOLD_NS
+    frame_ns = int(getattr(gate, "carLogMux4Ns", 0) or 0)
+    if not gate.carLogMux4Fresh or (frame_ns > 0 and frame_ns == self._near_side_frame_ns):
+      return  # each mux 4 frame is judged once; stale data neither latches nor forgets a near target
+    self._near_side_frame_ns = frame_ns
+    for direction, dx in ((LEFT, gate.leftLaneTargetDx), (RIGHT, gate.rightLaneTargetDx)):
+      dx = float(dx) if math.isfinite(dx) else 0.0
+      near, previous = 0.0 < dx <= NEAR_SIDE_VANISH_DX_M, self._near_side_dx[direction]
+      if near or (previous > 0.0 and (dx <= 0.0 or dx - previous > NEAR_SIDE_VANISH_JUMP_M)):
+        self._near_side_hold_until[direction] = now_ns + NEAR_SIDE_VANISH_HOLD_NS
+      self._near_side_dx[direction] = dx if near else 0.0
 
   def set_min_speed_kph(self, kph: int) -> None:
     self.min_speed_ms = max(MIN_SPEED_KPH_MIN, min(MIN_SPEED_KPH_MAX, int(kph))) * CV.KPH_TO_MS
@@ -190,6 +222,7 @@ class TeslaAutoOvertake:
       for tracker in self._side_trackers.values():
         tracker.reset()
       self._tc_latch.reset()
+      self._reset_side_holds()
     self.enabled = enabled
 
   def preempt(self) -> None:
@@ -323,8 +356,12 @@ class TeslaAutoOvertake:
       if direction == route_forbidden_dir:
         route_blocked = True  # an existing passing lane the navigation route needs us to stay away from
         continue
-      if overtake_side_blocks(gate, side, blindspot=blindspot) or not ch_available(direction, now_ns):
+      if (overtake_side_blocks(gate, side, blindspot=blindspot) or not ch_available(direction, now_ns) or
+          now_ns < self._blindspot_hold_until[direction]):
         reasons.append(OvertakeReason.LANE_BLOCKED)
+        continue
+      if now_ns < self._near_side_hold_until[direction]:
+        reasons.append(OvertakeReason.TARGET_LANE_OCCUPIED)
         continue
       speeds = side_vrels.get(direction) if side_dx > 0.0 else None
       if 0.0 < side_dx < (SIDE_HARD_MIN_M if speeds is not None else clear_dx):  # 0 = NO_TARGET
@@ -378,6 +415,7 @@ class TeslaAutoOvertake:
     if not self.enabled or gate is None or not gate.chEnabled:
       return self._set(OvertakeState.OFF, OvertakeReason.DISABLED)
     side_vrels = self._update_side_speeds(gate, now_ns)
+    self._update_side_holds(cs, gate, now_ns)
     # Stepped every enabled cycle so the latched distance dead-reckons even while other vetoes hold.
     tc_blocked = self._traffic_control_blocked(traffic_control, cs.vEgo if math.isfinite(cs.vEgo) else 0.0, now_ns)
     if self.last_overtake_ns is not None and 0 <= now_ns - self.last_overtake_ns < OVERTAKE_COOLDOWN_NS:

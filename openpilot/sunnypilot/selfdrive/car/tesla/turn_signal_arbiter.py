@@ -18,6 +18,7 @@ POST_START_CANCEL_GUARD_NS = 1_000_000_000  # never cancel a blinker within 1 s 
 STOP_CANCEL_SPEED = 0.5  # m/s: below this for STOP_CANCEL_HOLD_NS counts as stopped for the nav-lamp stop cancel
 STOP_CANCEL_HOLD_NS = 300_000_000
 NAV_TURN_VERIFY_NS = 1_000_000_000  # a junction tap the car never shows as its own-side blinker this soon is retried once
+C3_LAMP_CONFIRM_NS = 2_000_000_000  # a C3 start pulse whose own-side lamp never lit this soon owns nothing
 DIRECTION_NAMES = {LEFT: "left", RIGHT: "right"}
 DESIRE_LC_LEFT_IDX = 3
 DESIRE_LC_RIGHT_IDX = 4
@@ -80,6 +81,11 @@ class TurnSignalArbiter:
     self.cancel_frames = 0  # frames sent in the current burst
     self.cancel_burst = False
     self.cancel_held_ns = 0  # start of the current hold by a failed gate (0: not held)
+    # Lamp lit by a C3 0x249 start pulse (auto-overtake, navigation / route advice or a 0x24A clone), never the driver's stalk.
+    self.c3_lamp_dir = 0
+    self.c3_lamp_source = None  # "overtake", "nav" or "ch"
+    self.c3_lamp_ns = 0
+    self.c3_lamp_seen = False
 
   def observe_frame(self, now_ns: int, address: int, data: bytes, source: int) -> None:
     # An invalid 0x249 (the driver moved the stalk) or 0x311, or a 0x311 showing the other side or hazards, ends any
@@ -93,6 +99,7 @@ class TurnSignalArbiter:
           1 <= (data[2] & 15) <= 8):
         self.physical_stalk = True
         self.lc_driver_stalk = True
+        self._clear_c3_lamp()  # the driver's stalk owns the lamp now
         self.nav_stop_dir = 0  # the driver's stalk owns the lamp now
         self.route_advice.cancel()
         if self.nav_turn_signal.direction:
@@ -122,6 +129,27 @@ class TurnSignalArbiter:
       else:
         self.auto_overtake.abort(reason)
 
+  def _own_c3_lamp(self, direction: int, source: str, now_ns: int) -> None:
+    self.c3_lamp_dir, self.c3_lamp_source, self.c3_lamp_ns, self.c3_lamp_seen = direction, source, now_ns, False
+
+  def _clear_c3_lamp(self) -> None:
+    self.c3_lamp_dir, self.c3_lamp_source, self.c3_lamp_ns, self.c3_lamp_seen = 0, None, 0, False
+
+  def _track_c3_lamp(self, cs, now_ns: int) -> None:
+    """C3 ownership ends when its lamp goes off, the opposite side lights, or the lamp never lit after the start pulse."""
+    if not self.c3_lamp_dir:
+      return
+    own, opposite = (cs.leftBlinker, cs.rightBlinker) if self.c3_lamp_dir == LEFT else (cs.rightBlinker, cs.leftBlinker)
+    if opposite or (not own and (self.c3_lamp_seen or now_ns - self.c3_lamp_ns >= C3_LAMP_CONFIRM_NS)):
+      self._clear_c3_lamp()
+    elif own:
+      self.c3_lamp_seen = True
+
+  def _arm_obstacle_abort(self, direction: int) -> None:
+    """Closed-loop cancel of a C3 lamp whose lane change an obstacle withdrew; at most once per lamp."""
+    self._arm_cancel(direction, "obstacle_abort")
+    self._clear_c3_lamp()
+
   def _start_nav(self, direction: int, now_ns: int, turn_signal: bool) -> None:
     self.nav_turn, self.nav_pulse_ns, self.nav_turn_signal_pulse = direction, now_ns, turn_signal
     self.advice_pulse = False  # the caller sets it for a route-advice pulse
@@ -131,6 +159,7 @@ class TurnSignalArbiter:
     self.nav_owned_light_seen = False
     self.nav_verify_ns = now_ns if turn_signal else 0
     self._clear_cancel()
+    self._own_c3_lamp(direction, "nav", now_ns)
 
   def _release_nav(self) -> None:
     # Every release is a driver, CH or obstruction cancel (or the ownership timeout after verification): never retried.
@@ -204,11 +233,23 @@ class TurnSignalArbiter:
       if (stalk_capable and duration_ok and prob_ok and not aborted_by_obstacle and not self.lc_driver_stalk and
           car_control.enabled and car_control.latActive and cs.canValid and own_blinker and not opposite_blinker):
         self._arm_cancel(completed_dir, "lane_change")
+      elif (aborted_by_obstacle and lc_state in ('preLaneChange', 'off') and self.c3_lamp_dir == completed_dir and
+            self.c3_lamp_source in ("overtake", "nav") and own_blinker and not opposite_blinker and
+            not (self.nav_turn or self.overtake_turn)):
+        self._arm_obstacle_abort(completed_dir)  # an auto-overtake / navigation lane change withdrawn for an obstacle
       self.lc_active_dir = 0
       self.lc_started_ns = 0
       self.lc_prob_seen = False
       self.lc_has_desire_state = False
       self.lc_driver_stalk = False
+
+    # Level 2 on the side of a C3 lamp (any C3 source, never the driver's stalk): cancel it now; DesireHelper aborts too.
+    if self.c3_lamp_dir and lc_state in ('preLaneChange', 'laneChangeStarting') and not (self.nav_turn or self.overtake_turn):
+      left = self.c3_lamp_dir == LEFT
+      own_blinker, opposite_blinker = (cs.leftBlinker, cs.rightBlinker) if left else (cs.rightBlinker, cs.leftBlinker)
+      if (own_blinker and not opposite_blinker and gate is not None and
+          getattr(gate, "blindSpotLevelLeft" if left else "blindSpotLevelRight", 0) == 2):
+        self._arm_obstacle_abort(self.c3_lamp_dir)
 
     self.lc_prev_state = lc_state
 
@@ -234,7 +275,7 @@ class TurnSignalArbiter:
         (self.stalk.warning_fresh(now_ns) and (own_status not in (1, 2) or opposite_status != 0))):
       self._clear_cancel()  # lamp off (done), or the driver's other side / hazards
       return []
-    if self.cancel_reason == "lane_change":
+    if self.cancel_reason in ("lane_change", "obstacle_abort"):
       allowed = car_control.latActive and not driver_input(cs)
     else:
       allowed = self.nav_enabled and self.stopped and not (cs.gasPressed or cs.steeringPressed)
@@ -249,7 +290,7 @@ class TurnSignalArbiter:
         return []
       if not ready:
         self.cancel_held_ns = self.cancel_held_ns or now_ns
-        if self.cancel_reason == "lane_change" and now_ns - self.cancel_held_ns >= CANCEL_HOLD_MAX_NS:
+        if self.cancel_reason in ("lane_change", "obstacle_abort") and now_ns - self.cancel_held_ns >= CANCEL_HOLD_MAX_NS:
           self._clear_cancel()  # the driver kept steering / braking or lateral stayed off: the blinker is theirs
         return []
       self.cancel_held_ns = 0
@@ -308,6 +349,7 @@ class TurnSignalArbiter:
       if not direction:
         return []
       self.overtake_turn, self.overtake_pulse_ns = direction, now_ns
+      self._own_c3_lamp(direction, "overtake", now_ns)
       self.stalk.last_started_ns = self.nav_last_tap = now_ns  # shares the stalk start gap and the navigation tap spacing
       just_started = True
     if now_ns - self.overtake_pulse_ns >= PULSE_NS:
@@ -354,6 +396,7 @@ class TurnSignalArbiter:
     if fresh_nav:
       self.nav_turn_signal.observe(self.sm['navStateSP'], self.physical_stalk)
     self.physical_stalk = False
+    self._track_c3_lamp(cs, now_ns)
     self._track_lane_change_completion(cs, car_control, now_ns, sm_now_ns, gate, turn_available)
     turn_available = ch_available if turn_available is None else turn_available
     # Updated every cycle (before any early return) so the route latch dead-reckons continuously.
@@ -376,6 +419,9 @@ class TurnSignalArbiter:
       self.auto_overtake.preempt()
       if ch_sends:
         self.nav_last_tap = now_ns
+        ch_dir = {"left": LEFT, "right": RIGHT}.get(self.ch.pulse, 0)
+        if ch_dir and (self.c3_lamp_dir, self.c3_lamp_source) != (ch_dir, "ch"):
+          self._own_c3_lamp(ch_dir, "ch", now_ns)  # once per pulse, not per frame
       return ch_sends
     ch_conflict = self._ch_conflict(now_ns)
     self._track_nav_stop(cs)

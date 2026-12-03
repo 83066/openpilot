@@ -103,7 +103,9 @@ def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge:
             right_obstacle=tesla and fresh and permission.laneChangeRightObstacle,
             left_turn_blocked=tesla and fresh and permission.laneTurnLeftBlocked,
             right_turn_blocked=tesla and fresh and permission.laneTurnRightBlocked,
-            still_in_origin_lane=in_origin, suppress_lane_turn=suppress_lane_turn)
+            still_in_origin_lane=in_origin, suppress_lane_turn=suppress_lane_turn,
+            left_blindspot_critical=tesla and fresh and permission.teslaLaneGate.blindSpotLevelLeft == 2,
+            right_blindspot_critical=tesla and fresh and permission.teslaLaneGate.blindSpotLevelRight == 2)
 
 
 class DesireHelper:
@@ -120,6 +122,7 @@ class DesireHelper:
     self.still_in_origin_lane: bool | None = None
     self.origin_lane_centers: dict = {}
     self.left_origin_lane = False
+    self.critical_abort_latch = False  # set by a level 2 blind-spot abort, held until the blinker goes off
 
   @property
   def recheck_time_max(self) -> float:
@@ -148,13 +151,16 @@ class DesireHelper:
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
              left_lane_allowed=True, right_lane_allowed=True, lane_change_speed_min=LANE_CHANGE_SPEED_MIN,
              left_obstacle=False, right_obstacle=False, left_turn_blocked=False, right_turn_blocked=False,
-             still_in_origin_lane: bool | None = None, suppress_lane_turn: bool = False):
+             still_in_origin_lane: bool | None = None, suppress_lane_turn: bool = False,
+             left_blindspot_critical=False, right_blindspot_critical=False):
     self.still_in_origin_lane = still_in_origin_lane
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     below_lane_change_speed = v_ego < lane_change_speed_min
+    if not one_blinker:
+      self.critical_abort_latch = False
 
     committed = (self.in_committed_lane_change and lateral_active and
                  self.lane_change_timer <= LANE_CHANGE_TIME_MAX and
@@ -176,7 +182,8 @@ class DesireHelper:
       self.lane_change_timer = 0.0
       self.lane_change_prob_seen = False
     else:
-      if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
+      if (self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed and
+          not self.critical_abort_latch):
         self.lane_change_state = LaneChangeState.preLaneChange
         self.lane_change_timer = 0.0
         self.lane_change_prob_seen = False
@@ -220,7 +227,15 @@ class DesireHelper:
           self.lane_change_prob_seen = True
         left = self.lane_change_direction == LaneChangeDirection.left
         blocked = (carstate.leftBlindspot or left_obstacle) if left else (carstate.rightBlindspot or right_obstacle)
-        if self.alc.lane_change_recheck and blocked and abortable:
+        critical_blindspot = left_blindspot_critical if left else right_blindspot_critical
+        if critical_blindspot:
+          # Level 2 on the target side: return to the origin lane now, whatever the recheck switch or point of no return.
+          self.lane_change_state = LaneChangeState.off
+          self.lane_change_direction = LaneChangeDirection.none
+          self.lane_change_timer = 0.0
+          self.lane_change_prob_seen = False
+          self.critical_abort_latch = True
+        elif self.alc.lane_change_recheck and blocked and abortable:
           # Withdraw the lane-change desire; never command a reverse maneuver.
           self.lane_change_state = LaneChangeState.preLaneChange
           self.lane_change_timer = 0.0

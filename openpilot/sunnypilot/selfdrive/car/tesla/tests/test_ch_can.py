@@ -11,7 +11,7 @@ from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla import ch_can_bled
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CH_BLE_SOURCE as CH, TeslaCardAdapter
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, sm_fresh, valid_tesla_checksum
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, overtake_side_blocks, sm_fresh, valid_tesla_checksum
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, STEP, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS
 
@@ -114,6 +114,15 @@ def auto_frame(auto, src=CH, dlc=8, noise=True, counter=None, checksum_delta=0, 
   data = bytearray(value.to_bytes(8, "little"))
   data[7] = (0x99 + 0x03 + sum(data[:7]) + checksum_delta) & 0xFF
   return (0x399, bytes(data[:dlc]), src)
+
+
+def das_status_frame(left, right, src=2, dlc=8, counter=0, checksum_delta=0):
+  """Native Panda bus 2 0x39B DAS_status: raw DAS_blindSpotRear{Left,Right} (bits 4..5 / 6..7), counter bits 52..55,
+  Tesla additive checksum in data[7]. Other bits carry noise."""
+  value = 0x0F | left << 4 | right << 6 | 0xA5 << 8 | counter << 52
+  data = bytearray(value.to_bytes(8, "little"))
+  data[7] = (0x9B + 0x03 + sum(data[:7]) + checksum_delta) & 0xFF
+  return (0x39B, bytes(data[:dlc]), src)
 
 
 def intent_burst(direction, end_ns, duration_ns=INTENT_CONFIRM_NS, extra=(), neutral=True):
@@ -719,3 +728,109 @@ class TestChCan(TestCase):
     self.assertEqual(gate.gpsPositionAgeMs, 0)
     gate = self.published(adapter, BASE + 10_000_000 * 1_000 * MS).teslaLaneGate
     self.assertEqual(gate.gpsPositionAgeMs, 0xFFFFFFFF)  # saturates instead of wrapping
+
+
+class TestNativeBlindSpot(TestCase):
+  """Blind spot comes only from native Panda bus 2 0x39B DAS_status; BLE 0x399 blind-spot bits are ignored."""
+
+  def published(self, adapter, now):
+    state = messaging.new_message("carStateSP").carStateSP
+    adapter.publish_state(state, now)
+    return state
+
+  def test_bus2_0x39b_levels_drive_verdicts(self):
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [lane_frame(10), auto_frame(8, blindspot=(0, 0)), das_status_frame(2, 1)])])
+    state = self.published(adapter, BASE)
+    gate = state.teslaLaneGate
+    self.assertEqual((gate.blindSpotLevelLeft, gate.blindSpotLevelRight), (2, 1))
+    self.assertEqual((gate.blindSpotClearLeft, gate.blindSpotClearRight), (False, False))
+    self.assertEqual((state.laneChangeLeftAllowed, state.laneChangeRightAllowed), (False, False))
+    self.assertEqual((state.laneChangeLeftObstacle, state.laneChangeRightObstacle), (True, True))
+    self.assertEqual((state.laneTurnLeftBlocked, state.laneTurnRightBlocked), (True, True))
+    snap = adapter.lane_gate.snapshot(BASE)
+    self.assertEqual((snap.blindSpotWarnLeft, snap.blindSpotWarnRight, snap.blindSpotLevelLeft, snap.blindSpotLevelRight),
+                     (True, True, 2, 1))
+
+  def test_ble_0x399_blindspot_bits_never_warn_or_clear(self):
+    # 0x399 says warning level 2 on both sides; native 0x39B says clear: native wins, the BLE bits are ignored.
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [lane_frame(10), auto_frame(8, blindspot=(2, 2)), das_status_frame(0, 0)])])
+    state = self.published(adapter, BASE)
+    gate = state.teslaLaneGate
+    self.assertEqual((gate.blindSpotLevelLeft, gate.blindSpotLevelRight), (0, 0))
+    self.assertEqual((gate.blindSpotClearLeft, gate.blindSpotClearRight), (True, True))
+    self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
+    self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+    # 0x399 clear without any native 0x39B: never an affirmative clear.
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [lane_frame(10), auto_frame(8, blindspot=(0, 0))])])
+    gate = self.published(adapter, BASE).teslaLaneGate
+    self.assertEqual((gate.blindSpotClearLeft, gate.blindSpotClearRight), (False, False))
+    snap = adapter.lane_gate.snapshot(BASE)
+    self.assertIn("blindspot_stale", overtake_side_blocks(snap, "Left"))  # fresh 0x399 does not stand in for 0x39B
+
+  def test_invalid_or_wrong_bus_0x39b_is_ignored(self):
+    for name, frame in (("bad checksum", das_status_frame(2, 2, checksum_delta=1)), ("7 bytes", das_status_frame(2, 2, dlc=7)),
+                        ("bus 0", das_status_frame(2, 2, src=0)), ("bus 1", das_status_frame(2, 2, src=1)),
+                        ("BLE", das_status_frame(2, 2, src=CH)), ("bus 2 + 128", das_status_frame(2, 2, src=130))):
+      with self.subTest(name=name):
+        adapter = make_adapter()
+        adapter.observe_can([(BASE, [lane_frame(10), frame])])
+        state = self.published(adapter, BASE)
+        gate = state.teslaLaneGate
+        self.assertEqual((gate.blindSpotLevelLeft, gate.blindSpotLevelRight, gate.blindSpotClearLeft), (0, 0, False))
+        self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
+
+  def test_sna_and_freshness(self):
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [lane_frame(10), das_status_frame(3, 0)])])
+    gate = self.published(adapter, BASE).teslaLaneGate
+    self.assertEqual((gate.blindSpotLevelLeft, gate.blindSpotClearLeft, gate.blindSpotClearRight), (0, False, True))
+    snap = adapter.lane_gate.snapshot(BASE)
+    self.assertEqual(overtake_side_blocks(snap, "Left"), ("blindspot_unconfirmed",))
+    self.assertEqual(overtake_side_blocks(snap, "Right"), ())  # fresh 0x247 10 and native clear; 0x399 never seen
+    adapter.observe_can([(BASE + 100 * MS, [das_status_frame(2, 0)])])
+    adapter.observe_can([(BASE + 50 * MS, [das_status_frame(0, 0)])])  # older frame never replaces the newer one
+    self.assertEqual(self.published(adapter, BASE + 100 * MS).teslaLaneGate.blindSpotLevelLeft, 2)
+    gate = self.published(adapter, BASE + 1_100 * MS).teslaLaneGate
+    self.assertEqual(gate.blindSpotLevelLeft, 2)  # exactly 1 s old: still fresh
+    gate = self.published(adapter, BASE + 1_101 * MS).teslaLaneGate
+    self.assertEqual((gate.blindSpotLevelLeft, gate.blindSpotClearLeft, gate.blindSpotClearRight), (0, False, False))
+    self.assertEqual(overtake_side_blocks(adapter.lane_gate.snapshot(BASE + 1_101 * MS), "Right"), ("blindspot_stale",))
+
+
+class TestBleCoalescedPackets(TestCase):
+  """ESP32 may coalesce N 20-byte records into one notification; legacy 16 / 20-byte single records still decode."""
+
+  @staticmethod
+  def record(address, source_ms, record_type=ch_can_bled.RX, status=0, data=bytes(8)):
+    return struct.pack("<IBB8sBBI", address, len(data), 0, data, record_type, status, source_ms)
+
+  def test_decode_notifications_lengths(self):
+    legacy = struct.pack("<IBB8sH", 0x247, 8, 0, bytes(8), 0)
+    self.assertEqual([f["id"] for f in ch_can_bled.decode_notifications(legacy)], [0x247])
+    self.assertEqual(ch_can_bled.decode_notification(legacy)["id"], 0x247)  # single-record API kept
+    for n in range(1, 13):
+      with self.subTest(n=n):
+        packet = b"".join(self.record(0x247 + i, 1000 + i) for i in range(n))
+        self.assertEqual(len(packet), 20 * n)
+        frames = ch_can_bled.decode_notifications(packet)
+        self.assertEqual([(f["id"], f["source_ms"]) for f in frames], [(0x247 + i, 1000 + i) for i in range(n)])
+    for size in (0, 15, 17, 19, 21, 32, 36, 39, 41):
+      with self.subTest(size=size), self.assertRaises(ValueError):
+        ch_can_bled.decode_notifications(bytes(size))
+    with self.assertRaises(ValueError):  # one invalid record rejects the whole packet
+      ch_can_bled.decode_notifications(self.record(0x247, 1) + self.record(0x247, 2, status=1))
+    with self.assertRaises(ValueError):  # 16-byte legacy records are never coalesced
+      ch_can_bled.decode_notification(self.record(0x247, 1) * 2)
+
+  def test_relay_publishes_every_record_in_order(self):
+    published = []
+    packets = [self.record(0x247, 100) + self.record(0x399, 101) + self.record(0x123, 102) + self.record(0x24A, 103),
+               bytes(30),  # corrupt notification: dropped, the stream continues
+               self.record(0x5D9, 104) + self.record(0, 0, record_type=ch_can_bled.BOOT) + self.record(0x247, 5)]
+    stamps = iter(BASE + i * MS for i in range(100))
+    with patch.object(ch_can_bled, "boottime_ns", side_effect=lambda: next(stamps)):
+      ch_can_bled.relay(packets, lambda frame, stamp: published.append(frame["id"] if frame else None))
+    self.assertEqual(published, [0x247, 0x399, 0x24A, 0x5D9, None, 0x247])  # 0x123 is not a CH address

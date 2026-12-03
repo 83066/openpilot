@@ -575,6 +575,9 @@ struct TeslaLaneGate {
   blindSpotClearLeft @60 :Bool;
   blindSpotClearRight @61 :Bool;
   navDriverPaused @62 :Bool;
+  # Native Panda bus 2 0x39B DAS_blindSpotRear{Left,Right}: 0 none / stale / SNA, 1 level 1, 2 level 2.
+  blindSpotLevelLeft @63 :UInt8;
+  blindSpotLevelRight @64 :UInt8;
 }
 
 struct TeslaRoadContext {

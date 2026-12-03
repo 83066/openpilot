@@ -3,7 +3,7 @@ safety. Vehicle bus frames ride the can socket as pandad sends them. No vehicle 
 
 Also covers the 0.6 s 0x24A confirmation, explicit-block-only 0x247 / 0x399 gating of the 0x249 pulse, 0x399 checksum and
 rolling-counter rejection, the 0x247 side-obstacle codes, the read-only 0x24A / 0x5D9 / 0x389 diagnostics and auto-overtake (0x239 lanes +
-a slow 0x5D9 lead held 3 s with a fresh modelV2 and a raw 0x399 blind-spot clear -> one left 0x249 pulse that Panda accepts),
+a slow 0x5D9 lead held 3 s with a fresh modelV2 and a native bus 2 0x39B blind-spot clear -> one left 0x249 pulse that Panda accepts),
 and that every 0x249 card sends survives pandad's sendcan age check (nanos_since_boot() - logMonoTime < 1 s) over msgq.
 Runs twice: once with CLOCK_BOOTTIME == CLOCK_MONOTONIC and once with the can clock 10 s ahead, as pandad's CLOCK_BOOTTIME
 is after a suspend.
@@ -27,11 +27,12 @@ from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp,
 from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter, ch_can_bled
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CONTEXT_SERVICES, TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import initialization_snapshot
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import (CH, auto_frame, car_log_frame, intent_frame, lane_frame,
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import (CH, auto_frame, car_log_frame, das_status_frame, intent_frame, lane_frame,
                                                                        status2_frame, visual_frame)
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_tesla_ch_overtake import lanes_frame, mux4_frame
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS, PULSE_NS, create_stalk_frame, stalk_checksum
-from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import OVERTAKE_CONFIRM_NS, OvertakeReason, OvertakeState
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (NEAR_SIDE_VANISH_HOLD_NS, OVERTAKE_CONFIRM_NS, OvertakeReason,
+                                                                          OvertakeState)
 
 
 def car_params(params):
@@ -228,7 +229,7 @@ def run(suspend_ns: int):
       assert (boottime_ns() - stale.logMonoTime >= 1e9) == (suspend_ns >= 1e9), "the suspend emulation is not effective"
 
     # Auto-overtake: both 0x239 lanes, confirmed ordinary 0x238 road and a 0x5D9 lead 40 m ahead closing at 5 m/s,
-    # held 3 s -> one left 0x249 pulse. Self-initiated: needs fresh valid modelV2 and raw 0x399 blind-spot clear (0).
+    # held 3 s -> one left 0x249 pulse. Self-initiated: needs fresh valid modelV2 and native 0x39B blind-spot clear (0).
     ordinary_road = (0x238, bytes.fromhex("100000100000005a"), CH)  # gpsRoadMatch=1, roadClass=2, controlledAccess=0
     highway_road = (0x238, bytes.fromhex("100000102000007a"), CH)  # gpsRoadMatch=1, roadClass=2, controlledAccess=1
     overtake = adapter.turn_signals.auto_overtake
@@ -236,15 +237,18 @@ def run(suspend_ns: int):
     safety.set_timer(2_000_000)  # 1 s after the 0x24A clone, so Panda's 50 ms 0x249 TX rate limit allows the next one
     start, evaluating_since, sends = time.monotonic(), None, []
     model()
-    assert can(intent_frame("none"), highway_road, lanes_frame(), lane_frame(10), auto_frame(8, blindspot=(0, 0)),
+    assert can(intent_frame("none"), highway_road, lanes_frame(), lane_frame(10), auto_frame(8), das_status_frame(0, 0),
                mux4_frame(40.0, 52.0, vx=-5.0), stock(), warning) == [] and overtake.reason == OvertakeReason.NO_PASSING_LANE, \
       "controlled-access 0x238 must keep auto-overtake off"
-    assert can(intent_frame("none"), ordinary_road, lanes_frame(), lane_frame(10), auto_frame(8),
-               mux4_frame(40.0, 52.0, vx=-5.0), stock(), warning) == [] and overtake.reason == OvertakeReason.LANE_BLOCKED, \
-      "raw 0x399 SNA (3) is not a clear blind spot"
+    assert can(intent_frame("none"), ordinary_road, lanes_frame(), lane_frame(10), auto_frame(8, blindspot=(0, 0)),
+               das_status_frame(3, 3), mux4_frame(40.0, 52.0, vx=-5.0), stock(), warning) == [] and \
+      overtake.reason == OvertakeReason.LANE_BLOCKED, "native 0x39B SNA (3) is not a clear blind spot, whatever 0x399 says"
+    # The diagnostics step left a 1.25 m left 0x5D9 mux 4 target that these frames report gone: like field 0000002a seg 7,
+    # the left side stays latched NEAR_SIDE_VANISH_HOLD_NS. Let it expire before expecting a left overtake.
+    time.sleep(NEAR_SIDE_VANISH_HOLD_NS / 1e9)
     while time.monotonic() - start < 8 and not sends:
       model()
-      sends = can(intent_frame("none"), ordinary_road, lanes_frame(), lane_frame(10), auto_frame(8, blindspot=(0, 0)),
+      sends = can(intent_frame("none"), ordinary_road, lanes_frame(), lane_frame(10), auto_frame(8), das_status_frame(0, 0),
                   mux4_frame(40.0, 52.0, vx=-5.0), stock(), warning)
       if sends:
         break
@@ -267,7 +271,7 @@ def run(suspend_ns: int):
     while time.monotonic() - first < 1.0:
       model()
       later += [(time.monotonic() - first, send) for send in can(intent_frame("none"), ordinary_road, lanes_frame(), lane_frame(10),
-                                                                 auto_frame(8, blindspot=(0, 0)), mux4_frame(40.0, vx=-5.0),
+                                                                 auto_frame(8), das_status_frame(0, 0), mux4_frame(40.0, vx=-5.0),
                                                                  stock(), warning)]
       time.sleep(.05)
     assert all(t < PULSE_NS / 1e9 + 0.06 and send.dat[2] & 15 == 6 for t, send in later), later  # bounded pulse, then cooldown

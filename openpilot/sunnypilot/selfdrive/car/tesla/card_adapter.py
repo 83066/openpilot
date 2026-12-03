@@ -10,7 +10,9 @@ from typing import Any, NamedTuple
 
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.common.clock import boottime_ns
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_ADDRESSES, VISUAL_DEBUG_ADDRESS as CH_INTENT_ADDRESS, TeslaChLaneGate
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CH_ADDRESSES, DAS_STATUS_ADDRESS, DAS_STATUS_BUS,
+                                                                    VISUAL_DEBUG_ADDRESS as CH_INTENT_ADDRESS, TeslaChLaneGate,
+                                                                    valid_tesla_checksum)
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import TurnSignalArbiter
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, decode_intent
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (DIRECTION_CODES as OVERTAKE_DIRECTION_CODES,
@@ -178,6 +180,9 @@ class TeslaCardAdapter:
       for address, data, source in frames:
         if source == CH_BLE_SOURCE and address in CH_ADDRESSES:
           self._observe_ch(mono_time, address, data)
+        elif (source, address) == (DAS_STATUS_BUS, DAS_STATUS_ADDRESS) and len(data) == CH_DLC and valid_tesla_checksum(address, data):
+          # Native DAS_status: the only blind-spot source. DAS_blindSpotRearLeft bits 4..5, ...Right bits 6..7.
+          self.lane_gate.observe_das_status((data[0] >> 4) & 3, (data[0] >> 6) & 3, mono_time)
         self.turn_signals.observe_frame(mono_time, address, data, source)
         if self.ambient is not None:
           self.ambient.observe_frame(mono_time, address, data, source)

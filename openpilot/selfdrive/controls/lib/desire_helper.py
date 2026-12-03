@@ -95,7 +95,8 @@ def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge:
     left_edge = False
   if right_edge and ch_side_open(confirmed, 'Right'):
     right_edge = False
-  DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
+  controls_fresh = sm.all_checks(['carState', 'carControl'])
+  DH.update(sm['carState'], controls_fresh and sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
             not tesla or not fresh or permission.laneChangeLeftAllowed,
             not tesla or not fresh or permission.laneChangeRightAllowed,
             lane_change_speed_min=0. if tesla else LANE_CHANGE_SPEED_MIN,

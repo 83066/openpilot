@@ -13,7 +13,8 @@ TURN_STEER_BP, TURN_CURV_BP, TURN_CAP_V = [25., 45., 60., 80.], [0.015, 0.025, 0
 TURN_LAT_ACCEL_BP, TURN_LAT_ACCEL_V = [1.2, 1.8, 2.2], [0.8, 0.1, 0.0]
 TURN_EXIT_HEADROOM, TURN_EXIT_MAX = 0.25, 0.8
 TURN_LAUNCH_BP, TURN_LAUNCH_V = [1.0, 2.5], [0.5, 0.0]  # from-stop floor so a junction turn can still pull away
-TURN_CAP_RELEASE_JERK = 0.8  # m/s^3; the cap drops at once (never accelerate into a saturated turn)
+TURN_CAP_RELEASE_JERK = 0.8  # m/s^3 while still turning; the cap drops at once (never accelerate into a saturated turn)
+TURN_CAP_STRAIGHT_RELEASE_JERK = 4.0  # m/s^3 once straightened out, so post-turn acceleration recovers promptly
 
 
 class CurveSpeed:
@@ -56,7 +57,8 @@ class TurnAccelCap:
     lat_state = controls.lateralControlState
     saturated = bool(getattr(getattr(lat_state, lat_state.which()), 'saturated', False))
 
-    if steer_deg <= TURN_STEER_BP[0] and max_curv <= TURN_CURV_BP[0] and lat_accel <= TURN_LAT_ACCEL_BP[0] and not saturated:
+    in_turn = steer_deg > TURN_STEER_BP[0] or max_curv > TURN_CURV_BP[0] or lat_accel > TURN_LAT_ACCEL_BP[0]
+    if not in_turn:
       target = ACCEL_MAX
     else:
       target = min(np.interp(steer_deg, TURN_STEER_BP, TURN_CAP_V), np.interp(max_curv, TURN_CURV_BP, TURN_CAP_V),
@@ -65,9 +67,10 @@ class TurnAccelCap:
         target = min(target, 0.0)
       elif abs(controls.desiredCurvature) < 0.7 * actual_curv and steer_deg < 55. and lat_accel < 1.5:
         target = min(target + TURN_EXIT_HEADROOM, TURN_EXIT_MAX)  # unwinding: modest exit headroom
-    if not saturated:
+    if not (in_turn and saturated):
       target = max(target, np.interp(v_ego, TURN_LAUNCH_BP, TURN_LAUNCH_V))
 
-    # Tightens at once; releases smoothly as the wheel straightens.
-    self.cap = float(min(target, self.cap + TURN_CAP_RELEASE_JERK * self.dt))
+    # Tightens at once; releases smoothly while turning and quickly once straightened out.
+    release_jerk = TURN_CAP_RELEASE_JERK if in_turn else TURN_CAP_STRAIGHT_RELEASE_JERK
+    self.cap = float(min(target, self.cap + release_jerk * self.dt))
     return self.cap

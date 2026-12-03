@@ -514,7 +514,7 @@ class TestChCan(TestCase):
         self.assertFalse(getattr(state, f"laneChange{side}Allowed"))
         # A slow target blocks the start only; it is not a physical obstacle, so it never aborts a lane change mid-way.
         self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
-        self.assertEqual((state.laneTurnLeftBlocked, state.laneTurnRightBlocked), (side == "Left", side == "Right"))  # no nav
+        self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
         self.assertEqual(describe_lane_gate(state.teslaLaneGate, side)[0],
                          [f"0x247 request status={request}: {side} target vehicle too slow"])
         state = self.gate_state(make_adapter(), [lane_frame(10, request)], TeslaLaneSideCheck=False)

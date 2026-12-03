@@ -94,8 +94,9 @@ class TestLanePermission(OpenpilotTestCase):
 
     class SM(dict):
       fresh = True
-      def all_checks(self, _):
-        return self.fresh
+      controls_fresh = True
+      def all_checks(self, services):
+        return self.fresh if services == ['carStateSP'] else self.controls_fresh
 
     state = messaging.new_message('carStateSP').carStateSP
     state.laneChangeLeftAllowed = state.laneChangeRightObstacle = state.laneTurnLeftBlocked = True
@@ -149,8 +150,9 @@ class TestLanePermission(OpenpilotTestCase):
 
     class SM(dict):
       fresh = True
-      def all_checks(self, _):
-        return self.fresh
+      controls_fresh = True
+      def all_checks(self, services):
+        return self.fresh if services == ['carStateSP'] else self.controls_fresh
 
     state = messaging.new_message('carStateSP').carStateSP
     state.laneChangeLeftAllowed = state.laneChangeRightAllowed = True

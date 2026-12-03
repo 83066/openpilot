@@ -278,7 +278,7 @@ class TestTurnSignalPriority(TestCase):
     self.assertEqual([send.dat[2] & 15 for send in self.send(BASE + 100_000_000)], [6])
     state = messaging.new_message("carStateSP").carStateSP
     self.adapter.publish_state(state, BASE + 100_000_000)
-    self.assertTrue(state.laneTurnLeftBlocked)  # 50 m out: beyond the manual-turn approach distance
+    self.assertFalse(state.laneTurnLeftBlocked)  # nav turn-signal tap keeps its 80 m window; manual 30 m cap does not override it
     self.sm["navStateSP"].navState.distanceToManeuverM = 30
     self.adapter.publish_state(state, BASE + 100_000_000)
     self.assertFalse(state.laneTurnLeftBlocked)

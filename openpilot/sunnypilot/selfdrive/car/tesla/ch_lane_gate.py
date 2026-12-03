@@ -312,6 +312,7 @@ class TeslaChLaneGate:
     self.gps_position_seq = 0  # accepted 0x309 frames; never reset, so a consumer always sees a new frame as a change
     self.diagnostics = {}  # address or (0x5D9, mux) -> (value, logMonoTime)
     self.near_side_target_ns = {}
+    self._near_side_in_range_ns: dict[str, int] = {}
     self.near_side_distance_raw = 3 * 16
     self.enabled = False  # TeslaChCan: consume bus 1 CH frames
     self.rejected_frames = 0  # bus 1 CH frames with a length other than 8, or a 0x399 with a bad checksum / non-forward counter
@@ -330,6 +331,7 @@ class TeslaChLaneGate:
     self.checks.update(checks)
     if raw != self.near_side_distance_raw:
       self.near_side_target_ns.clear()
+      self._near_side_in_range_ns.clear()
       self.near_side_distance_raw = raw
 
   def reset(self) -> None:
@@ -337,6 +339,7 @@ class TeslaChLaneGate:
     self.auto_lane_counter = None
     self.diagnostics.clear()
     self.near_side_target_ns.clear()
+    self._near_side_in_range_ns.clear()
 
   def observe_status(self, address: int, data: bytes, now_ns: int) -> None:
     """Cache an 8-byte bus 1 CH frame; each ID (and 0x5D9 mux) keeps its own timestamp, so other frames never renew it."""
@@ -366,11 +369,19 @@ class TeslaChLaneGate:
     if key == (CAR_LOG_ADDRESS, 4) and now_ns >= previous_ns:
       # One 1 Hz frame within range blocks at once. A fresh in-range target that drops to 0 (alongside the B-pillar, out
       # of the sensor's view) holds the block for NEAR_SIDE_TARGET_NS; a following 0 -> 0 frame never re-stamps it.
-      prev_fresh = 0 < previous_ns < now_ns and _fresh(previous_ns, now_ns, NEAR_SIDE_TARGET_NS)
+      # Track in-range timestamps separately from diagnostics so threshold changes in apply_config cannot resurrect old frames.
       for side, shift in (("Left", 28), ("Right", 40)):
-        old_dx, new_dx = (previous >> shift) & 0xFFF, (value >> shift) & 0xFFF
-        if 0 < new_dx <= self.near_side_distance_raw or (new_dx == 0 and prev_fresh and 0 < old_dx <= self.near_side_distance_raw):
+        new_dx = (value >> shift) & 0xFFF
+        prev_in_range_ns = self._near_side_in_range_ns.get(side, 0)
+        if 0 < new_dx <= self.near_side_distance_raw:
           self.near_side_target_ns[side] = now_ns
+          self._near_side_in_range_ns[side] = now_ns
+        elif new_dx == 0:
+          if 0 < prev_in_range_ns < now_ns and _fresh(prev_in_range_ns, now_ns, NEAR_SIDE_TARGET_NS):
+            self.near_side_target_ns[side] = now_ns
+          self._near_side_in_range_ns.pop(side, None)
+        else:
+          self._near_side_in_range_ns.pop(side, None)
     if key in DIAGNOSTIC_KEYS and now_ns >= previous_ns:
       self.diagnostics[key] = (value, now_ns)
       if key == GPS_POSITION_ADDRESS:
@@ -472,10 +483,12 @@ class TeslaChLaneGate:
     nav_near_turn = nav_same_turn and nav_dist_valid and nav.navState.distanceToManeuverM <= MANUAL_TURN_APPROACH_M
     if nav_turn_signal:
       blocked |= not nav_same_turn
-    if lane_codes is not None:
-      # Explicit-block only: absent, stale, rerouting or invalid-distance nav and CH never block a manual turn.
+    elif lane_codes is not None:
+      # Manual turn (explicit-block only): absent, stale, rerouting or invalid-distance nav and CH never block.
+      # Slow-target requests (20/21) gate highway lane-change starts, not junction turns.
       blocked |= nav_dist_valid and not nav_near_turn  # valid nav: no turn this way within the approach distance
-      blocked |= (bool(lane_codes) and gate.chEnabled and not gate.disabledChecksMask & CHECK_BITS["TeslaLanePermissionCheck"] and
+      turn_lane_codes = [code for code in lane_codes if not (code[0] == "request" and code[1] in (20, 21))]
+      blocked |= (bool(turn_lane_codes) and gate.chEnabled and not gate.disabledChecksMask & CHECK_BITS["TeslaLanePermissionCheck"] and
                   not nav_near_turn)
     return blocked
 

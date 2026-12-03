@@ -115,7 +115,7 @@ GPS HUD 从蓝牙 CH 的 8 字节 `0x309` 读取经纬度和水平精度，从 `
 - `TeslaAutoOvertake`（CH CAN 自动超车（试用），默认关，依赖 `TeslaChCan` 和 `TeslaChTurnSignal`）：见「自动超车」。
 - `TeslaAutoOvertakeMinSpeedKph`（自动超车最低车速，INT，默认 20 km/h，范围 20–100 km/h，步进 5）：仅在自动超车开启时可调。
   卡线程在下一次 CAN / 控制 / 发布入口应用参数快照，不与 params 线程竞争。只有本次驾驶的 `CarParamsSP` 带 `CH_TURN_SIGNAL` 时才真正启用。
-- `TeslaChLongSafety`（0x5D9 纵向辅助安全（试用），默认关，依赖 `TeslaChCan`，位于 Tesla 车辆 → 纵向）：见「0x5D9 纵向辅助安全」。
+- `TeslaChLongSafety`（0x5D9 纵向辅助安全（试用），默认关，依赖 `TeslaChCan`，位于 Tesla 车辆 → 纵向）：见「0x5D9 纵向辅助安全」：把 0x5D9 前车作为 MPC 前车。
 - `XlinkCompanionToken`（字符串，默认空）：xlink 伴随服务的可选 token，见「CH GPS 转发到 xlink」。环境变量 `XLINK_COMPANION_TOKEN` 优先。
 - 高级控制中的 `TeslaLaneNearSideCheck`（0x5D9 车头侧方目标检查）默认关闭，依赖 `TeslaChCan`。
   `TeslaLaneNearSideDistance` 是纵向距离阈值，可按 1 米步进在 1–8 米间设置，默认 3 米。
@@ -228,18 +228,29 @@ CH GPS: 等待报文
 
 ## 0x5D9 纵向辅助安全（`TeslaChLongSafety`）
 
-`openpilot/sunnypilot/selfdrive/controls/lib/tesla_ch_long_safety.py` 的 `TeslaChLongSafety` 只在视觉大模型漏检或明显高估慢车/静止车距离时，
-用 1 Hz 的 `0x5D9 mux 4` 本车道前车 `leadTargetDx` / `leadTargetVxRel` 给出保守限速包络；不替代大模型和雷达前车识别，也不替代原车 AEB。
-它由 SP 层 `LongitudinalPlannerSP.update_targets` 作为巡航目标的候选限速并入（`v_target <= v_cruise`），同时通过 `LongitudinalPlannerSP.cruise_decel_limit`（上游 `longitudinal_planner.py` 仅 1 行调用）和 legacy/Experimental/TN-NoDEC 后端的 `cruise_min_accel` 将巡航减速度下限按所需减速度放宽至 `[-2.0, -3.0] m/s²`（保守低于紧急 AEB 以限制 1 Hz 误报冲击）。参数每约 1 s 刷新，需 `TeslaChLongSafety` 与 `TeslaChCan` 同时开启。
+`openpilot/sunnypilot/selfdrive/controls/lib/tesla_ch_lead.py` 的 `TeslaChLead` 只在视觉大模型和雷达漏检或明显高估慢车/静止车距离时，
+把 1 Hz 的 `0x5D9 mux 4` 本车道前车（`leadTargetDx` / `leadTargetVxRel`）作为前车交给 MPC；它本身不限速、不给减速度，
+跟车、停车、加加速度和释放都由 MPC 按驾驶风格完成。不替代大模型和雷达前车识别，也不替代原车 AEB。参数每约 1 s 刷新，
+需 `TeslaChLongSafety` 与 `TeslaChCan` 同时开启。
 
-- 输入与时间戳：`carStateSP.teslaLaneGate` 的 `chEnabled`、`carLogMux4Fresh`、`carLogMux4MonoTime`（@59，`CLOCK_BOOTTIME`）、`leadTargetDx`、`leadTargetVxRel(Valid)`、`autoOvertakeState`；以 `sm.logMonoTime['carState']` 计算帧龄（进入 ≤ 1.8 s、保持 ≤ 2.2 s），确保实车与 `process_replay` 一致；card 先发 `carStateSP` 后发 `carState`，SubMaster 可能拿到本周期闸门与上周期 carState，50 ms 内的负帧龄按 0 处理；旧日志无时间戳时降级为读数变化检测。
-- 视觉已看到则让行：`radarState.leadOne.present` 且 `dRel ≤ leadTargetDx + 12 m`；未激活且 `radarState` 无效时也让行。
-- 进入与保持分离：进入要求 `vEgo ≥ 3 m/s`、接近速度 `≥ 0.5 m/s`、`0 < Dx ≤ 80 m`、`v_lead < vCruise − 1 m/s`、危险判定（`ttc ≤ 6 s` 或 `Dx ≤ max(18, 1.8·vEgo)`）且连续两帧不同样本确认（`Dx ≤ 30 m` 且 `ttc ≤ 3 s` 时单帧快通道）。一旦激活即持续保持（含低速 `< 3 m/s`、跟停静止前车与匹配前车速度，静止前车包络单调不反弹防二次蠕行），仅在驾驶员接管/退出、转向灯/变道/超车、急弯（`|desiredCurvature| > 0.005`）、过期、视觉接管、目标消失，或 `v_safe ≥ vCruise` 且目标明显远离/拉远时释放。
-  例外：`v_cap = 0` 且已静止或低于 3 m/s（正在停或已停在目标后）时无法重新进入，释放会让车朝目标起步，所以 0x5D9 过期/丢失、`carStateSP` 无效、转向灯、弯道、变道和超车状态都不释放，只有驾驶员（油门、override、退出）或目标本身（视觉看到、消失、远离）结束；此时交通灯绿灯起步也被否决（`FinalPlanArbitrator.start_veto`，起步阻断原因 physicalLead）。
-- 物理边界说明：`0x5D9` 只有 1 Hz 刷新与 80 m 触发量程，帧间前车急刹可带来约 `0.5·a·1² m` 推算偏差，高速对静止目标只能起碰撞缓解/降速兜底作用，无法保证高速全停。
-- 包络：`d_margin = max(8, 1.5·v_lead)`，`d_avail = max(0, Dx − d_margin)`，`v_safe = sqrt(v_lead² + 2·2.0·d_avail)`，限制在 `[v_lead, vCruise]`，仅当 `v_safe < vCruise` 才输出。
+- 接入点：`LongitudinalPlannerSP.effective_radar_state()` 每周期在任何后端之前算一次。CH 前车未激活，或雷达 `leadOne` 存在且
+  `dRel ≤ CH dRel + 12 m` 时原样返回 `sm['radarState']`；否则返回一份副本：`leadOne` 换成 CH 前车（`modelProb 0`，走 MPC 的纯雷达
+  路径，不与 `modelV2.leadsV3` 融合，也不触发 FCW，FCW 需要 `modelProb > 0.9`），原 `leadOne` 比原 `leadTwo` 近（或 `leadTwo` 不存在）时
+  移到 `leadTwo`。Official（两处 `mpc.update`、`hasLead`）、legacy/Experimental 与 TN-NoDEC（`mpc.update`、`hasLead`、`accel_controller`）都读它。
+- 距离与速度：前车速度在该帧第一次出现时固定（`vEgo + vxRel`，< 0.5 m/s 视为静止 0）；`dRel` 从帧时刻按自车速度推算到当前。
+- 输入与时间戳：`carStateSP.teslaLaneGate` 的 `chEnabled`、`carLogMux4Fresh`、`carLogMux4MonoTime`（`CLOCK_BOOTTIME`）、`leadTargetDx`、
+  `leadTargetVxRel(Valid)`、`autoOvertakeState`；以 `sm.logMonoTime['carState']` 计算帧龄（进入 ≤ 1.2 s、保持 ≤ 2.2 s），实车与回放一致。
+- 进入：`vEgo ≥ 3 m/s`、接近速度 `≥ 0.5 m/s`、`0 < Dx ≤ 80 m`、前车速度比设定速度低 1 m/s 以上、危险判定（`ttc ≤ 6 s` 或
+  `Dx ≤ max(18 m, 1.8 s·vEgo)`）、2 s 内两帧不同样本确认（或 `Dx ≤ 30 m`、`ttc ≤ 3 s`、帧龄 ≤ 0.6 s 的单帧快通道）、`radarState` 有效且
+  未看到这辆车、模型规划没有从侧面绕开它。
+- 让行：油门、override、退出、转向灯、变道、自动超车、`|curvature| > 0.005`、帧过期、雷达/视觉看到同一辆或更近的车、目标消失、
+  目标远离（`vxRel > 0.5 m/s` 且低于 3 m/s 或在危险车距外；在车距内继续跟随，由 MPC 拉开距离，避免锯齿）、`Dx > max(80 m, 1.2·进入距离)`。
+- 例外：跟停在静止 CH 前车后（已静止或低于 3 m/s）时，0x5D9 丢失、转向灯、弯道、变道和超车状态都不释放，只有驾驶员或目标本身结束；
+  从这种停车中踩油门离开后 10 s 内不再进入。此时交通灯绿灯起步被 `FinalPlanArbitrator.start_veto`（= `TeslaChLead.start_veto`）否决。
+- 已知限制：DEC 模式选择和 E2E 前车提示仍读真实 `radarState`；停车距离按 MPC 的正常停车距离，不再有额外 8 m 余量；`0x5D9` 只有 1 Hz，
+  帧间前车急刹会让推算距离偏乐观约 `0.5·a` m，高速对静止目标只能起降速兜底作用。
 
-验证：`python openpilot/sunnypilot/selfdrive/controls/tests/tesla_ch_long_safety_e2e.py`（Params → 真实 `LongitudinalPlannerSP` → 设置页，离线）。
+验证：`python -m openpilot.sunnypilot.selfdrive.controls.tests.tesla_ch_lead_e2e`（闭环，真实 Official / Experimental / TN-NoDEC 规划器，离线）。
 
 ## 自动超车（需求 5，`TeslaAutoOvertake`）
 

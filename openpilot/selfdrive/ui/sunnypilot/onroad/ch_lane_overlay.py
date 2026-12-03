@@ -14,6 +14,7 @@ import pyray as rl
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.sunnypilot.common.clock import boottime_ns
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import NAV_RULE_BADGE, read_maneuver
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import TURN_LEFT, TURN_RIGHT
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import car_state_sp_fresh
 from openpilot.selfdrive.ui.sunnypilot.onroad.traffic_control import traffic_card_rect
@@ -115,9 +116,9 @@ def _nav_badge(nav) -> dict:
   if nav is not None and nav.phoneLocationOk:
     kph = nav.roadAttributes.speedLimitKph
     limit_kph = int(kph) if nav.hasRoadAttributes and 1 <= kph <= 250 else None  # 0 unknown, 254 no limit
-    distance = nav.navState.distanceToManeuverM
-    if nav.hasNavState and nav.navState.maneuverType in TURN_LABELS and 0 < distance < 0xFFFFFFFF:
-      turn, turn_m = TURN_LABELS[nav.navState.maneuverType], int(distance)
+    m = read_maneuver(nav, NAV_RULE_BADGE)
+    if m.valid and m.maneuver_type in TURN_LABELS and m.distance_m is not None and 0 < m.distance_m:
+      turn, turn_m = TURN_LABELS[m.maneuver_type], int(m.distance_m)
   return {'limit_kph': limit_kph, 'turn': turn, 'turn_m': turn_m}
 
 

@@ -1,8 +1,7 @@
 """Phone-model blinker/desire intent; ready supplies vehicle/control gates. No phone road attributes are available."""
 from openpilot.sunnypilot.modeld_v2.constants import Meta
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import TURN_LEFT, TURN_RIGHT
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import LEFT, NAV_RULE_TURN, RIGHT, read_maneuver
 
-LEFT, RIGHT = -1, 1
 INTENT_HOLD_NS = 1_000_000_000
 SPACING_NS = 8_000_000_000
 MIN_SPEED = 30 / 3.6  # model lane-change requests only from 30 km/h (xpilot nav_lane_change)
@@ -69,12 +68,9 @@ class TurnSignal:
     self.last_ns = now_ns
 
   def observe(self, nav, physical_stalk=False):
-    if not (nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState):
-      return 0
-    distance = nav.navState.distanceToManeuverM
-    maneuver = nav.navState.maneuverType
-    want = LEFT if maneuver in TURN_LEFT else RIGHT if maneuver in TURN_RIGHT else 0
-    if not want or distance == 0xFFFFFFFF:
+    m = read_maneuver(nav, NAV_RULE_TURN)
+    want, distance = m.turn, m.distance_m
+    if not (m.valid and want and distance is not None):
       return 0
     # Nav has no junction ID. After passing the old point, require the new target to persist over actual travel.
     if self.direction and self.remaining_m <= 0 and distance > self.closest_m + TURN_POSITION_MARGIN_M:
@@ -99,7 +95,7 @@ class TurnSignal:
 
   def update(self, nav, v_ego, blinker_on, blocked=0, start_allowed=None):
     want = self.observe(nav)
-    distance = nav.navState.distanceToManeuverM
+    distance = read_maneuver(nav, NAV_RULE_TURN).distance_m
     if (not want or self.fired or self.driver_paused or blinker_on or want == blocked or not TURN_MIN_SPEED <= v_ego < TURN_MAX_SPEED or
         (self.direction and (self.direction != want or abs(self.remaining_m - distance) > TURN_POSITION_MARGIN_M))):
       return 0

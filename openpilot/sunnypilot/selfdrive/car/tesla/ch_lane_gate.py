@@ -21,7 +21,8 @@ from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import (  # noqa: F401  
   GEOMETRY_FORK_SELECTED, GEOMETRY_LINE_USABLE, GPS_MOTION_ADDRESS, GPS_POSITION_ADDRESS, LANE_ADDRESS, LANES_ADDRESS,
   MESSAGES, MUX_SIGNAL, ROAD_ADDRESS, STATUS2_ADDRESS, VISUAL_DEBUG_ADDRESS, ZERO_FRAMES, ChFrame, decode, extract,
   fresh as _fresh, valid_tesla_checksum)
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, TURN_LEFT, TURN_RIGHT
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import NAV_RULE_TURN, read_maneuver
 
 # Freshness windows live next to each message's period in ch_frames.MESSAGES.
 AUTO_LANE_FRESH_NS = MESSAGES[AUTO_LANE_ADDRESS].fresh_ns
@@ -601,12 +602,11 @@ class TeslaChLaneGate:
     return is_allowed(action, self.verdict(direction, now_ns))
 
   def _turn_nav(self, side: str, sm_now_ns: int, pulse: bool) -> TurnNav:
-    nav_valid = nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)  # checked first: sm may not carry navStateSP
-    nav = self.sm["navStateSP"] if nav_valid else None
-    nav_valid = nav_valid and nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState
-    same_turn = bool(nav_valid and nav.navState.maneuverType in (TURN_LEFT if side == "Left" else TURN_RIGHT))
-    dist_valid = bool(nav_valid and nav.navState.distanceToManeuverM != 0xFFFFFFFF)
-    return TurnNav(pulse, same_turn, dist_valid, bool(same_turn and dist_valid and nav.navState.distanceToManeuverM <= MANUAL_TURN_APPROACH_M))
+    fresh = nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)  # checked first: sm may not carry navStateSP
+    m = read_maneuver(self.sm["navStateSP"] if fresh else None, NAV_RULE_TURN)
+    same_turn = bool(m.valid and m.turn == (LEFT if side == "Left" else RIGHT))
+    dist_valid = bool(m.valid and m.distance_m is not None)
+    return TurnNav(pulse, same_turn, dist_valid, bool(same_turn and dist_valid and m.distance_m <= MANUAL_TURN_APPROACH_M))
 
   def publish(self, state_sp, now_ns: int, nav_owned: bool = False, nav_turn_signal_pulse: bool = False,
               sm_now_ns: int | None = None) -> None:

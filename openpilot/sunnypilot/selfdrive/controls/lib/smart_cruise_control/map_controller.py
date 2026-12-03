@@ -1,3 +1,4 @@
+from dataclasses import replace
 import json
 import math
 import platform
@@ -12,6 +13,7 @@ from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.navd.helpers import Coordinate
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import NAV_RULE_ON_ROUTE, NavManeuverTracker
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import TURN_LEFT, TURN_RIGHT
 
 MapState = VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.MapState
@@ -89,6 +91,7 @@ class SmartCruiseControlMap:
     self.junction = None  # [remaining_m, v_turn, last_sample_ns, maneuverType]
     self.junction_key = None  # (distanceToManeuverM, maneuverType) of the latched phone distance
     self.nav_sample = None
+    self.nav_tracker = NavManeuverTracker(replace(NAV_RULE_ON_ROUTE, max_age_ms=JUNCTION_MAX_AGE_MS))
     self.frame = -1
     self.clock = clock or (time.monotonic_ns if platform.system() == "Darwin" else
                            lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME))
@@ -260,18 +263,17 @@ class SmartCruiseControlMap:
       sample = (self.sm.logMonoTime.get("navStateSP", 0), nav.frameIndex)
       new = sample != self.nav_sample  # only a new sample re-latches; a repeated one would undo the dead reckoning
       self.nav_sample = sample
-      state, road = nav.navState, nav.roadAttributes
+      road = nav.roadAttributes
       # A motorway mainline "turn" is a lane split or interchange, never an urban junction; its exit ramp still slows.
       motorway = nav.hasRoadAttributes and road.roadClass == MOTORWAY and not road.ramp
-      on_route = (nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState and state.onRoute and
-                  state.ageMs < JUNCTION_MAX_AGE_MS)
+      m = self.nav_tracker.update(nav, v_ego=self.v_ego)
+      on_route = m.valid
       if (new and on_route and not motorway and
-          state.maneuverType in JUNCTION_SPEEDS and 0 < state.distanceToManeuverM <= JUNCTION_MAX_M):
-        key = (state.distanceToManeuverM, state.maneuverType)
+          m.maneuver_type in JUNCTION_SPEEDS and m.reported_m is not None and 0 < m.reported_m <= JUNCTION_MAX_M):
+        key = (m.reported_m, m.maneuver_type)
         if key != self.junction_key:
           # The phone updates the distance at ~1 Hz; navStateSP repeats it at 20 Hz. Only a new distance re-latches.
-          remaining = max(0.0, state.distanceToManeuverM - max(self.v_ego, 0.0) * state.ageMs / 1000.0)
-          self.junction_key, self.junction = key, [remaining, JUNCTION_SPEEDS[state.maneuverType], now_ns, state.maneuverType]
+          self.junction_key, self.junction = key, [m.distance_m, JUNCTION_SPEEDS[m.maneuver_type], now_ns, m.maneuver_type]
         elif self.junction is not None:
           self.junction[2] = now_ns  # a fresh repeat keeps the latch alive without undoing the dead reckoning
       elif new:
@@ -279,7 +281,7 @@ class SmartCruiseControlMap:
         # Reached the junction and a fresh on-route sample has moved on to another maneuver: the turn is over.
         # Before the junction, or with the same turn at 0 m, keep dead-reckoning (early switch / phone jitter).
         if (on_route and self.junction is not None and self.junction[0] <= 0.0 and
-            (state.maneuverType != self.junction[3] or state.distanceToManeuverM > JUNCTION_MAX_M)):
+            (m.maneuver_type != self.junction[3] or m.reported_m is None or m.reported_m > JUNCTION_MAX_M)):
           self.junction = None
     if self.junction is not None and (now_ns - self.junction[2] > JUNCTION_HOLD_NS or self.junction[0] <= JUNCTION_PAST_M):
       self.junction = None

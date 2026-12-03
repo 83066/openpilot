@@ -4,6 +4,7 @@ from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_N
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import FORK_SELECTED, MODEL_FRESH_NS, TeslaAutoOvertake
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import (LEFT, RIGHT, SPACING_NS, TURN_DISTANCE_M, TURN_MIN_SPEED,
                                                                        TURN_POSITION_MARGIN_M, TurnSignal)
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import NAV_RULE_ON_ROUTE, read_maneuver
 from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import RouteLanePolicy
 from openpilot.sunnypilot.selfdrive.car.tesla.route_advice_signal import ROUTE_ADVICE_MIN_SPEED, RouteAdviceLatch
 
@@ -450,6 +451,7 @@ class TurnSignalArbiter:
         self.sm, 'routeLaneAdvice', sm_now_ns, MODEL_FRESH_NS, self.prefer_log_time):
       advice = self.sm['routeLaneAdvice']
     nav = self.sm['navStateSP'] if fresh_nav else None
+    nav_m = read_maneuver(nav, NAV_RULE_ON_ROUTE)
     self.route_advice.advance(now_ns, turn_speed, nav, advice)
     suggested = self.route_advice.observe(advice, now_ns)
     def advice_allowed(d, mid_pulse=False):
@@ -462,9 +464,8 @@ class TurnSignalArbiter:
       lane_change_ok = lane_change == 'off' or (mid_pulse and lane_change in ('preLaneChange', 'laneChangeStarting') and
                                                 str(meta.laneChangeDirection) == ('left' if left else 'right'))
       blinkers = (cs.rightBlinker if left else cs.leftBlinker) if mid_pulse else (cs.leftBlinker or cs.rightBlinker or self.stalk.blinkers)
-      if not (self.route_advice_enabled and safe and car_control.enabled and fresh_nav and nav.routeOk and nav.phoneLocationOk and
-              nav.hasNavState and nav.navState.onRoute and not nav.rerouting and
-              TURN_DISTANCE_M < nav.navState.distanceToManeuverM < 0xffffffff and
+      if not (self.route_advice_enabled and safe and car_control.enabled and nav_m.valid and
+              nav_m.distance_m is not None and TURN_DISTANCE_M < nav_m.distance_m and
               turn_speed >= max(ROUTE_ADVICE_MIN_SPEED, self.lane_turn_speed_limit) and gate and gate.virtualLaneViewRange > 0 and
               gate.leftFork != FORK_SELECTED and gate.rightFork != FORK_SELECTED and
               self.stalk.warning_fresh(now_ns) and self.stalk.template_fresh(now_ns) and not blinkers and
@@ -529,8 +530,7 @@ class TurnSignalArbiter:
           self._retry_nav_turn()  # no 0x249 frame reached the car
     # Auto-overtake only while 0x24A has nothing pending and navigation neither requests, signals nor owns the blinker,
     # and never against a valid, qualified AMap lane recommendation.
-    route_valid = bool(suggested and fresh_nav and nav.routeOk and nav.phoneLocationOk and nav.hasNavState and
-                       getattr(nav.navState, 'onRoute', False) and not nav.rerouting)
+    route_valid = bool(suggested and nav_m.valid)
     nav_active = bool(self.nav_turn or self.nav_owned or direction in (LEFT, RIGHT) or
                       route_valid or self.ch.pending != "none")
     overtake_sends = self._update_overtake(cs, car_control, now_ns, gate, verdicts, ch_conflict, nav_active, sm_now_ns,

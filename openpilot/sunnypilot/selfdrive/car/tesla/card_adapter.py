@@ -12,7 +12,7 @@ from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.common.clock import boottime_ns
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import (CH_ADDRESSES, CH_BLE_SOURCE, CH_DLC, CH_WIRED_PRIORITY_NS,  # noqa: F401
                                                                  ChFrameIntake, ble_can_list)
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import TeslaChLaneGate
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Action, TeslaChLaneGate
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import TurnSignalArbiter
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (DIRECTION_CODES as OVERTAKE_DIRECTION_CODES,
@@ -197,10 +197,10 @@ class TeslaCardAdapter:
     right_level = int(cs_levels[1] if cs_levels[1] is not None else 2 if getattr(car_state, "rightBlindspot", False) else 0)
     self.ambient.update_blindspot(left_level, right_level, self._night_mode(now_nanos), now_nanos)
     sends = self.ambient.take_can_sends(now_nanos)
-    gate = self.lane_gate.snapshot(now_nanos, cs_levels)
+    gate = self.lane_gate.snapshot(now_nanos, cs_levels, (bool(getattr(car_state, "leftBlindspot", False)), bool(getattr(car_state, "rightBlindspot", False))))
     traffic_control = self.traffic_control_observer.snapshot(now_nanos) if self.traffic_control_observer is not None else None
-    return sends + self.turn_signals.update(car_state, car_control, now_nanos, self.lane_gate.ch_available, sm_now_ns, gate,
-                                            self.lane_gate.turn_available, traffic_control=traffic_control)
+    return sends + self.turn_signals.update(car_state, car_control, now_nanos, lambda d, t: self.lane_gate.allows(Action.CH_0X24A, d, t),
+                                            sm_now_ns, gate, traffic_control=traffic_control)
 
   def _apply_pending_config(self) -> None:
     """Card thread only: apply the newest params snapshot once."""

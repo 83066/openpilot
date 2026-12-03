@@ -7,9 +7,13 @@ hands this gate decoded frames; the signal layout and freshness windows are ch_f
 Rear blind spots come only from native Panda bus 2 0x39B DAS_status (the intake decodes it); 0x399's blind-spot bits
 are never read, 0x399 only supplies DAS_autoLaneChangeState.
 
-carStateSP carries the raw inputs (teslaLaneGate) plus boolean verdicts at 100 Hz. Reason text is never built there:
-describe_lane_gate() derives it on demand from the same reason codes that decide the verdicts.
+carStateSP carries the raw inputs (teslaLaneGate) plus the per-side verdict at 100 Hz: side_verdict() builds one Verdict (level, blocking
+reason codes, recent-obstruction latches) per side and is_allowed() is the one policy table every consumer asks. Reason text is never built
+there: describe_lane_gate() derives it on demand from the same reason codes that decide the verdicts.
 """
+import math
+from dataclasses import dataclass, replace
+from enum import IntEnum
 from types import SimpleNamespace
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import (  # noqa: F401  (re-exports: other modules import these from here)
@@ -87,6 +91,12 @@ FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data
 # 0x239 geometry that may stand in for 0x247 NO_LANES (3) / 0x399 NO_LANES (1) on ordinary urban roads.
 GEOMETRY_MIN_VIEW_M = 15
 MANUAL_TURN_APPROACH_M = 30  # a fresh nav turn this close lets a junction turn through CH lane-change blocks
+# Self-initiated actions (auto-overtake) stay off a side that was recently obstructed. Field 0000002a seg 7: mux 4 right 0.625 m,
+# 0.53 s later 0 (then a far 52.75 m car); 0x39B warned only 1.74 s after the 0.
+NEAR_SIDE_VANISH_DX_M = 12.0
+NEAR_SIDE_VANISH_JUMP_M = 15.0
+NEAR_SIDE_VANISH_HOLD_NS = 3_500_000_000
+BLINDSPOT_CLEAR_HOLD_NS = 1_500_000_000
 
 
 def sm_fresh(sm, service: str, sm_now_ns: int, window: int, prefer_log_time: bool = False) -> bool:
@@ -238,11 +248,11 @@ def describe_lane_gate(gate, side: str, *, tr_fn=None) -> tuple[list[str], list[
   return [_reason_text(code, side, tr) for code in blocks], [_reason_text(code, side, tr) for code in ignored]
 
 
-def ch_side_confirmed(gate, side: str) -> bool:
+def _confirmed(gate, side: str, blindspot_warn: bool) -> bool:
   """Affirmative CH permission for 'Left'/'Right': CH enabled, fresh 0x239 lane exists, at least one fresh 0x247/0x399,
   neither source reports a directional or lane-marking-type restriction (see _permission_relaxed), and either one
   explicitly permits that side or usable 0x239 geometry stands in with no fresh obstacle."""
-  if gate is None or not (gate.chEnabled and gate.lanesFresh):
+  if not (gate.chEnabled and gate.lanesFresh):
     return False
   if not (gate.leftLaneExists if side == "Left" else gate.rightLaneExists):
     return False
@@ -258,15 +268,167 @@ def ch_side_confirmed(gate, side: str) -> bool:
   if (lane_fresh and gate.laneStatus in SIDES[side][0]) or (auto_fresh and gate.autoLaneStatus in AUTO_LANE_ALLOWED[side]):
     return True
   _, requests, obstacles, _ = SIDES[side]
-  obstacle = ((lane_fresh and gate.requestStatus in requests) or (auto_fresh and gate.autoLaneStatus in obstacles) or
-              getattr(gate, f"blindSpotWarn{side}", False))
+  obstacle = (lane_fresh and gate.requestStatus in requests) or (auto_fresh and gate.autoLaneStatus in obstacles) or blindspot_warn
   return ch_geometry_usable(gate, side) and not obstacle
 
 
-def ch_side_open(cs_sp, side: str) -> bool:
-  """carStateSP confirms CH permission for 'Left'/'Right' and its published verdict allows the lane change."""
-  return (cs_sp is not None and ch_side_confirmed(getattr(cs_sp, 'teslaLaneGate', None), side) and
-          bool(cs_sp.laneChangeLeftAllowed if side == "Left" else cs_sp.laneChangeRightAllowed))
+class Level(IntEnum):
+  """One per-side verdict, ordered: a lower level is more restrictive. Published as teslaLaneGate.sideLevel{Left,Right}."""
+  OBSTACLE = 0    # a blocking code that is a physical obstacle (_physical_obstacle)
+  FORBIDDEN = 1   # other blocking codes: line type, no lane, directional / NO_LANES, slow target, ...
+  UNKNOWN = 2     # no blocking code, but CH is disabled or both 0x247 and 0x399 are stale
+  OPEN = 3        # no blocking code, CH fresh, not affirmatively confirmed
+  CONFIRMED = 4   # _confirmed and no blocking code
+
+
+class Action(IntEnum):
+  DRIVER_LANE_CHANGE = 0  # published laneChange{Left,Right}Allowed (modeld / selfdrived)
+  NAV_LANE_CHANGE = 1     # navigation model lane-change tap
+  CH_0X24A = 2            # stock 0x24A intent clone
+  ABORT = 3               # mid-lane-change recheck: published laneChange{Left,Right}Obstacle
+  JUNCTION_TURN = 4       # physical obstruction only (nav junction tap)
+  MANUAL_TURN = 5         # published laneTurn{Left,Right}Blocked (needs a TurnNav)
+  ROUTE_ADVICE = 6        # route lane advice signal / phone lane shadow
+  AUTO_OVERTAKE = 7       # start of a self-initiated overtake
+  OVERTAKE_PULSE = 8      # recheck while the overtake blinker pulse is sent
+  CONFIRMED_OPEN = 9      # UI lane-open and road-edge suppression: affirmative CH permission only
+
+
+@dataclass(frozen=True)
+class Verdict:
+  level: int
+  codes: tuple = ()           # blocking reason codes in display order (describe_lane_gate / lane_change_block_category read these)
+  physical: tuple = ()        # the subset of codes that is a physical obstacle
+  hard: tuple = ()            # overtake_side_blocks: mask-independent hard overtake vetoes
+  near_target: bool = False   # fresh near-side target hold, whatever TeslaLaneNearSideCheck says
+  blind_clear: bool = False   # affirmative native 0x39B clear
+  blind_level: int = 0        # 0x39B warning level 0 / 1 / 2
+  recent_blind: bool = False  # a blind-spot warning within BLINDSPOT_CLEAR_HOLD_NS
+  recent_near: bool = False   # a near mux 4 side target or its vanish within NEAR_SIDE_VANISH_HOLD_NS
+  permission_check: bool = False  # CH enabled and TeslaLanePermissionCheck on
+
+  @property
+  def recently_obstructed(self) -> bool:
+    return self.recent_blind or self.recent_near
+
+  def with_blindspot(self, warn: bool) -> "Verdict":
+    """The same side with another source's (CarState) blind-spot warning folded in."""
+    if not warn:
+      return self
+    code = ("blindspot",)
+    return replace(self, level=Level.OBSTACLE, codes=self.codes + (code,) if code not in self.codes else self.codes,
+                   physical=self.physical + (code,) if code not in self.physical else self.physical,
+                   hard=self.hard + ("blindspot_occupied",) if "blindspot_occupied" not in self.hard else self.hard,
+                   blind_clear=False, blind_level=max(self.blind_level, 1))
+
+
+@dataclass(frozen=True)
+class TurnNav:
+  """Navigation facts MANUAL_TURN needs for one side (built by the gate; the policy stays free of SubMaster)."""
+  pulse: bool       # the nav turn-signal pulse is active
+  same_turn: bool   # a valid nav turn this way
+  dist_valid: bool  # valid nav with a known distance to the maneuver
+  near: bool        # that turn is within MANUAL_TURN_APPROACH_M
+
+
+def side_verdict(gate, side: str, blindspot_warn: bool | None = None, lane_newer: bool | None = None) -> Verdict:
+  """The single per-side verdict for 'Left'/'Right' from a gate-like object (SimpleNamespace or teslaLaneGate reader).
+  blindspot_warn: raw fresh native 0x39B warning; None reads gate.blindSpotWarn{side} (the fused CarState + 0x39B warning in
+  TeslaChLaneGate.snapshot, absent on capnp). Recent latches and clear / level / near-target fields are read when present."""
+  blocks, _ = _side_codes(gate, side, blindspot_warn, lane_newer)
+  physical = tuple(code for code in blocks if _physical_obstacle(code, side))
+  warn = getattr(gate, f"blindSpotWarn{side}", False) if blindspot_warn is None else blindspot_warn
+  if physical:
+    level = Level.OBSTACLE
+  elif blocks:
+    level = Level.FORBIDDEN
+  elif _confirmed(gate, side, bool(warn)):
+    level = Level.CONFIRMED
+  elif not gate.chEnabled or not (gate.laneStatusFresh or gate.autoLaneStatusFresh):
+    level = Level.UNKNOWN
+  else:
+    level = Level.OPEN
+  mask = gate.disabledChecksMask
+  return Verdict(level, tuple(blocks), physical, overtake_side_blocks(gate, side),
+                 bool(getattr(gate, f"nearSideTarget{side}", False)), bool(getattr(gate, f"blindSpotClear{side}", False)),
+                 int(getattr(gate, f"blindSpotLevel{side}", 0)), bool(getattr(gate, f"recentBlind{side}", False)),
+                 bool(getattr(gate, f"recentNear{side}", False)), bool(gate.chEnabled and not mask & CHECK_BITS["TeslaLanePermissionCheck"]))
+
+
+def is_allowed(action: Action, v: Verdict, nav: TurnNav | None = None) -> bool:
+  """Is this side allowed for the action? Every consumer asks here; each row is one action's rule over the verdict.
+  Distinctions the single level cannot express stay explicit below."""
+  if action in (Action.DRIVER_LANE_CHANGE, Action.NAV_LANE_CHANGE, Action.CH_0X24A):
+    return v.level >= Level.UNKNOWN  # permissive: only an explicit fresh block stops it
+  if action == Action.ABORT:
+    return v.level != Level.OBSTACLE  # the near-side target counts here ...
+  if action == Action.JUNCTION_TURN:
+    return all(code[0] == "near_side" for code in v.physical)  # ... but not for a junction turn
+  if action == Action.MANUAL_TURN:
+    blocked = not is_allowed(Action.JUNCTION_TURN, v)
+    if nav.pulse:
+      return not (blocked or not nav.same_turn)
+    # Manual turn (explicit-block only): absent, stale, rerouting or invalid-distance nav and CH never block.
+    # Slow-target requests (20/21) gate highway lane-change starts, not junction turns.
+    turn_codes = [code for code in v.codes if not (code[0] == "request" and code[1] in (20, 21))]
+    return not (blocked or (nav.dist_valid and not nav.near) or (bool(turn_codes) and v.permission_check and not nav.near))
+  if action == Action.ROUTE_ADVICE:
+    return v.level == Level.CONFIRMED and v.blind_clear and not v.near_target  # near_target counts even with TeslaLaneNearSideCheck off
+  if action == Action.CONFIRMED_OPEN:
+    return v.level == Level.CONFIRMED
+  if action in (Action.AUTO_OVERTAKE, Action.OVERTAKE_PULSE):
+    # hard vetoes ignore TeslaLanePermissionCheck; the blind-spot latch only gates a start; the near-side latch keeps its own
+    # overtake reason (TARGET_LANE_OCCUPIED), so the planner reads v.recent_near itself.
+    return not v.hard and v.level >= Level.UNKNOWN and not (action == Action.AUTO_OVERTAKE and v.recent_blind)
+  raise ValueError(action)
+
+
+def published_verdict(cs_sp, side: str, cs_blindspot: bool = False) -> Verdict:
+  """The verdict as carStateSP published it, for cross-process consumers (codes are not published)."""
+  gate = cs_sp.teslaLaneGate
+  return Verdict(Level(getattr(gate, f"sideLevel{side}")), near_target=getattr(gate, f"nearSideTarget{side}"),
+                 blind_clear=getattr(gate, f"blindSpotClear{side}")).with_blindspot(cs_blindspot)
+
+
+def published_allows(action: Action, cs_sp, side: str, cs_blindspot: bool = False) -> bool:
+  """is_allowed() on a carStateSP; a missing carStateSP allows nothing."""
+  return cs_sp is not None and is_allowed(action, published_verdict(cs_sp, side, cs_blindspot))
+
+
+class RecentObstruction:
+  """Per-side latches for self-initiated actions: a near mux 4 side target (<= NEAR_SIDE_VANISH_DX_M) or its vanish / jump away
+  holds the side NEAR_SIDE_VANISH_HOLD_NS (a car sliding into the blind-spot transition zone before 0x39B reports it), and a
+  blind-spot warning holds it BLINDSPOT_CLEAR_HOLD_NS past clearing."""
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self) -> None:
+    self.near_dx = {"Left": 0.0, "Right": 0.0}  # last fresh mux 4 near side target, 0: none
+    self.frame_ns = 0
+    self.near_until = {"Left": 0, "Right": 0}
+    self.blind_until = {"Left": 0, "Right": 0}
+
+  def update(self, now_ns: int, blind_warn: tuple, mux4_fresh: bool, mux4_ns: int, target_dx: tuple) -> None:
+    """Every cycle. blind_warn / target_dx: (left, right)."""
+    for side, warn in zip(("Left", "Right"), blind_warn, strict=True):
+      if warn:
+        self.blind_until[side] = now_ns + BLINDSPOT_CLEAR_HOLD_NS
+    if not mux4_fresh or (mux4_ns > 0 and mux4_ns == self.frame_ns):
+      return  # each mux 4 frame is judged once; stale data neither latches nor forgets a near target
+    self.frame_ns = mux4_ns
+    for side, dx in zip(("Left", "Right"), target_dx, strict=True):
+      dx = float(dx) if math.isfinite(dx) else 0.0
+      near, previous = 0.0 < dx <= NEAR_SIDE_VANISH_DX_M, self.near_dx[side]
+      if near or (previous > 0.0 and (dx <= 0.0 or dx - previous > NEAR_SIDE_VANISH_JUMP_M)):
+        self.near_until[side] = now_ns + NEAR_SIDE_VANISH_HOLD_NS
+      self.near_dx[side] = dx if near else 0.0
+
+  def blind(self, side: str, now_ns: int) -> bool:
+    return now_ns < self.blind_until[side]
+
+  def near(self, side: str, now_ns: int) -> bool:
+    return now_ns < self.near_until[side]
 
 
 def blindspot_clear(raw: int | None, cs_level: int | None) -> bool:
@@ -291,6 +453,7 @@ class TeslaChLaneGate:
     self.diagnostics: dict = {}  # address or (0x5D9, mux) -> last accepted ChFrame
     self.near_side_target_ns = {}
     self._near_side_in_range_ns: dict[str, int] = {}
+    self.recent = RecentObstruction()  # updated by snapshot(), once per card cycle
     self.near_side_distance_raw = 3 * 16
     self.enabled = False  # TeslaChCan: consume CH frames
     self.rejected_frames = 0  # counted by ch_frames.ChFrameIntake, published as rejectedFrames
@@ -317,6 +480,7 @@ class TeslaChLaneGate:
     self.diagnostics.clear()
     self.near_side_target_ns.clear()
     self._near_side_in_range_ns.clear()
+    self.recent.reset()
 
   def accept(self, frame: ChFrame) -> None:
     """Cache one decoded CH frame the intake accepted (checksum, counter and ordering already done); each ID (and 0x5D9
@@ -396,31 +560,31 @@ class TeslaChLaneGate:
   def _auto_lane_fresh(self, now_ns: int) -> bool:
     return _fresh(self.auto_lane_status_ns, now_ns, AUTO_LANE_FRESH_NS)
 
-  def _raw_blindspot_warn(self, side: str, now_ns: int) -> bool:
-    """Fresh native 0x39B DAS_blindSpotRear{Left,Right} at a warning level (1/2); 0 clear and 3 SNA do not warn."""
-    return self._blindspot_raw(side, now_ns) in (1, 2)
-
-  def _blindspot_level(self, side: str, now_ns: int) -> int:
-    """carStateSP blindSpotLevel{Left,Right}: the fresh native warning level, 0 when clear, SNA or stale."""
-    raw = self._blindspot_raw(side, now_ns)
-    return raw if raw in (1, 2) else 0
-
-  def _gate_ns(self, now_ns: int) -> SimpleNamespace:
-    """The teslaLaneGate fields _side_codes / _turn_blocked read, built without a carStateSP message."""
-    auto_fresh = self._auto_lane_fresh(now_ns)
+  def _gate_ns(self, now_ns: int, cs_levels: tuple = (None, None)) -> SimpleNamespace:
+    """The one gate state every verdict is built from, without a carStateSP message. cs_levels: CarState
+    tesla_blindspot_{left,right}_level (opendbc's decode of the same bus 2 0x39B), None when the CarState has none; the
+    blind-spot warning / level fields fuse them with the native 0x39B, and are the raw native values without them."""
+    raw = {side: self._blindspot_raw(side, now_ns) for side in ("Left", "Right")}
+    level = {side: max(raw[side] if raw[side] in (1, 2) else 0, cs_levels[i] if cs_levels[i] in (1, 2) else 0)
+             for i, side in enumerate(("Left", "Right"))}
     gate = SimpleNamespace(
       laneStatusFresh=self._lane_fresh(now_ns),
       laneStatusSeen=self.lane_status_ns != 0,
       laneStatus=self.lane_status,
       requestStatus=self.request_status,
-      autoLaneStatusFresh=auto_fresh,
+      autoLaneStatusFresh=self._auto_lane_fresh(now_ns),
       autoLaneStatus=self.auto_lane_status,
       disabledChecksMask=sum(bit for key, bit in CHECK_BITS.items() if not self.checks[key]),
       navOwned=False,
       nearSideTargetLeft=self._near_side_target("Left", now_ns),
       nearSideTargetRight=self._near_side_target("Right", now_ns),
-      blindSpotWarnLeft=self._raw_blindspot_warn("Left", now_ns),
-      blindSpotWarnRight=self._raw_blindspot_warn("Right", now_ns),
+      nearSideCheckEnabled=bool(self.checks["TeslaLaneNearSideCheck"]),
+      blindSpotWarnLeft=level["Left"] > 0, blindSpotWarnRight=level["Right"] > 0,
+      blindSpotLevelLeft=level["Left"], blindSpotLevelRight=level["Right"],
+      blindSpotClearLeft=blindspot_clear(raw["Left"], cs_levels[0]), blindSpotClearRight=blindspot_clear(raw["Right"], cs_levels[1]),
+      blindSpotFresh=_fresh(self.blindspot_ns, now_ns, DAS_STATUS_FRESH_NS),
+      recentBlindLeft=self.recent.blind("Left", now_ns), recentBlindRight=self.recent.blind("Right", now_ns),
+      recentNearLeft=self.recent.near("Left", now_ns), recentNearRight=self.recent.near("Right", now_ns),
       laneNewerThanAuto=self.lane_status_ns >= self.auto_lane_status_ns,
       chEnabled=self.enabled, leftLaneExists=False, rightLaneExists=False, virtualLaneWidth=0.0, virtualLaneViewRange=0,
       virtualLaneC0=0.0, leftLineUsage=0, rightLineUsage=0, leftFork=0, rightFork=0,
@@ -428,109 +592,65 @@ class TeslaChLaneGate:
     self._publish_lanes(gate, now_ns)
     return gate
 
-  def ch_available(self, direction: int, now_ns: int) -> bool:
-    """Permissive CH gate (-1 left, 1 right): missing/stale/non-explicit states allow; only an explicit fresh block stops it."""
-    blocks, _ = _side_codes(self._gate_ns(now_ns), "Left" if direction == LEFT else "Right")
-    return not blocks
+  def verdict(self, direction: int, now_ns: int) -> Verdict:
+    """Raw-native-only verdict for -1 left / 1 right (the 0x24A path and direct callers)."""
+    return side_verdict(self._gate_ns(now_ns), "Left" if direction == LEFT else "Right")
 
-  def turn_available(self, direction: int, now_ns: int) -> bool:
-    """Physical-obstruction gate (-1 left, 1 right): only a fresh physical obstruction blocks. The arbiter also uses it for
-    mid-lane-change obstacle aborts, so NO_LANES, one-side-only, lane-marking type, slow-target and nav states never block."""
-    return not self._turn_blocked("Left" if direction == LEFT else "Right", self._gate_ns(now_ns), now_ns, 0, False)
+  def allows(self, action: Action, direction: int, now_ns: int) -> bool:
+    """is_allowed(action) on this gate's current raw-native verdict; direction -1 left, 1 right."""
+    return is_allowed(action, self.verdict(direction, now_ns))
 
-  def _turn_blocked(self, side: str, gate, now_ns: int, sm_now_ns: int, nav_turn_signal: bool,
-                    lane_codes: list | None = None) -> bool:
-    """lane_codes: that side's blocking _side_codes, given only for the published laneTurn*Blocked; None keeps the
-    physical-obstruction-only verdict turn_available relies on."""
-    # Junction turns use physical obstruction states, not lane-change speed/line/AP requirements.
-    # Slow-target 0x247 requests (20/21) are not physical obstructions; 0x247 side obstacles are.
-    _, requests, obstacles, turn_states = SIDES[side]
-    mask = gate.disabledChecksMask
-    side_request = (self.request_status in requests and REQUEST_CHECKS[self.request_status] == "TeslaLaneSideCheck")
-    blocked = (self._raw_blindspot_warn(side, now_ns) or
-               (gate.laneStatusFresh and self.lane_status in turn_states and not mask & CHECK_BITS["TeslaLanePermissionCheck"]) or
-               (gate.laneStatusFresh and side_request and not mask & CHECK_BITS["TeslaLaneSideCheck"]) or
-               (gate.autoLaneStatusFresh and self.auto_lane_status in obstacles and
-                not mask & CHECK_BITS[OBSTACLE_CHECKS[self.auto_lane_status]]))
-    if lane_codes is None and not nav_turn_signal:
-      return blocked
+  def _turn_nav(self, side: str, sm_now_ns: int, pulse: bool) -> TurnNav:
     nav_valid = nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)  # checked first: sm may not carry navStateSP
     nav = self.sm["navStateSP"] if nav_valid else None
     nav_valid = nav_valid and nav.phoneLocationOk and nav.routeOk and not nav.rerouting and nav.hasNavState
-    nav_same_turn = nav_valid and nav.navState.maneuverType in (TURN_LEFT if side == "Left" else TURN_RIGHT)
-    nav_dist_valid = nav_valid and nav.navState.distanceToManeuverM != 0xFFFFFFFF
-    nav_near_turn = nav_same_turn and nav_dist_valid and nav.navState.distanceToManeuverM <= MANUAL_TURN_APPROACH_M
-    if nav_turn_signal:
-      blocked |= not nav_same_turn
-    elif lane_codes is not None:
-      # Manual turn (explicit-block only): absent, stale, rerouting or invalid-distance nav and CH never block.
-      # Slow-target requests (20/21) gate highway lane-change starts, not junction turns.
-      blocked |= nav_dist_valid and not nav_near_turn  # valid nav: no turn this way within the approach distance
-      turn_lane_codes = [code for code in lane_codes if not (code[0] == "request" and code[1] in (20, 21))]
-      blocked |= (bool(turn_lane_codes) and gate.chEnabled and not gate.disabledChecksMask & CHECK_BITS["TeslaLanePermissionCheck"] and
-                  not nav_near_turn)
-    return blocked
+    same_turn = bool(nav_valid and nav.navState.maneuverType in (TURN_LEFT if side == "Left" else TURN_RIGHT))
+    dist_valid = bool(nav_valid and nav.navState.distanceToManeuverM != 0xFFFFFFFF)
+    return TurnNav(pulse, same_turn, dist_valid, bool(same_turn and dist_valid and nav.navState.distanceToManeuverM <= MANUAL_TURN_APPROACH_M))
 
   def publish(self, state_sp, now_ns: int, nav_owned: bool = False, nav_turn_signal_pulse: bool = False,
               sm_now_ns: int | None = None) -> None:
     """now_ns: can clock for CH frames; sm_now_ns: SubMaster clock for navStateSP (defaults to now_ns)."""
     sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
     gate = state_sp.teslaLaneGate
-    gate.laneStatusFresh = self._lane_fresh(now_ns)
-    gate.laneStatusSeen = self.lane_status_ns != 0
+    ns = self._gate_ns(now_ns)
+    gate.laneStatusFresh, gate.laneStatusSeen = ns.laneStatusFresh, ns.laneStatusSeen
     gate.laneStatus = self.lane_status
     gate.requestStatus = self.request_status
-    gate.autoLaneStatusFresh = self._auto_lane_fresh(now_ns)
+    gate.autoLaneStatusFresh = ns.autoLaneStatusFresh
     gate.autoLaneStatus = self.auto_lane_status
-    gate.disabledChecksMask = sum(bit for key, bit in CHECK_BITS.items() if not self.checks[key])
+    gate.disabledChecksMask = ns.disabledChecksMask
     gate.navOwned = nav_owned
     gate.chEnabled = self.enabled
     gate.rejectedFrames = self.rejected_frames & 0xFFFFFFFF
     self._publish_diagnostics(gate, now_ns)
-    gate.nearSideTargetLeft = self._near_side_target("Left", now_ns)
-    gate.nearSideTargetRight = self._near_side_target("Right", now_ns)
-    lane_newer = self.lane_status_ns >= self.auto_lane_status_ns
-    left, _ = _side_codes(gate, "Left", self._raw_blindspot_warn("Left", now_ns), lane_newer)
-    right, _ = _side_codes(gate, "Right", self._raw_blindspot_warn("Right", now_ns), lane_newer)
-    gate.blindSpotClearLeft = self._blindspot_raw("Left", now_ns) == BLINDSPOT_CLEAR
-    gate.blindSpotClearRight = self._blindspot_raw("Right", now_ns) == BLINDSPOT_CLEAR
-    gate.blindSpotLevelLeft = self._blindspot_level("Left", now_ns)
-    gate.blindSpotLevelRight = self._blindspot_level("Right", now_ns)
-    state_sp.laneChangeLeftAllowed = not left
-    state_sp.laneChangeRightAllowed = not right
-    state_sp.laneChangeLeftObstacle = any(_physical_obstacle(code, "Left") for code in left)
-    state_sp.laneChangeRightObstacle = any(_physical_obstacle(code, "Right") for code in right)
+    gate.nearSideTargetLeft, gate.nearSideTargetRight = ns.nearSideTargetLeft, ns.nearSideTargetRight
+    gate.blindSpotClearLeft, gate.blindSpotClearRight = ns.blindSpotClearLeft, ns.blindSpotClearRight
+    gate.blindSpotLevelLeft, gate.blindSpotLevelRight = ns.blindSpotLevelLeft, ns.blindSpotLevelRight
     nav_turn_signal = nav_owned and nav_turn_signal_pulse
-    state_sp.laneTurnLeftBlocked = self._turn_blocked("Left", gate, now_ns, sm_now_ns, nav_turn_signal, left)
-    state_sp.laneTurnRightBlocked = self._turn_blocked("Right", gate, now_ns, sm_now_ns, nav_turn_signal, right)
+    for side in ("Left", "Right"):
+      v = side_verdict(ns, side)
+      setattr(gate, f"sideLevel{side}", int(v.level))
+      setattr(gate, f"recentlyObstructed{side}", v.recently_obstructed)
+      setattr(state_sp, f"laneChange{side}Allowed", is_allowed(Action.DRIVER_LANE_CHANGE, v))
+      setattr(state_sp, f"laneChange{side}Obstacle", not is_allowed(Action.ABORT, v))
+      setattr(state_sp, f"laneTurn{side}Blocked", not is_allowed(Action.MANUAL_TURN, v, self._turn_nav(side, sm_now_ns, nav_turn_signal)))
 
-  def snapshot(self, now_ns: int, cs_blindspot_levels: tuple = (None, None)) -> SimpleNamespace:
-    """The decoded teslaLaneGate fields auto-overtake reads, built on the card thread without a carStateSP message.
-    cs_blindspot_levels: CarState tesla_blindspot_{left,right}_level (opendbc's decode of the same bus 2 0x39B), None
-    when the CarState has none."""
-    auto_fresh = self._auto_lane_fresh(now_ns)
-    raw_left, raw_right = self._blindspot_raw("Left", now_ns), self._blindspot_raw("Right", now_ns)
-    level_left = max(raw_left if raw_left in (1, 2) else 0, cs_blindspot_levels[0] if cs_blindspot_levels[0] in (1, 2) else 0)
-    level_right = max(raw_right if raw_right in (1, 2) else 0, cs_blindspot_levels[1] if cs_blindspot_levels[1] in (1, 2) else 0)
+  def snapshot(self, now_ns: int, cs_levels: tuple = (None, None), cs_blindspot: tuple = (False, False)) -> SimpleNamespace:
+    """The decoded teslaLaneGate fields the turn-signal arbiter and auto-overtake read, built on the card thread without a
+    carStateSP message. cs_blindspot: CarState leftBlindspot / rightBlindspot, only for the recent-obstruction latch."""
+    gate = self._gate_ns(now_ns, cs_levels)
     road, road_fresh = self._diagnostic(ROAD_ADDRESS, now_ns)
     matched = road_fresh and bool(road.raw["UI_gpsRoadMatch"]) and 1 <= road.raw["UI_roadClass"] <= 6
-    ordinary_road = not road.raw["UI_controlledAccess"] if matched else None
-    car_log_mux4_ns = self._stamp((CAR_LOG_ADDRESS, 4))
-    gate = SimpleNamespace(ordinaryRoad=ordinary_road, chEnabled=self.enabled, laneStatusFresh=self._lane_fresh(now_ns), laneStatus=self.lane_status,
-                           requestStatus=self.request_status, autoLaneStatusFresh=auto_fresh,
-                           autoLaneStatus=self.auto_lane_status, leftLaneExists=False, rightLaneExists=False, virtualLaneWidth=0.0,
-                           virtualLaneViewRange=0, virtualLaneC0=0.0, leftLineUsage=0, rightLineUsage=0, leftFork=0, rightFork=0,
-                           carLogMux4Ns=car_log_mux4_ns,
-                           blindSpotClearLeft=blindspot_clear(raw_left, cs_blindspot_levels[0]),
-                           blindSpotClearRight=blindspot_clear(raw_right, cs_blindspot_levels[1]),
-                           blindSpotWarnLeft=level_left > 0, blindSpotWarnRight=level_right > 0,
-                           blindSpotLevelLeft=level_left, blindSpotLevelRight=level_right,
-                           blindSpotFresh=_fresh(self.blindspot_ns, now_ns, DAS_STATUS_FRESH_NS),
-                           laneNewerThanAuto=self.lane_status_ns >= self.auto_lane_status_ns,
-                           nearSideCheckEnabled=bool(self.checks["TeslaLaneNearSideCheck"]))
+    gate.ordinaryRoad = not road.raw["UI_controlledAccess"] if matched else None
+    gate.carLogMux4Ns = self._stamp((CAR_LOG_ADDRESS, 4))
     self._publish_diagnostics(gate, now_ns)
-    gate.nearSideTargetLeft = self._near_side_target("Left", now_ns)
-    gate.nearSideTargetRight = self._near_side_target("Right", now_ns)
+    if self.enabled:
+      self.recent.update(now_ns, (gate.blindSpotWarnLeft or cs_blindspot[0], gate.blindSpotWarnRight or cs_blindspot[1]),
+                         gate.carLogMux4Fresh, gate.carLogMux4Ns, (gate.leftLaneTargetDx, gate.rightLaneTargetDx))
+      for side in ("Left", "Right"):
+        setattr(gate, f"recentBlind{side}", self.recent.blind(side, now_ns))
+        setattr(gate, f"recentNear{side}", self.recent.near(side, now_ns))
     return gate
 
   def _publish_diagnostics(self, gate, now_ns: int) -> None:

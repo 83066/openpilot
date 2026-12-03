@@ -21,8 +21,8 @@ from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState, update_desire_helper
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CH_BLE_SOURCE, CH_WIRED_PRIORITY_NS, TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_can_bled import ble_message
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CH_BUS1_REMAP, MANUAL_TURN_APPROACH_M, ch_geometry_usable,
-                                                                    ch_side_confirmed)
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CH_BUS1_REMAP, MANUAL_TURN_APPROACH_M, Level, ch_geometry_usable,
+                                                                    side_verdict)
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import auto_frame, das_status_frame, intent_frame, lane_frame
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_tesla_ch_overtake import lanes_frame, mux4_frame
@@ -357,7 +357,7 @@ def s6_fork_sna():
   for fork in (0, 3, 2):
     rig = Rig()
     rig.tick(wired=[lanes_frame(left_fork=fork, right_fork=fork), lane_frame(4)])  # 0x247 AP-inactive: only geometry can confirm
-    verdict[fork] = [(ch_geometry_usable(rig.gate, side), ch_side_confirmed(rig.gate, side)) for side in ("Left", "Right")]
+    verdict[fork] = [(ch_geometry_usable(rig.gate, side), side_verdict(rig.gate, side).level == Level.CONFIRMED) for side in ("Left", "Right")]
   check(verdict[3] == verdict[0] == [(True, True)] * 2, f"fork SNA must keep geometry usable and confirming: {verdict}")
   check(verdict[2] == [(False, False)] * 2, f"FORK_SELECTED must disqualify geometry: {verdict}")
   advice = {fork: advice_run(25.0 / 3.6, 0.0, fork) for fork in (3, 2)}

@@ -11,7 +11,8 @@ from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla import ch_can_bled
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CH_BLE_SOURCE as CH, CH_WIRED_PRIORITY_NS, TeslaCardAdapter
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_BUS1_REMAP, describe_lane_gate, overtake_side_blocks, sm_fresh, valid_tesla_checksum
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CH_BUS1_REMAP, Action, describe_lane_gate, overtake_side_blocks, sm_fresh,
+                                                                    valid_tesla_checksum)
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, STEP, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS
 
@@ -293,7 +294,7 @@ class TestChCan(TestCase):
         gate = state.teslaLaneGate
         self.assertEqual((gate.turnIntent, gate.plannerState), (1, 5))
         self.assertEqual((state.laneChangeLeftAllowed, state.laneChangeRightAllowed), expected)
-        self.assertEqual(tuple(adapter.lane_gate.ch_available(d, BASE + 1) for d in (-1, 1)), expected)
+        self.assertEqual(tuple(adapter.lane_gate.allows(Action.CH_0X24A, d, BASE + 1) for d in (-1, 1)), expected)
         if lane in (8, 9, 10, 16):
           self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
           # No nav: an explicit CH lane-change block also blocks a manual turn that way.
@@ -463,8 +464,8 @@ class TestChCan(TestCase):
         self.assertTrue(getattr(state, f"laneTurn{side}Blocked"))
         self.assertFalse(getattr(state, f"laneTurn{other}Blocked"))
         direction = -1 if side == "Left" else 1
-        self.assertFalse(adapter.lane_gate.ch_available(direction, BASE + 1))
-        self.assertTrue(adapter.lane_gate.ch_available(-direction, BASE + 1))
+        self.assertFalse(adapter.lane_gate.allows(Action.CH_0X24A, direction, BASE + 1))
+        self.assertTrue(adapter.lane_gate.allows(Action.CH_0X24A, -direction, BASE + 1))
         blocks, _ = describe_lane_gate(state.teslaLaneGate, side)
         self.assertEqual(len(blocks), 1)
         self.assertTrue(blocks[0].startswith(f"0x247 request status={request}: {side} "), blocks)
@@ -477,7 +478,7 @@ class TestChCan(TestCase):
         self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
         self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
         self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
-        self.assertTrue(adapter.lane_gate.ch_available(direction, BASE + 1))
+        self.assertTrue(adapter.lane_gate.allows(Action.CH_0X24A, direction, BASE + 1))
         _, ignored = describe_lane_gate(state.teslaLaneGate, side)
         self.assertTrue(any(reason.startswith(f"0x247 request status={request}: ") for reason in ignored), ignored)
 
@@ -489,7 +490,7 @@ class TestChCan(TestCase):
         self.assertTrue(state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
         self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
         self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
-        self.assertTrue(adapter.lane_gate.ch_available(-1, BASE + 1) and adapter.lane_gate.ch_available(1, BASE + 1))
+        self.assertTrue(adapter.lane_gate.allows(Action.CH_0X24A, -1, BASE + 1) and adapter.lane_gate.allows(Action.CH_0X24A, 1, BASE + 1))
         for side in ("Left", "Right"):
           self.assertEqual(describe_lane_gate(state.teslaLaneGate, side), ([], []))
     # 11/16 (lane marking type) block that side's lane-change start under TeslaLanePermissionCheck without flagging a side obstacle;
@@ -543,7 +544,7 @@ class TestChCan(TestCase):
         adapter.observe_can([(now, [lane_frame(10), frame])])
         state = self.published(adapter, now)
         self.assertEqual((state.teslaLaneGate.autoLaneStatus, state.teslaLaneGate.rejectedFrames), (11, k + 1))
-        self.assertFalse(state.laneChangeLeftAllowed or adapter.lane_gate.ch_available(-1, now))
+        self.assertFalse(state.laneChangeLeftAllowed or adapter.lane_gate.allows(Action.CH_0X24A, -1, now))
         self.assertEqual(adapter.lane_gate.auto_lane_status_ns, BASE)  # not renewed
     self.assertFalse(self.published(adapter, BASE + 1_001 * MS).teslaLaneGate.autoLaneStatusFresh)
     adapter.observe_can([(BASE + 1_050 * MS, [lane_frame(10), auto_frame(11, counter=5)])])  # stale: same counter is a new frame
@@ -573,7 +574,7 @@ class TestChCan(TestCase):
       adapter.observe_can([(BASE + k * 100 * MS, [lane_frame(10), auto_frame(auto, counter=counter)])])
     state = self.published(adapter, BASE + 200 * MS)
     self.assertEqual((state.teslaLaneGate.autoLaneStatus, state.teslaLaneGate.rejectedFrames), (11, 1))
-    self.assertFalse(state.laneChangeLeftAllowed or adapter.lane_gate.ch_available(-1, BASE + 200 * MS))
+    self.assertFalse(state.laneChangeLeftAllowed or adapter.lane_gate.allows(Action.CH_0X24A, -1, BASE + 200 * MS))
     self.assertEqual((adapter.ch_intake.auto_lane_counter, adapter.lane_gate.auto_lane_status_ns), (5, BASE + 100 * MS))
 
     # Forward steps 1..7 are accepted (the 15 -> 0 wrap, up to 6 lost frames); 0 and 8..15 are rejected while fresh.
@@ -606,7 +607,7 @@ class TestChCan(TestCase):
         self.assertTrue(getattr(state, f"laneChange{other}Allowed"))
         self.assertTrue(getattr(state, f"laneChange{side}Obstacle") and getattr(state, f"laneTurn{side}Blocked"))
         self.assertFalse(getattr(state, f"laneChange{other}Obstacle") or getattr(state, f"laneTurn{other}Blocked"))
-        self.assertFalse(adapter.lane_gate.ch_available(-1 if side == "Left" else 1, BASE + 1))
+        self.assertFalse(adapter.lane_gate.allows(Action.CH_0X24A, -1 if side == "Left" else 1, BASE + 1))
         self.assertEqual(describe_lane_gate(state.teslaLaneGate, side)[0], [f"0x399 lane change status={auto}: {reason}"])
         for wrong in {"TeslaLaneSideCheck", "TeslaLaneFrontCheck", "TeslaLaneTtcCheck", "TeslaLaneRequestCheck"} - {key}:
           state = self.gate_state(make_adapter(), [lane_frame(10), auto_frame(auto)], **{wrong: False})

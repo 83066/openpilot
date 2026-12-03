@@ -6,7 +6,7 @@ import pyray as rl
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (AUTO_LANE_PERMISSION_REASONS, CHECK_BITS, LANE_STATE_REASONS,
                                                                  OBSTACLE_CHECKS, OBSTACLE_REASONS, REQUEST_CHECKS, REQUEST_REASONS,
-                                                                 _side_codes, describe_lane_gate, disabled_check_keys)
+                                                                 describe_lane_gate, disabled_check_keys, side_verdict)
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.wrap_text import wrap_text
@@ -77,7 +77,7 @@ def ch_debug_lines(gate):
   request_skipped = (gate.requestStatus in REQUEST_REASONS and
                      bool(gate.disabledChecksMask & CHECK_BITS[REQUEST_CHECKS[gate.requestStatus]]))
   # A skipped request never hides 0x247 availability that actively blocks a side.
-  lane_blocking = any(code[0] == "availability" for side in ("Left", "Right") for code in _side_codes(gate, side)[0])
+  lane_blocking = any(code[0] == "availability" for side in ("Left", "Right") for code in side_verdict(gate, side).codes)
   if gate.laneStatusFresh and gate.requestStatus in REQUEST_DISPLAY_REASONS and not (request_skipped and lane_blocking):
     lane = status(True, gate.requestStatus, REQUEST_DISPLAY_REASONS, REQUEST_DISPLAY_CHECKS)
   else:

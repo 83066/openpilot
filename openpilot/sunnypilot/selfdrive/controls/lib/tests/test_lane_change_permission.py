@@ -6,10 +6,19 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Level, describe_lane_gate, disabled_check_keys, side_verdict
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import lane_frame, no_nav_sm
 
 STAMP = 1_000_000_000
+
+
+def publish_levels(state):
+  """These fixtures set raw gate fields by hand: publish the levels the gate derives from them (a side the fixture marks not
+  allowed is FORBIDDEN), since cross-process consumers read sideLevel{Left,Right}."""
+  gate = state.teslaLaneGate
+  for side in ("Left", "Right"):
+    level = side_verdict(gate, side).level
+    setattr(gate, f"sideLevel{side}", int(min(level, Level.FORBIDDEN) if not getattr(state, f"laneChange{side}Allowed") else level))
 
 
 class TestLanePermission(OpenpilotTestCase):
@@ -123,6 +132,7 @@ class TestLanePermission(OpenpilotTestCase):
     state.laneChangeLeftAllowed, state.laneChangeRightAllowed = True, False
     sm.fresh = True
     dh = Mock()
+    publish_levels(state)
     update_desire_helper(dh, sm, 'tesla', .5, True, True)
     assert dh.update.call_args.args[3:5] == (False, True)  # left suppressed, right still CH-blocked so edge kept
 
@@ -141,6 +151,7 @@ class TestLanePermission(OpenpilotTestCase):
       mutate(g2)
       sm2 = SM(carStateSP=state2, carState='cs', carControl=SimpleNamespace(latActive=True))
       dh2 = Mock()
+      publish_levels(state2)
       update_desire_helper(dh2, sm2, 'tesla', .5, True, False)
       assert dh2.update.call_args.args[3] is True
 

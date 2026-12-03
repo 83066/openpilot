@@ -18,7 +18,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import TURN_LEFT,
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import car_state_sp_fresh
 from openpilot.selfdrive.ui.sunnypilot.onroad.traffic_control import traffic_card_rect
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_open
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Action, published_allows
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -64,9 +64,8 @@ def _changeable(sm, gate) -> tuple[bool, bool]:
   """A side is changeable only when 0x239 reports its lane, fresh 0x247/0x399 affirmatively permits it without
   line-type or CH gate blocks, and no blind-spot vehicle is there."""
   state_sp, car_state = sm['carStateSP'], sm['carState']
-  left = ch_side_open(state_sp, "Left") and not car_state.leftBlindspot
-  right = ch_side_open(state_sp, "Right") and not car_state.rightBlindspot
-  return bool(left), bool(right)
+  return (published_allows(Action.CONFIRMED_OPEN, state_sp, "Left", car_state.leftBlindspot),
+          published_allows(Action.CONFIRMED_OPEN, state_sp, "Right", car_state.rightBlindspot))
 
 
 def lane_line_styles(sm, is_tesla: bool, started_frame: int) -> list[tuple[float, tuple[int, int, int]]] | None:

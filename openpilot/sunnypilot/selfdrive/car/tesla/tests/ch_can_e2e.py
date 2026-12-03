@@ -27,13 +27,13 @@ from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp, pandad_api_impl
 from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter, ch_can_bled
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CONTEXT_SERVICES, TeslaCardAdapter
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import NEAR_SIDE_VANISH_HOLD_NS, Action
 from openpilot.sunnypilot.selfdrive.car.tesla.control_profile import initialization_snapshot
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import (CH, auto_frame, car_log_frame, das_status_frame, intent_frame, lane_frame,
                                                                        status2_frame, visual_frame, wired)
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_tesla_ch_overtake import lanes_frame, mux4_frame
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS, PULSE_NS, create_stalk_frame, stalk_checksum
-from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (NEAR_SIDE_VANISH_HOLD_NS, OVERTAKE_CONFIRM_NS, OvertakeReason,
-                                                                          OvertakeState)
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import OVERTAKE_CONFIRM_NS, OvertakeReason, OvertakeState
 
 
 def car_params(params):
@@ -196,7 +196,7 @@ def run(suspend_ns: int):
     can(lane_frame(10, 7))
     state = gate()
     assert not state.laneChangeLeftAllowed and state.laneChangeLeftObstacle and state.laneTurnLeftBlocked, "0x247 7 must block"
-    assert state.laneChangeRightAllowed and not adapter.lane_gate.ch_available(-1, card_adapter.can_now_ns())
+    assert state.laneChangeRightAllowed and not adapter.lane_gate.allows(Action.CH_0X24A, -1, card_adapter.can_now_ns())
     can(lane_frame(10, 9, alc=6, report=8), visual_frame("none", planner=5, offset=2), car_log_frame(4, 20, 0),
         (0x5D9, bytes.fromhex("1003030000000000"), CH), car_log_frame(2), status2_frame(128 + 25),
         (0x239, bytes.fromhex("52225b7e7b7dfab0"), CH), (0x239, bytes(8), 0))  # real HW4 0x239; bus 0 copy ignored

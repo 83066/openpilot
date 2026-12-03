@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Level
 from openpilot.system import phonelinkd
 from openpilot.sunnypilot.system.ch_gps_xlink import ChGpsBridge
 from openpilot.sunnypilot.system.tests.test_ch_gps_xlink import Car, position_frame
@@ -85,13 +86,13 @@ def test_lane_shadow_dropout_keeps_drive_calibration(monkeypatch, tmp_path):
   states = {"deviceState": SimpleNamespace(started=True),
             "carState": SimpleNamespace(canValid=True, leftBlindspot=False, rightBlindspot=False, gearShifter="drive", vEgo=10.0),
             "carStateSP": SimpleNamespace(teslaLaneGate=SimpleNamespace(chEnabled=True, blindSpotClearLeft=True, blindSpotClearRight=True,
-                                                                          nearSideTargetLeft=False, nearSideTargetRight=False)),
+                                                                          nearSideTargetLeft=False, nearSideTargetRight=False,
+                         sideLevelLeft=Level.CONFIRMED, sideLevelRight=Level.CONFIRMED)),
             "modelV2": None}
   sm.__getitem__ = Mock(side_effect=states.__getitem__)
   monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: sm)
   monkeypatch.setattr(phonelinkd.messaging, "PubMaster", lambda *_: SimpleNamespace(send=lambda _, msg: sent.append(msg)))
   monkeypatch.setattr(phonelinkd, "LaneShadow", Shadow)
-  monkeypatch.setattr(phonelinkd, "ch_side_open", lambda *_: True)
   monkeypatch.setattr(phonelinkd.Paths, "shm_path", lambda: str(tmp_path))
   pusher = SimpleNamespace(lane_observation=(5, {"path": 3, "segment": None}))
   with pytest.raises(StopIteration):
@@ -154,13 +155,13 @@ def test_lane_shadow_steady_state_logs_once(monkeypatch, tmp_path):
   sm.all_checks.return_value = True
   states = {"deviceState": SimpleNamespace(started=True), "carState": SimpleNamespace(canValid=True, leftBlindspot=False, rightBlindspot=False),
             "carStateSP": SimpleNamespace(teslaLaneGate=SimpleNamespace(chEnabled=True, blindSpotClearLeft=True, blindSpotClearRight=True,
-                                                                          nearSideTargetLeft=False, nearSideTargetRight=False)),
+                                                                          nearSideTargetLeft=False, nearSideTargetRight=False,
+                         sideLevelLeft=Level.CONFIRMED, sideLevelRight=Level.CONFIRMED)),
             "modelV2": None}
   sm.__getitem__ = Mock(side_effect=states.__getitem__)
   monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: sm)
   monkeypatch.setattr(phonelinkd.messaging, "PubMaster", lambda *_: SimpleNamespace(send=lambda _, msg: sent.append(msg)))
   monkeypatch.setattr(phonelinkd, "LaneShadow", Shadow)
-  monkeypatch.setattr(phonelinkd, "ch_side_open", lambda *_: True)
   monkeypatch.setattr(phonelinkd.Paths, "shm_path", lambda: str(tmp_path))
   monkeypatch.setattr(phonelinkd.cloudlog, "info", lambda fmt, *args: logs.append(fmt % args if args else fmt))
   pusher = SimpleNamespace(lane_observation=(5, {"path": 3, "segment": 5, "link": 10}))
@@ -180,7 +181,8 @@ def test_lane_shadow_holds_through_unchecked_model_frame(monkeypatch, tmp_path, 
   tracker.observe.return_value = result
   pusher = SimpleNamespace(lane_observation=(GPS_NOW_NS, {"path": 3}))
   gate = SimpleNamespace(chEnabled=True, blindSpotClearLeft=True, blindSpotClearRight=True,
-                         nearSideTargetLeft=False, nearSideTargetRight=False)
+                         nearSideTargetLeft=False, nearSideTargetRight=False,
+                         sideLevelLeft=Level.CONFIRMED, sideLevelRight=Level.CONFIRMED)
   car = SimpleNamespace(canValid=True, leftBlindspot=False, rightBlindspot=False, gearShifter="drive", vEgo=10.0)
   device = SimpleNamespace(started=True)
   sm = Mock()
@@ -218,7 +220,6 @@ def test_lane_shadow_holds_through_unchecked_model_frame(monkeypatch, tmp_path, 
   monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: sm)
   monkeypatch.setattr(phonelinkd.messaging, "PubMaster", lambda *_: SimpleNamespace(send=lambda _, msg: sent.append(msg)))
   monkeypatch.setattr(phonelinkd, "LaneShadow", lambda: tracker)
-  monkeypatch.setattr(phonelinkd, "ch_side_open", lambda *_: True)
   monkeypatch.setattr(phonelinkd.Paths, "shm_path", lambda: str(tmp_path))
   with pytest.raises(StopIteration):
     phonelinkd.sample_loop(ChGpsBridge(lambda: now), pusher)

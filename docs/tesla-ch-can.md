@@ -170,6 +170,30 @@ HUD 会按侧显示 `0x5D9 车头侧方有近距离目标`，并注明已阻止�
 
 `0x24A` 规划字段、`0x5D9 mux0`、`0x389` 以及 `0x247` 的 `alcInternalState` / `behaviorReport` 继续作为诊断信息显示。
 
+## 每侧一个裁决（`ch_lane_gate.side_verdict` / `is_allowed`）
+
+`side_verdict(gate, side)` 是唯一的构建器，从同一份门控状态算出每侧一个 `Verdict`；`is_allowed(action, verdict)` 是唯一的策略表。
+`carStateSP` 与卡片线程（`TeslaChLaneGate.snapshot()`，另带 CarState 盲区等级）都用它；跨进程消费者读发布字段
+`sideLevelLeft/Right`（UInt8）和 `recentlyObstructedLeft/Right`（Bool），旧字段含义不变。
+
+等级（越小越严）：`OBSTACLE 0` 物理障碍（盲区、侧方/前方障碍、TTC、近侧目标、`0x247` 14/29/30/36）；`FORBIDDEN 1` 其他阻挡码
+（线型、无车道、方向性/NO_LANES、慢目标）；`UNKNOWN 2` 无阻挡码但 CH 关闭或 `0x247`/`0x399` 都过期；`OPEN 3` 无阻挡码、CH 新鲜、未被肯定确认；
+`CONFIRMED 4` 肯定确认（0x239 车道存在、有新鲜 0x247/0x399 明确允许或 0x239 几何代位）。`recentlyObstructed`：混合 4 侧目标 ≤ 12 m
+（或其消失 / 跳远 > 15 m）后 3.5 s，任一盲区警告解除后 1.5 s；由卡片线程每周期更新一次。
+
+| 动作 | 允许条件 |
+|---|---|
+| `DRIVER_LANE_CHANGE` / `NAV_LANE_CHANGE` / `CH_0X24A` | 等级 ≥ `UNKNOWN`（即 `laneChange*Allowed`） |
+| `ABORT` | 等级不是 `OBSTACLE`（即不是 `laneChange*Obstacle`；近侧目标计入） |
+| `JUNCTION_TURN` | 物理障碍里除近侧目标外没有（近侧目标不计入） |
+| `MANUAL_TURN` | `JUNCTION_TURN` 且导航规则（脉冲须同向转弯；手动转弯在有效导航且 30 m 内无同向转弯、或有非慢目标阻挡码时拒绝）= 发布的 `laneTurn*Blocked` 取反 |
+| `ROUTE_ADVICE` | `CONFIRMED`、盲区肯定无车、无近侧目标（即使近侧检查开关关闭也计入） |
+| `AUTO_OVERTAKE` | 无硬否决（无车道 / 实线 / 盲区过期 / 占用 / 未确认，与 `TeslaLanePermissionCheck` 无关）、等级 ≥ `UNKNOWN`、盲区 1.5 s 锁存已过；近侧锁存 3.5 s 由规划器按 `recent_near` 单独给出「目标车道有车」 |
+| `OVERTAKE_PULSE` | 同 `AUTO_OVERTAKE`，不含锁存 |
+| `CONFIRMED_OPEN` | 等级 = `CONFIRMED`（界面车道可变道提示、道路边缘误报抑制） |
+
+CarState 自己的 `leftBlindspot/rightBlindspot` 通过 `Verdict.with_blindspot()` 并入同一裁决。
+
 ## 调试信息
 
 `carStateSP.teslaLaneGate` 新增字段（只追加，旧字段编号不变）：`chEnabled`、`turnSignalEnabled`、`turnIntent`、
@@ -278,13 +302,13 @@ CH GPS: 等待报文
   1（AVAILABLE）或 2（FUSED，不接受 0 REJECTED_UNAVAILABLE 和 3 BLACKLISTED）且分叉不是 2；该侧盲区必须**明确无车**：新鲜 `0x399`
   的原始 `blindSpotRear{Left,Right}`（位 4–5 / 6–7）为 0，且 CarState 的盲区等级不是 1/2、`*Blindspot` 为 False。原始值 3（SNA）
   不算无车；CarState 的等级把 3 折算成 0，所以它只能否决、不能证明无车；
-  `ch_available()` 放行（显式 CH 阻挡、近侧目标）；不是实线或双侧不可变道（新鲜 `0x247` `laneStatus` 为 3 或 16，或请求状态左 11 / 右 16，
+  该侧裁决允许 `AUTO_OVERTAKE`（显式 CH 阻挡、近侧目标、实线与无车道硬否决，见「CH 变道门控」的裁决表）；不是实线或双侧不可变道（新鲜 `0x247` `laneStatus` 为 3 或 16，或请求状态左 11 / 右 16，
   新鲜 `0x399` 为 1、21 或左 26 / 右 27）；该侧 `0x5D9` 目标 Dx 为 0，或按侧车相对速度预测超车完成时（`t_surpass`）仍在 `max(前车 Dx + 12, 30) m` 之外（侧车速度未知时按当前 Dx 判断；< 20 m 一律视为占用；1 Hz 原始速度估计需连续两次都判占用才否决；单次判占用时确认计时照常累计，但暂不触发，等下一次估计：判不占用立即触发，最多等 1.5 s，超时视为占用）。
 
 触发后进入 10 s 冷却：前 5 s 显示「向左/右超车」，之后显示「冷却中」。拨杆脉冲复用 `StalkFrames`：需要新鲜 `0x249` 模板和 `0x311`、
 两侧灯状态为 0，并与 `0x24A`/导航共用 3 s 启动间隔和导航点按间隔；脉冲最长 350 ms，每个新 counter 一帧。驾驶员操作、退出横向、
 相反方向灯、`0x311` 双闪或对侧、`0x311` 过期、导航请求或 `0x24A` 意图都会立即中止。每一帧发送前都重新检查：开关仍开、
-enabled 且 latActive、`canValid`、无驾驶员操作、无相反方向灯、同侧盲区无车、`ch_available()` 仍放行；校验失败的 `0x249`
+enabled 且 latActive、`canValid`、无驾驶员操作、无相反方向灯、同侧盲区无车、该侧裁决仍允许 `OVERTAKE_PULSE`；校验失败的 `0x249`
 （驾驶员拨动了拨杆）或显示对侧/双闪的 `0x311` 一到达就取消脉冲。中止的脉冲不再显示「向左/右超车」，冷却仍然生效。
 Panda 安全规则与 `0x24A` 脉冲完全相同。导航路口打灯在起步和脉冲期间也要求无转向/油门/刹车操作，驾驶员一操作就中止。
 拨杆脉冲只是打灯；之后的变道由 sunnypilot 的变道逻辑按现有设置完成。

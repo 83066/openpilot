@@ -33,6 +33,7 @@ def scenario(direction, veto=None):
     autoLaneStatus=0,
     blindSpotClearLeft=True,
     blindSpotClearRight=True,
+    disabledChecksMask=0, laneStatusSeen=True,  # the gate fields the verdict builder reads
   )
 
   def tick(now, stamp, move, status=0):

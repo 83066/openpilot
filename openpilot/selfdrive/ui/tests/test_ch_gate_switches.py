@@ -5,7 +5,7 @@ import pyray as rl
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.cereal import messaging
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate, disabled_check_keys
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Action, describe_lane_gate, disabled_check_keys
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import BASE, CH, MS, car_log_frame, make_adapter, no_nav_sm
 from openpilot.selfdrive.ui.sunnypilot.onroad import lane_change_status as hud
 
@@ -61,8 +61,8 @@ def test_mux4_near_side_blocks_only_lane_change_start_and_shows_reason():
   assert not state.laneChangeLeftAllowed and state.laneChangeRightAllowed
   assert state.laneChangeLeftObstacle  # near side also aborts before crossing
   assert state.laneTurnLeftBlocked and not state.laneTurnRightBlocked  # explicit CH block, no nearby nav turn
-  assert adapter.lane_gate.ch_available(1, BASE)
-  assert not adapter.lane_gate.ch_available(-1, BASE)
+  assert adapter.lane_gate.allows(Action.CH_0X24A, 1, BASE)
+  assert not adapter.lane_gate.allows(Action.CH_0X24A, -1, BASE)
   assert any('Left: Blocked' in line and '0x5D9' in line for line in hud.lane_change_lines(cs, state, True))
 
   # The car moves alongside the B-pillar and mux 4 drops to 0: the side holds 1.5 s from that frame, 0 -> 0 never renews it.

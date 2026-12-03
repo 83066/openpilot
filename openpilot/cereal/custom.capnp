@@ -578,6 +578,12 @@ struct TeslaLaneGate {
   # Native Panda bus 2 0x39B DAS_blindSpotRear{Left,Right}: 0 none / stale / SNA, 1 level 1, 2 level 2.
   blindSpotLevelLeft @63 :UInt8;
   blindSpotLevelRight @64 :UInt8;
+  # ch_lane_gate side verdict per side: 0 OBSTACLE, 1 FORBIDDEN, 2 UNKNOWN, 3 OPEN, 4 CONFIRMED (lower is more restrictive).
+  sideLevelLeft @65 :UInt8;
+  sideLevelRight @66 :UInt8;
+  # A mux 4 side target <= 12 m (or its vanish / jump away) within 3.5 s, or a blind-spot warning within 1.5 s (self-initiated actions).
+  recentlyObstructedLeft @67 :Bool;
+  recentlyObstructedRight @68 :Bool;
 }
 
 struct TeslaRoadContext {

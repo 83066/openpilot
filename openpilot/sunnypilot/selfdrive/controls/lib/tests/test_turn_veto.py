@@ -6,6 +6,7 @@ from openpilot.cereal import messaging, log
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Action
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import no_nav_sm
 
 
@@ -169,8 +170,8 @@ class TestTurnVeto(TestCase):
     for case in cases:
       apply(**case)
       adapter.publish_state(state, now)
-      self.assertEqual(gate.turn_available(-1, now), not state.laneTurnLeftBlocked, case)
-      self.assertEqual(gate.turn_available(1, now), not state.laneTurnRightBlocked, case)
+      self.assertEqual(gate.allows(Action.JUNCTION_TURN, -1, now), not state.laneTurnLeftBlocked, case)
+      self.assertEqual(gate.allows(Action.JUNCTION_TURN, 1, now), not state.laneTurnRightBlocked, case)
       # The post-lane-change blinker cancel reads turn_available as the physical-obstacle verdict: it must match laneChange*Obstacle.
       self.assertEqual((state.laneChangeLeftObstacle, state.laneChangeRightObstacle),
                        (state.laneTurnLeftBlocked, state.laneTurnRightBlocked), case)
@@ -179,8 +180,8 @@ class TestTurnVeto(TestCase):
     for case in ({'lane': 3}, {'lane': 8}, {'lane': 9}, {'lane': 16}, {'request': 11}, {'request': 16}, {'request': 20},
                  {'request': 21}, {'lane': 4, 'auto': 1}, {'lane': 4, 'auto': 6}, {'lane': 4, 'auto': 7}, {'auto': 21}, {'auto': 26}, {'auto': 27}):
       apply(**case)
-      self.assertTrue(gate.turn_available(-1, now) and gate.turn_available(1, now), case)
-      self.assertFalse(gate.ch_available(-1, now) and gate.ch_available(1, now), case)
+      self.assertTrue(gate.allows(Action.JUNCTION_TURN, -1, now) and gate.allows(Action.JUNCTION_TURN, 1, now), case)
+      self.assertFalse(gate.allows(Action.CH_0X24A, -1, now) and gate.allows(Action.CH_0X24A, 1, now), case)
     # Physical obstructions still block the obstructed side only (14/36 both sides).
     for case, left, right in (({'lane': 14}, False, False), ({'lane': 36}, False, False), ({'lane': 29}, False, True),
                               ({'lane': 30}, True, False), ({'request': 7}, False, True), ({'request': 8}, False, True),
@@ -190,12 +191,12 @@ class TestTurnVeto(TestCase):
                               ({'auto': 12}, True, False), ({'auto': 14}, True, False), ({'auto': 16}, True, False),
                               ({'auto': 24}, True, False), ({'auto': 25}, True, False)):
       apply(**case)
-      self.assertEqual((gate.turn_available(-1, now), gate.turn_available(1, now)), (left, right), case)
+      self.assertEqual((gate.allows(Action.JUNCTION_TURN, -1, now), gate.allows(Action.JUNCTION_TURN, 1, now)), (left, right), case)
     # Stale or never-seen CH data fails open; a switched-off check no longer blocks.
     apply(lane=29, stamp=now - 800_000_000)
-    self.assertTrue(gate.turn_available(-1, now))
+    self.assertTrue(gate.allows(Action.JUNCTION_TURN, -1, now))
     apply(lane=29, stamp=0)
-    self.assertTrue(gate.turn_available(-1, now))
+    self.assertTrue(gate.allows(Action.JUNCTION_TURN, -1, now))
     apply(auto=11)
     gate.checks["TeslaLaneSideCheck"] = False
-    self.assertTrue(gate.turn_available(-1, now))
+    self.assertTrue(gate.allows(Action.JUNCTION_TURN, -1, now))

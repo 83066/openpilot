@@ -148,12 +148,10 @@ def alert_fields(state, cs, t, sp_age_ns, edges):
 
 
 def phonelinkd_side_open(state, cs):
-  """phonelinkd.sample_loop (lines ~86-87) builds this expression inline around the production ch_side_open: it cannot be called as one
-  function, so the three clauses are repeated here and ch_side_open is phonelinkd's own import."""
-  from openpilot.system.phonelinkd import ch_side_open
-  g = state.teslaLaneGate
-  return {"Left": bool(ch_side_open(state, "Left") and g.blindSpotClearLeft and not (cs.leftBlindspot or g.nearSideTargetLeft)),
-          "Right": bool(ch_side_open(state, "Right") and g.blindSpotClearRight and not (cs.rightBlindspot or g.nearSideTargetRight))}
+  """phonelinkd.sample_loop (lines ~86-87) calls the production ROUTE_ADVICE policy per side on carStateSP and CarState's blind-spot flag."""
+  from openpilot.system.phonelinkd import Action, published_allows
+  return {"Left": published_allows(Action.ROUTE_ADVICE, state, "Left", cs.leftBlindspot),
+          "Right": published_allows(Action.ROUTE_ADVICE, state, "Right", cs.rightBlindspot)}
 
 
 def overlay_lane_open(state, cs):

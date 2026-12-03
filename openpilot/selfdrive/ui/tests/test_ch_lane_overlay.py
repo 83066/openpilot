@@ -24,6 +24,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad import ch_lane_overlay as overlay
 from openpilot.selfdrive.ui.sunnypilot.onroad import lane_change_status as hud
 from openpilot.selfdrive.ui.sunnypilot.onroad import model_renderer as sp_model
 from openpilot.selfdrive.ui.sunnypilot.onroad.traffic_control import traffic_card_rect
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Level, side_verdict
 from openpilot.sunnypilot.system.lane_fusion_shadow import LaneShadow
 from openpilot.system.ui.lib.multilang import load_translations
 
@@ -58,6 +59,9 @@ def make_sm(left=True, right=False, left_allowed=True, right_allowed=True, left_
   state.laneChangeLeftAllowed, state.laneChangeRightAllowed = left_allowed, right_allowed
   for key, value in kw.items():
     setattr(gate, key, value)
+  for side, side_allowed in (("Left", left_allowed), ("Right", right_allowed)):  # carStateSP publishes the gate's verdict level
+    level = side_verdict(gate, side).level
+    setattr(gate, f"sideLevel{side}", int(level if side_allowed else min(level, Level.FORBIDDEN)))
   car_state = SimpleNamespace(leftBlindspot=left_blind, rightBlindspot=right_blind)
   return SM(car_state, state)
 

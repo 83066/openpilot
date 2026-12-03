@@ -12,7 +12,7 @@ from openpilot.sunnypilot.common.clock import boottime_ns
 from openpilot.sunnypilot.system.lane_fusion_shadow import LANE_OBSERVATION_TTL_NS, LaneShadow
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_can_bled import ReceiveClock, ble_message
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import CH_ADDRESSES
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_open
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Action, published_allows
 from openpilot.sunnypilot.system.ch_gps_xlink import ChGpsBridge, MdnsPhone, XlinkCompanionGpsPusher, companion_peer, companion_token
 
 
@@ -84,8 +84,8 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
     result = None
     if checked and shadow_enabled and report:
       result = tracker.observe(report, now, g, car, sm["modelV2"],
-                               ch_side_open(state, "Left") and g.blindSpotClearLeft and not (car.leftBlindspot or g.nearSideTargetLeft),
-                               ch_side_open(state, "Right") and g.blindSpotClearRight and not (car.rightBlindspot or g.nearSideTargetRight))
+                               published_allows(Action.ROUTE_ADVICE, state, "Left", car.leftBlindspot),
+                               published_allows(Action.ROUTE_ADVICE, state, "Right", car.rightBlindspot))
     if model_updated:
       msg = messaging.new_message("routeLaneAdvice", valid=result is not None)
       if result is not None:

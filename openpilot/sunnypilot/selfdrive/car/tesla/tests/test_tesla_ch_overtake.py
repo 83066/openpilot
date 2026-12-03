@@ -13,16 +13,17 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from openpilot.cereal import messaging
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import overtake_side_blocks
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (BLINDSPOT_CLEAR_HOLD_NS, NEAR_SIDE_VANISH_HOLD_NS, RecentObstruction,
+                                                                    overtake_side_blocks)
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import CH, auto_frame, das_status_frame, intent_frame, lane_frame, make_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import PULSE_NS, create_stalk_frame
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
 from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import _zones
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (
-  BLINDSPOT_CLEAR_HOLD_NS, INVALIDATE_GRACE_NS, NEAR_SIDE_VANISH_HOLD_NS, OVERTAKE_CONFIRM_MAX_NS, OVERTAKE_CONFIRM_MIN_NS,
-  OVERTAKE_CONFIRM_NS, OVERTAKE_COOLDOWN_NS,
-  OvertakeReason as R, OvertakeState as S, TeslaAutoOvertake, confirm_duration_ns, lead_speed_margin, min_view_range)
+  INVALIDATE_GRACE_NS, OVERTAKE_CONFIRM_MAX_NS, OVERTAKE_CONFIRM_MIN_NS, OVERTAKE_CONFIRM_NS, OVERTAKE_COOLDOWN_NS,
+  OvertakeReason as R, OvertakeState as S, confirm_duration_ns, min_view_range)
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import TeslaAutoOvertake as _TeslaAutoOvertake
 
 STEP = 50 * MS
 
@@ -43,12 +44,38 @@ def mux4_frame(lead_m=0.0, second_m=0.0, left_m=0.0, right_m=0.0, vx=None, src=C
   return (0x5D9, value.to_bytes(8, "little"), src)
 
 
+class TeslaAutoOvertake(_TeslaAutoOvertake):
+  """Fake gates carry no recent-obstruction latches: TeslaChLaneGate.snapshot() owns them on the card thread, so this harness
+  runs the same RecentObstruction over each fake gate before every update."""
+
+  def __init__(self):
+    super().__init__()
+    self._recent = RecentObstruction()
+
+  def set_enabled(self, enabled):
+    if not enabled:
+      self._recent.reset()
+    super().set_enabled(enabled)
+
+  def update(self, cs, car_control, gate, *args, **kwargs):
+    if self.enabled and gate is not None and gate.chEnabled:
+      now_ns = args[1]  # (sm, now_ns, ...)
+      self._recent.update(now_ns, (cs.leftBlindspot or getattr(gate, "blindSpotWarnLeft", False),
+                                   cs.rightBlindspot or getattr(gate, "blindSpotWarnRight", False)),
+                          gate.carLogMux4Fresh, int(getattr(gate, "carLogMux4Ns", 0) or 0), (gate.leftLaneTargetDx, gate.rightLaneTargetDx))
+      for side in ("Left", "Right"):
+        setattr(gate, f"recentBlind{side}", self._recent.blind(side, now_ns))
+        setattr(gate, f"recentNear{side}", self._recent.near(side, now_ns))
+    return super().update(cs, car_control, gate, *args, **kwargs)
+
+
 def good_gate(**kw):
   gate = {"chEnabled": True, "ordinaryRoad": True, "carLogMux4Fresh": True, "leadTargetDx": 40.0, "leadTargetVxRel": -5.0, "leadTargetVxRelValid": True,
               "lanesFresh": True, "virtualLaneViewRange": 60, "leftLaneExists": True, "rightLaneExists": True, "leftFork": 0, "rightFork": 0,
               "leftLaneTargetDx": 0.0, "rightLaneTargetDx": 0.0, "laneStatusFresh": True, "laneStatus": 10, "requestStatus": 0,
               "autoLaneStatusFresh": True, "autoLaneStatus": 0, "leftLineUsage": 2, "rightLineUsage": 2,
-              "blindSpotFresh": True, "blindSpotClearLeft": True, "blindSpotClearRight": True}
+              "blindSpotFresh": True, "blindSpotClearLeft": True, "blindSpotClearRight": True,
+              "disabledChecksMask": 0, "laneStatusSeen": True, "nearSideTargetLeft": False, "nearSideTargetRight": False}
   return SimpleNamespace(**{**gate, **kw})
 
 

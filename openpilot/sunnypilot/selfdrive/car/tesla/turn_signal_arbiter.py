@@ -2,16 +2,21 @@
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import ch_side_confirmed, nav_state_fresh, sm_fresh
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_FRESH_NS, MIN_GAP_NS, PULSE_NS, StalkFrames, TeslaChTurnSignals, stalk_checksum
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import FORK_SELECTED, MODEL_FRESH_NS, TeslaAutoOvertake
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import (LEFT, RIGHT, MIN_SPEED, SPACING_NS, TURN_DISTANCE_M, TURN_MIN_SPEED,
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import (LEFT, RIGHT, SPACING_NS, TURN_DISTANCE_M, TURN_MIN_SPEED,
                                                                        TURN_POSITION_MARGIN_M, TurnSignal)
 from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import RouteLanePolicy
-from openpilot.sunnypilot.selfdrive.car.tesla.route_advice_signal import RouteAdviceLatch
+from openpilot.sunnypilot.selfdrive.car.tesla.route_advice_signal import ROUTE_ADVICE_MIN_SPEED, RouteAdviceLatch
 
 NAV_OWN_HOLD_NS = 1_000_000_000  # a navigation tap owns the blinker until it has been off this long
-CANCEL_PULSE_NS = 250_000_000  # short same-side 1st-detent tap to cancel a latched blinker after lane change completes
+# Closed-loop same-side 1st-detent cancel of a latched blinker, after a lane change completes or for a stopped nav lamp.
+CANCEL_PULSE_NS = 150_000_000  # one cancel burst: too short to turn the lamp off and then re-light it
+CANCEL_MAX_FRAMES = 3  # 0x249 frames per cancel burst
+CANCEL_MAX_PULSES = 3  # bursts per pending cancel: the first plus up to 2 retries while the lamp stays on
+CANCEL_HOLD_MAX_NS = 2_000_000_000  # a post-lane-change cancel held this long by driver input or lost lateral is dropped
 LANE_CHANGE_MIN_COMPLETE_NS = 1_000_000_000  # matches DesireHelper LANE_CHANGE_START_TIME (1.0 s)
-POST_START_CANCEL_GUARD_NS = 1_000_000_000  # never cancel a blinker within 1 s of a 0x249 start pulse
-STOP_CANCEL_MAX_PULSES = 2  # one retry, POST_START_CANCEL_GUARD_NS after the first, when a stop cancel leaves the lamp on
+POST_START_CANCEL_GUARD_NS = 1_000_000_000  # never cancel a blinker within 1 s of a 0x249 start pulse; also the retry spacing
+STOP_CANCEL_SPEED = 0.5  # m/s: below this for STOP_CANCEL_HOLD_NS counts as stopped for the nav-lamp stop cancel
+STOP_CANCEL_HOLD_NS = 300_000_000
 NAV_TURN_VERIFY_NS = 1_000_000_000  # a junction tap the car never shows as its own-side blinker this soon is retried once
 DIRECTION_NAMES = {LEFT: "left", RIGHT: "right"}
 DESIRE_LC_LEFT_IDX = 3
@@ -43,9 +48,12 @@ class TurnSignalArbiter:
     self.nav_last_tap = -SPACING_NS
     self.nav_turn_signal = TurnSignal()
     self.nav_turn_signal_pulse = False  # the navigation signal comes from a route turn, not a model lane change
-    self.stop_cancel = False
-    self.nav_stop_dir = 0  # side of a confirmed nav-started junction lamp a stop may cancel; outlives nav ownership
-    self.nav_stop_pulses = 0  # stop-cancel taps started for that lamp
+    self.nav_stop_dir = 0  # side of a confirmed nav-started lamp (any nav source) a stop may cancel; outlives nav ownership
+    self.nav_stop_turn = False  # that lamp is a junction turn tap's: a stop cancel of it re-arms nav_turn_signal
+    self.nav_stop_armed = False  # a stop cancel was armed for that lamp
+    self.nav_stop_sent = False  # a stop cancel frame was sent for that lamp
+    self.slow_since_ns = None  # start of the current run below STOP_CANCEL_SPEED
+    self.stopped = False
     self.physical_stalk = False
     self.nav_pulse_tx_count = 0  # 0x249 frames sent for the current navigation pulse
     self.nav_verify_ns = 0  # start of a junction tap still waiting for its own-side carState blinker (0: none)
@@ -63,8 +71,13 @@ class TurnSignalArbiter:
     self.lc_started_ns = 0
     self.lc_prob_seen = False
     self.lc_has_desire_state = False
-    self.cancel_turn = 0
-    self.cancel_pulse_ns = 0
+    self.cancel_dir = 0  # side of the pending closed-loop cancel (0: none)
+    self.cancel_reason = None  # "lane_change" or "stop"
+    self.cancel_attempts = 0  # bursts started
+    self.cancel_last_ns = 0  # start of the last burst
+    self.cancel_frames = 0  # frames sent in the current burst
+    self.cancel_burst = False
+    self.cancel_held_ns = 0  # start of the current hold by a failed gate (0: not held)
 
   def observe_frame(self, now_ns: int, address: int, data: bytes, source: int) -> None:
     # An invalid 0x249 (the driver moved the stalk) or 0x311, or a 0x311 showing the other side or hazards, ends any
@@ -79,16 +92,16 @@ class TurnSignalArbiter:
           self.nav_turn_signal.driver_paused = True
       self._cancel_overtake()
       self._release_nav()
-      self.cancel_turn = 0
+      self._clear_cancel()
     elif (address, source) == (0x311, 0):
       if self.overtake_turn and self._status_conflict(self.overtake_turn):
         self._cancel_overtake()
       if self.nav_owned_dir and self._status_conflict(self.nav_owned_dir):
         self._release_nav()
-      if self.cancel_turn:
-        own_status, opposite_status = self.stalk.blinker_status(DIRECTION_NAMES[self.cancel_turn])
+      if self.cancel_dir:
+        own_status, opposite_status = self.stalk.blinker_status(DIRECTION_NAMES[self.cancel_dir])
         if own_status == 0 or opposite_status != 0 or own_status == 3:
-          self.cancel_turn = 0
+          self._clear_cancel()  # lamp off (done), the other side or hazards: stop at once
 
   def _status_conflict(self, direction: int) -> bool:
     own_status, opposite_status = self.stalk.blinker_status(DIRECTION_NAMES[direction])
@@ -110,6 +123,7 @@ class TurnSignalArbiter:
     self.nav_pulse_tx_count = 0
     self.nav_owned_light_seen = False
     self.nav_verify_ns = now_ns if turn_signal else 0
+    self._clear_cancel()
 
   def _release_nav(self) -> None:
     # Every release is a driver, CH or obstruction cancel (or the ownership timeout after verification): never retried.
@@ -151,6 +165,7 @@ class TurnSignalArbiter:
 
     if lc_state == 'laneChangeStarting':
       if self.lc_prev_state != 'laneChangeStarting':
+        self._clear_cancel()
         self.lc_started_ns = now_ns
         self.lc_prob_seen = False
         self.lc_has_desire_state = False
@@ -177,13 +192,10 @@ class TurnSignalArbiter:
       own_blinker = cs.leftBlinker if left else cs.rightBlinker
       opposite_blinker = cs.rightBlinker if left else cs.leftBlinker
       stalk_capable = self.ch.enabled or self.nav_enabled or self.auto_overtake.enabled
-      if (stalk_capable and duration_ok and prob_ok and not aborted_by_obstacle and
-          car_control.enabled and car_control.latActive and cs.canValid and not driver_input(cs) and
-          own_blinker and not opposite_blinker and
-          now_ns - self.stalk.last_started_ns >= POST_START_CANCEL_GUARD_NS):
-        self.stop_cancel = False
-        self.cancel_turn = completed_dir
-        self.cancel_pulse_ns = now_ns
+      # Driver input, lost lateral and the start-pulse guard hold the cancel in _update_cancel instead of dropping it.
+      if (stalk_capable and duration_ok and prob_ok and not aborted_by_obstacle and car_control.enabled and cs.canValid and
+          own_blinker and not opposite_blinker):
+        self._arm_cancel(completed_dir, "lane_change")
       self.lc_active_dir = 0
       self.lc_started_ns = 0
       self.lc_prob_seen = False
@@ -191,62 +203,77 @@ class TurnSignalArbiter:
 
     self.lc_prev_state = lc_state
 
-  def _update_cancel_blinker(self, cs, car_control, now_ns: int, turn_speed: float) -> list:
-    if not self.cancel_turn:
-      return []
-    if now_ns - self.cancel_pulse_ns >= CANCEL_PULSE_NS:
-      self.cancel_turn = 0
-      return []
-    name = DIRECTION_NAMES[self.cancel_turn]
-    left = name == "left"
-    own_blinker = cs.leftBlinker if left else cs.rightBlinker
-    opposite_blinker = cs.rightBlinker if left else cs.leftBlinker
-    allowed = (self.nav_enabled and turn_speed < TURN_MIN_SPEED and not (cs.gasPressed or cs.steeringPressed)
-               if self.stop_cancel else car_control.latActive and not driver_input(cs))
-    if (not (car_control.enabled and cs.canValid and allowed) or
-        not own_blinker or opposite_blinker or
-        not self.stalk.template_fresh(now_ns) or not self.stalk.warning_fresh(now_ns)):
-      self.cancel_turn = 0
-      return []
+  def _clear_cancel(self) -> None:
+    self.cancel_dir = self.cancel_attempts = self.cancel_last_ns = self.cancel_frames = self.cancel_held_ns = 0
+    self.cancel_reason = None
+    self.cancel_burst = False
+
+  def _arm_cancel(self, direction: int, reason: str) -> None:
+    if self.cancel_dir != direction:
+      self._clear_cancel()
+      self.cancel_dir = direction
+    self.cancel_reason = reason  # same lamp: keep the bursts already spent
+    self.cancel_held_ns = 0
+
+  def _update_cancel(self, cs, car_control, now_ns: int) -> list:
+    """Closed-loop same-side cancel: short bursts, retried POST_START_CANCEL_GUARD_NS apart while the lamp stays on."""
+    name = DIRECTION_NAMES[self.cancel_dir]
+    left = self.cancel_dir == LEFT
+    own_blinker, opposite_blinker = (cs.leftBlinker, cs.rightBlinker) if left else (cs.rightBlinker, cs.leftBlinker)
     own_status, opposite_status = self.stalk.blinker_status(name)
-    if own_status not in (1, 2) or opposite_status != 0:
-      self.cancel_turn = 0
+    if (not own_blinker or opposite_blinker or
+        (self.stalk.warning_fresh(now_ns) and (own_status not in (1, 2) or opposite_status != 0))):
+      self._clear_cancel()  # lamp off (done), or the driver's other side / hazards
       return []
+    if self.cancel_reason == "lane_change":
+      allowed = car_control.latActive and not driver_input(cs)
+    else:
+      allowed = self.nav_enabled and self.stopped and not (cs.gasPressed or cs.steeringPressed)
+    ready = (car_control.enabled and cs.canValid and allowed and
+             self.stalk.template_fresh(now_ns) and self.stalk.warning_fresh(now_ns))
+    if self.cancel_burst and (not ready or now_ns - self.cancel_last_ns >= CANCEL_PULSE_NS or self.cancel_frames >= CANCEL_MAX_FRAMES):
+      self.cancel_burst = False
+    if not self.cancel_burst:
+      if self.cancel_attempts >= CANCEL_MAX_PULSES:
+        if now_ns - self.cancel_last_ns >= POST_START_CANCEL_GUARD_NS:
+          self._clear_cancel()  # every burst left the lamp on: leave it to the driver
+        return []
+      if not ready:
+        self.cancel_held_ns = self.cancel_held_ns or now_ns
+        if self.cancel_reason == "lane_change" and now_ns - self.cancel_held_ns >= CANCEL_HOLD_MAX_NS:
+          self._clear_cancel()  # the driver kept steering / braking or lateral stayed off: the blinker is theirs
+        return []
+      self.cancel_held_ns = 0
+      if (now_ns - self.stalk.last_started_ns < POST_START_CANCEL_GUARD_NS or
+          (self.cancel_attempts and now_ns - self.cancel_last_ns < POST_START_CANCEL_GUARD_NS)):
+        return []  # would merge into the start tap, or the last burst has not had time to act
+      self.cancel_burst, self.cancel_last_ns, self.cancel_frames = True, now_ns, 0
+      self.cancel_attempts += 1
     sends = self.stalk.send(name, now_ns)
-    if sends and self.stop_cancel:
-      self._release_nav()
+    if sends:
+      self.cancel_frames += 1
+      if self.cancel_reason == "stop":
+        self.nav_stop_sent = True
+        self._release_nav()
     return sends
 
   def _track_nav_stop(self, cs) -> None:
-    """Stop-cancel eligibility: set once our junction tap's lamp is confirmed, kept through a steering takeover of the
-    ownership, cleared when the lamp goes off or the opposite side lights (driver stalk and CH clear it elsewhere)."""
-    if self.nav_turn_signal_pulse and self.nav_pulse_tx_count and self.nav_owned_dir:
+    """Stop-cancel eligibility: set once any navigation tap (model lane change, route advice or junction turn) that sent
+    0x249 shows its own-side lamp, kept through a steering takeover of the ownership, cleared when the lamp goes off or the
+    opposite side lights (driver stalk and CH clear it elsewhere)."""
+    if self.nav_pulse_tx_count and self.nav_owned_dir:
       own, opposite = (cs.leftBlinker, cs.rightBlinker) if self.nav_owned_dir == LEFT else (cs.rightBlinker, cs.leftBlinker)
-      if own and not opposite and self.nav_stop_dir != self.nav_owned_dir:
-        self.nav_stop_dir, self.nav_stop_pulses = self.nav_owned_dir, 0
+      if own and not opposite:
+        if self.nav_stop_dir != self.nav_owned_dir:
+          self.nav_stop_dir, self.nav_stop_turn = self.nav_owned_dir, False
+          self.nav_stop_armed = self.nav_stop_sent = False
+        self.nav_stop_turn = self.nav_stop_turn or self.nav_turn_signal_pulse
     if self.nav_stop_dir:
       own, opposite = (cs.leftBlinker, cs.rightBlinker) if self.nav_stop_dir == LEFT else (cs.rightBlinker, cs.leftBlinker)
       if not own or opposite:
-        if self.nav_stop_pulses and not opposite:
-          self.nav_turn_signal.rearm_after_stop()  # our stop cancel turned the lamp off: the creep restart signals again
+        if self.nav_stop_sent and self.nav_stop_turn and not opposite:
+          self.nav_turn_signal.rearm_after_stop()  # our stop cancel turned the junction lamp off: the restart signals again
         self.nav_stop_dir = 0
-
-  def _arm_stop_cancel(self, cs, car_control, now_ns: int) -> None:
-    """Start a bounded same-side cancel tap for the stopped nav lamp once every gate passes; a blocked cycle waits."""
-    if self.cancel_turn or self.nav_stop_pulses >= STOP_CANCEL_MAX_PULSES:
-      return
-    if not self.nav_stop_pulses and not self.nav_turn_signal.stop_rearm_available():
-      return  # no restart tap left this approach: a lit lamp beats turning without one
-    if now_ns - self.stalk.last_started_ns < POST_START_CANCEL_GUARD_NS:
-      return  # would merge into the start tap
-    if self.nav_stop_pulses and now_ns - self.cancel_pulse_ns < POST_START_CANCEL_GUARD_NS:
-      return
-    own_status, opposite_status = self.stalk.blinker_status(DIRECTION_NAMES[self.nav_stop_dir])
-    if (self.nav_enabled and car_control.enabled and cs.canValid and not (cs.gasPressed or cs.steeringPressed) and
-        self.stalk.template_fresh(now_ns) and self.stalk.warning_fresh(now_ns) and
-        own_status in (1, 2) and opposite_status == 0):
-      self.cancel_turn, self.cancel_pulse_ns, self.stop_cancel = self.nav_stop_dir, now_ns, True
-      self.nav_stop_pulses += 1
 
   def _ch_conflict(self, now_ns: int) -> int:
     """Navigation direction a fresh CH request for the other side forbids (0: none)."""
@@ -308,6 +335,11 @@ class TurnSignalArbiter:
     traffic_control: TeslaTrafficControlObserver.snapshot() for the auto-overtake traffic-control veto (optional)."""
     sm_now_ns = now_ns if sm_now_ns is None else sm_now_ns
     turn_speed = 0. if getattr(cs, "standstill", False) else cs.vEgo
+    if turn_speed >= STOP_CANCEL_SPEED:
+      self.slow_since_ns = None
+    elif self.slow_since_ns is None:
+      self.slow_since_ns = now_ns
+    self.stopped = turn_speed < TURN_MIN_SPEED or (self.slow_since_ns is not None and now_ns - self.slow_since_ns >= STOP_CANCEL_HOLD_NS)
     self.nav_turn_signal.advance(now_ns, turn_speed if cs.canValid else 0.)
     fresh_nav = self.nav_enabled and nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)
     if fresh_nav:
@@ -330,7 +362,7 @@ class TurnSignalArbiter:
     if ch_sends or self.ch.pulse != "none":
       self._release_nav()
       self.overtake_turn = 0
-      self.cancel_turn = 0
+      self._clear_cancel()
       self.nav_stop_dir = 0
       self.auto_overtake.preempt()
       if ch_sends:
@@ -338,20 +370,25 @@ class TurnSignalArbiter:
       return ch_sends
     ch_conflict = self._ch_conflict(now_ns)
     self._track_nav_stop(cs)
-    if turn_speed < TURN_MIN_SPEED and (self.nav_turn_signal_pulse or self.nav_stop_dir):
-      own, opposite = (cs.leftBlinker, cs.rightBlinker) if self.nav_owned_dir == LEFT else (cs.rightBlinker, cs.leftBlinker)
-      if self.nav_turn_signal_pulse:
-        self.nav_turn = self.nav_verify_ns = 0
-      if self.nav_stop_dir:
-        self._arm_stop_cancel(cs, car_control, now_ns)
-        sends = self._update_cancel_blinker(cs, car_control, now_ns, turn_speed)
-        if sends:
+    if turn_speed < TURN_MIN_SPEED and self.nav_turn_signal_pulse:
+      self.nav_turn = self.nav_verify_ns = 0
+      if not self.nav_stop_dir:
+        own, opposite = (cs.leftBlinker, cs.rightBlinker) if self.nav_owned_dir == LEFT else (cs.rightBlinker, cs.leftBlinker)
+        if not self.nav_pulse_tx_count:
+          self.nav_turn_signal.rearm()
+          self._release_nav()
+        elif not (own or opposite) and not self.nav_owned_light_seen:
+          self.nav_turn_signal.rearm()
+    if self.stopped and self.nav_stop_dir and not self.nav_stop_armed:
+      self.nav_stop_armed = True
+      self._arm_cancel(self.nav_stop_dir, "stop")
+    if self.cancel_dir:
+      if self.nav_turn or self.overtake_turn:
+        self._clear_cancel()  # a start pulse owns the stalk
+      else:
+        sends = self._update_cancel(cs, car_control, now_ns)
+        if sends or self.cancel_burst:
           return sends
-      elif not self.nav_pulse_tx_count:
-        self.nav_turn_signal.rearm()
-        self._release_nav()
-      elif not (own or opposite) and not self.nav_owned_light_seen:
-        self.nav_turn_signal.rearm()
     self._verify_nav_turn(cs, now_ns, ch_conflict)
 
     model = self.sm['modelDataV2SP']
@@ -377,9 +414,10 @@ class TurnSignalArbiter:
                                                 str(meta.laneChangeDirection) == ('left' if left else 'right'))
       blinkers = (cs.rightBlinker if left else cs.leftBlinker) if mid_pulse else (cs.leftBlinker or cs.rightBlinker or self.stalk.blinkers)
       if not (self.route_advice_enabled and safe and car_control.enabled and fresh_nav and nav.routeOk and nav.phoneLocationOk and
-              nav.hasNavState and nav.navState.onRoute and not nav.navState.navigationFed and not nav.rerouting and
+              nav.hasNavState and nav.navState.onRoute and not nav.rerouting and
               TURN_DISTANCE_M < nav.navState.distanceToManeuverM < 0xffffffff and
-              turn_speed >= MIN_SPEED and gate and gate.virtualLaneViewRange > 0 and gate.leftFork != FORK_SELECTED and gate.rightFork != FORK_SELECTED and
+              turn_speed >= ROUTE_ADVICE_MIN_SPEED and gate and gate.virtualLaneViewRange > 0 and
+              gate.leftFork != FORK_SELECTED and gate.rightFork != FORK_SELECTED and
               self.stalk.warning_fresh(now_ns) and self.stalk.template_fresh(now_ns) and not blinkers and
               self.sm.valid.get('modelV2', False) and sm_fresh(self.sm,'modelV2',sm_now_ns,MODEL_FRESH_NS,self.prefer_log_time)):
         return False
@@ -393,7 +431,7 @@ class TurnSignalArbiter:
         ch_available(direction, now_ns)):
       self._start_nav(direction, now_ns, False)
       self.nav_last_tap = now_ns
-    elif (suggested and not driver_paused and not self.nav_turn and not self.nav_owned and not self.cancel_turn and
+    elif (suggested and not driver_paused and not self.nav_turn and not self.nav_owned and not self.cancel_dir and
           not self.overtake_turn and self.ch.pending == "none" and not direction and not ch_conflict and
           now_ns-self.nav_last_tap >= SPACING_NS and now_ns-self.stalk.last_started_ns >= MIN_GAP_NS and advice_allowed(suggested)):
       self._start_nav(suggested, now_ns, False)
@@ -447,17 +485,15 @@ class TurnSignalArbiter:
         self.advice_pulse = False
         if self.nav_turn_signal_pulse and not self.nav_pulse_tx_count:
           self._retry_nav_turn()  # no 0x249 frame reached the car
-    # Auto-overtake only while 0x24A has nothing pending and navigation neither requests, signals nor owns the blinker.
-    nav_active = bool(self.nav_turn or self.nav_owned or direction in (LEFT, RIGHT) or self.ch.pending != "none")
+    # Auto-overtake only while 0x24A has nothing pending and navigation neither requests, signals nor owns the blinker,
+    # and never against a qualified AMap lane recommendation.
+    nav_active = bool(self.nav_turn or self.nav_owned or direction in (LEFT, RIGHT) or suggested or self.ch.pending != "none")
     overtake_sends = self._update_overtake(cs, car_control, now_ns, ch_available, gate, ch_conflict, nav_active, sm_now_ns,
                                            traffic_control, route_decision)
     if self.overtake_turn:
-      self.cancel_turn = 0
+      self._clear_cancel()
     if not self.nav_turn:
-      if overtake_sends or self.overtake_turn:
-        return overtake_sends
-      return self._update_cancel_blinker(cs, car_control, now_ns, turn_speed)
-    self.cancel_turn = 0
+      return overtake_sends
     name = DIRECTION_NAMES[self.nav_turn]
     # 0x311 is optional for navigation, but a fresh status showing the other side or hazards aborts the pulse.
     if self.stalk.warning_fresh(now_ns):

@@ -10,7 +10,7 @@ INTENT_CONFIRM_GAP_NS = 350_000_000
 STOCK_FRESH_NS = 250_000_000
 WARNING_FRESH_NS = 500_000_000
 PULSE_NS = 350_000_000
-INTERVAL_NS = 50_000_000
+INTERVAL_NS = 40_000_000  # below the 49.5 ms SCCM 0x249 cadence so every fresh counter can be cloned (panda allows 40 ms)
 MIN_GAP_NS = 3_000_000_000
 
 

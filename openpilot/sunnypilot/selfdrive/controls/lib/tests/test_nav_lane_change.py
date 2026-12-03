@@ -274,15 +274,22 @@ def test_desire_outputs_signal():
   assert taps(blinker=833) == LEFT
 
 
-def test_turn_signal_stop_rearm_keeps_the_retry_and_is_bounded():
-  from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import TurnSignal, TURN_MAX_STOP_REARMS
+def test_turn_signal_stop_rearm_keeps_the_retry_and_waits_for_restart():
+  from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import TurnSignal
   t = TurnSignal()
   assert t.update(nav_state(), 5., False) == LEFT
   assert t.rearm()  # the first tap never reached the car
   assert t.update(nav_state(), 5., False) == LEFT
-  for _ in range(TURN_MAX_STOP_REARMS):  # each stop cancelled a lamp this tap lit: the creep restart signals again
-    assert t.rearm_after_stop()
-    assert t.update(nav_state(), 5., False) == LEFT
-  assert not t.rearm_after_stop()
-  assert t.update(nav_state(), 5., False) == 0
+  now = 0
+  t.advance(now, 0.)
+  for _ in range(8):  # each stop cancelled a lamp this tap lit: every queue restart signals again, no stop count cap
+    t.rearm_after_stop()
+    assert t.update(nav_state(), 0.5, False) == 0  # creep below 1.2 m/s with no travel is not a restart
+    for _ in range(4):  # 2 m at 0.5 m/s
+      now += 10**9
+      t.advance(now, 0.5)
+    assert t.update(nav_state(distance=t.remaining_m), 0.5, False) == LEFT
+  t.rearm_after_stop()
+  assert t.update(nav_state(distance=t.remaining_m), 5., False) == LEFT  # 1.2 m/s or more restarts at once
+  assert t.update(nav_state(distance=t.remaining_m), 5., False) == 0
   assert not t.rearm()  # the failed-tap retry was spent before the stops

@@ -1,6 +1,7 @@
 """Debounce independent map observations and spend a single adjacent-lane request."""
 
 ADVANCE_MAX_GAP_NS = 2_000_000_000  # dead-reckon across arbiter gaps up to this long (a CH pulse skips advance() for 350 ms)
+ROUTE_ADVICE_MIN_SPEED = 20 / 3.6  # advice lane changes from 20 km/h, the auto-overtake floor
 
 
 class RouteAdviceLatch:
@@ -23,7 +24,7 @@ class RouteAdviceLatch:
       self.last_distance = None
     self.clock = now
     if (nav is None or advice is None or not 0 <= now-advice.sampleMonoTime < 1_500_000_000 or
-        not (nav.hasNavState and nav.phoneLocationOk and nav.routeOk and nav.navState.onRoute) or nav.rerouting or nav.navState.navigationFed):
+        not (nav.hasNavState and nav.phoneLocationOk and nav.routeOk and nav.navState.onRoute) or nav.rerouting):
       return
     distance = nav.navState.distanceToManeuverM
     if distance == 0xFFFFFFFF:

@@ -21,13 +21,13 @@ from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState, update_desire_helper
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CH_BLE_SOURCE, CH_WIRED_PRIORITY_NS, TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_can_bled import ble_message
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CH_BUS1_REMAP, MANUAL_TURN_APPROACH_M, Level, ch_geometry_usable,
-                                                                    side_verdict)
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_BUS1_REMAP, Level, ch_geometry_usable, side_verdict
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import auto_frame, das_status_frame, intent_frame, lane_frame
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_tesla_ch_overtake import lanes_frame, mux4_frame
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import CANCEL_MAX_FRAMES, CANCEL_MAX_PULSES, POST_START_CANCEL_GUARD_NS
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import TURN_DISTANCE_M
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import OvertakeReason
 
 REMAP_BY_ID = {v: k for k, v in CH_BUS1_REMAP.items()}
@@ -454,38 +454,42 @@ def s10_wired_priority():
   return "wired fresh mutes BLE CH frames and BLE invalid entries; BLE is used again after 2 s without wired frames"
 
 
-# 05f2f5d6a: manual turn approach gating in the LaneTurnDesire band.
+# 05f2f5d6a: manual turn gating in the LaneTurnDesire band (CH lane-change codes never veto; only an opposite nav turn does).
 def s11_manual_turn():
-  def run(nav, blinker="left", stale=False, valid=True):
+  def run(nav, blinker="left", stale=False, valid=True, lanes=None):
     rig, driver = Rig(), DesireDriver(turn_band_ms=8.0)
     rig.cs.vEgo = 5.0
     rig.live = ("modelV2", "modelDataV2SP")
+    lanes = lanes or lanes_frame()
     for _ in range(3):
-      rig.tick(wired=[lanes_frame(), lane_frame(10)])
+      rig.tick(wired=[lanes, lane_frame(10)])
       driver.step(rig)
     rig.cs.leftBlinker, rig.cs.rightBlinker = blinker == "left", blinker == "right"
     desires = []
     for _ in range(4):
       if nav is not None:
         nav_message(rig, valid=valid, stamp=rig.t - 600 * MS if stale else rig.t + 50 * MS, **nav)
-      rig.tick(wired=[lanes_frame(), lane_frame(10)])
+      rig.tick(wired=[lanes, lane_frame(10)])
       driver.step(rig)
       desires.append(int(driver.dh.desire))
     return desires, rig.state
 
-  left, right, near = int(log.Desire.turnLeft), int(log.Desire.turnRight), MANUAL_TURN_APPROACH_M
+  left, right, far = int(log.Desire.turnLeft), int(log.Desire.turnRight), TURN_DISTANCE_M
   for name, nav, blinker, expected in (
-      ("left turn exactly at the approach limit", nav_args(15, near), "left", left),
-      ("left turn inside it", nav_args(15, 10), "left", left),
+      ("left turn inside 30 m", nav_args(15, 10), "left", left),
+      ("left turn at 50 m", nav_args(15, 50), "left", left),
       ("route turns right, blinker left", nav_args(10, 10), "left", 0),
-      ("left turn beyond the limit", nav_args(15, near + 1), "left", 0),
-      ("1 s old report of 34 m at 5 m/s is 29 m: inside the limit", nav_args(15, near + 4, age_ms=1000), "left", left),
-      ("1 s old report of 36 m at 5 m/s is 31 m: still beyond it", nav_args(15, near + 6, age_ms=1000), "left", 0),
-      ("straight route", nav_args(8, 10), "left", 0),
+      ("route turns right exactly at the opposite-turn limit", nav_args(10, far), "left", 0),
+      ("route turns right beyond it", nav_args(10, far + 1), "left", left),
+      ("1 s old report of 84 m at 5 m/s is 79 m: inside the limit", nav_args(10, far + 4, age_ms=1000), "left", 0),
+      ("1 s old report of 86 m at 5 m/s is 81 m: beyond it", nav_args(10, far + 6, age_ms=1000), "left", left),
+      ("straight route", nav_args(8, 10), "left", left),
       ("right turn, blinker right", nav_args(10, 10), "right", right),
       ("route turns left, blinker right", nav_args(15, 10), "right", 0)):
     desires, _ = run(nav, blinker)
     check(desires[-1] == expected, f"{name}: desires {desires}, expected {expected}")
+  desires, state = run(None, lanes=lanes_frame(left=False))
+  check(desires[-1] == left and not state.laneTurnLeftBlocked, f"outer-lane turn: 0x239 no lane must not block it: {desires}")
   for name, nav, kw in (("absent nav", None, {}), ("stale nav", nav_args(10, 200), {"stale": True}),
                         ("invalid nav", nav_args(10, 200), {"valid": False}),
                         ("off-route nav", nav_args(10, 10, on_route=False), {}),
@@ -493,7 +497,7 @@ def s11_manual_turn():
                         ("nav of saturated age", nav_args(10, 10, age_ms=0xFFFE), {})):
     desires, state = run(nav, **kw)
     check(desires[-1] == left and not state.laneTurnLeftBlocked, f"{name} must never block a manual turn: {desires}")
-  return "fresh valid nav needs a same-direction turn within 30 m for a turn desire; absent / stale / invalid nav never blocks"
+  return "only a valid nav turn the other way within 80 m or a physical obstruction blocks; CH lane codes / absent nav never do"
 
 
 SCENARIOS = {"S1": ("7c9980fae", s1_near_side), "S2": ("4508e6ce4", s2_overtake_vanish), "S3": ("7d41336c4", s3_stop_cancel),

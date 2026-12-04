@@ -73,6 +73,9 @@ class NavManeuver:
   age_ms: int = 0
   status: str = ''
   stale: bool = False  # every rule but the age holds: navStateSP still flows, the phone maneuver aged out (ageMs >= NAV_MAX_AGE_MS)
+  # routeRemainingM - distanceToManeuverM: the route left after this maneuver. Both shrink together as ego drives, so it stays
+  # fixed for one physical junction until a reroute; None when either distance is invalid or inconsistent.
+  junction_m: float | None = None
 
 
 NO_MANEUVER = NavManeuver()
@@ -95,9 +98,12 @@ def read_maneuver(nav, *, v_ego: float, fresh: bool = True) -> NavManeuver:
   reported_m = None if reported >= INVALID_DISTANCE else reported
   speed = max(v_ego, 0.0) if math.isfinite(v_ego) else 0.0
   distance_m = None if reported_m is None else max(0.0, reported_m - speed * age_ms / 1000.0)
+  remaining = getattr(state, 'routeRemainingM', INVALID_DISTANCE)
+  # The route left always includes the way to the maneuver: a smaller (or default 0) routeRemainingM is no identity.
+  junction_m = None if reported_m is None or not reported_m <= remaining < INVALID_DISTANCE else float(remaining - reported_m)
   maneuver = getattr(state, 'maneuverType', INVALID_MANEUVER)
   return NavManeuver(valid, maneuver, LEFT if maneuver in TURN_LEFT else RIGHT if maneuver in TURN_RIGHT else 0,
-                     distance_m, reported_m, on_route, rerouting, age_ms, str(getattr(state, 'status', '')), stale)
+                     distance_m, reported_m, on_route, rerouting, age_ms, str(getattr(state, 'status', '')), stale, junction_m)
 
 
 class NavManeuverTracker:

@@ -21,7 +21,7 @@ from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import (  # noqa: F401  
   GEOMETRY_FORK_SELECTED, GEOMETRY_LINE_USABLE, GPS_MOTION_ADDRESS, GPS_POSITION_ADDRESS, LANE_ADDRESS, LANES_ADDRESS,
   MESSAGES, MUX_SIGNAL, ROAD_ADDRESS, STATUS2_ADDRESS, VISUAL_DEBUG_ADDRESS, ZERO_FRAMES, ChFrame, decode, extract,
   fresh as _fresh, valid_tesla_checksum)
-from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT, TURN_DISTANCE_M
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import read_maneuver
 
 # Freshness windows live next to each message's period in ch_frames.MESSAGES.
@@ -91,7 +91,6 @@ FIXED_REASONS = {"stale": "0x247 data is stale", "missing": "0x247 no valid data
                  "no_lane_exists": "0x239 reports no lane on this side"}
 # 0x239 geometry that may stand in for 0x247 NO_LANES (3) / 0x399 NO_LANES (1) on ordinary urban roads.
 GEOMETRY_MIN_VIEW_M = 15
-MANUAL_TURN_APPROACH_M = 30  # a fresh nav turn this close lets a junction turn through CH lane-change blocks
 # Self-initiated actions (auto-overtake) stay off a side that was recently obstructed. Field 0000002a seg 7: mux 4 right 0.625 m,
 # 0.53 s later 0 (then a far 52.75 m car); 0x39B warned only 1.74 s after the 0.
 NEAR_SIDE_VANISH_DX_M = 12.0
@@ -326,10 +325,9 @@ class Verdict:
 @dataclass(frozen=True)
 class TurnNav:
   """Navigation facts MANUAL_TURN needs for one side (built by the gate; the policy stays free of SubMaster)."""
-  pulse: bool       # the nav turn-signal pulse is active
-  same_turn: bool   # a valid nav turn this way (during our own pulse, also the turn of an aged-out sample)
-  dist_valid: bool  # valid nav with a known distance to the maneuver
-  near: bool        # that turn is within MANUAL_TURN_APPROACH_M
+  pulse: bool                # the nav turn-signal pulse is active
+  same_turn: bool            # a valid nav turn this way (during our own pulse, also the turn of an aged-out sample)
+  opposite_turn_near: bool   # valid nav whose next turn, within TURN_DISTANCE_M, goes the other way
 
 
 def side_verdict(gate, side: str, blindspot_warn: bool | None = None, lane_newer: bool | None = None) -> Verdict:
@@ -369,10 +367,9 @@ def is_allowed(action: Action, v: Verdict, nav: TurnNav | None = None) -> bool:
     blocked = not is_allowed(Action.JUNCTION_TURN, v)
     if nav.pulse:
       return not (blocked or not nav.same_turn)
-    # Manual turn (explicit-block only): absent, stale, rerouting or invalid-distance nav and CH never block.
-    # Slow-target requests (20/21) gate highway lane-change starts, not junction turns; nor does a near-side target (as JUNCTION_TURN).
-    turn_codes = [code for code in v.codes if code[0] != "near_side" and not (code[0] == "request" and code[1] in (20, 21))]
-    return not (blocked or (nav.dist_valid and not nav.near) or (bool(turn_codes) and v.permission_check and not nav.near))
+    # Driver blinker in the turn band: CH lane-change codes (no lane, solid line, lane type, slow target) never veto a junction
+    # turn. Only a physical obstruction (as JUNCTION_TURN) or a valid nav turn the other way within TURN_DISTANCE_M does.
+    return not (blocked or nav.opposite_turn_near)
   if action == Action.ROUTE_ADVICE:
     return v.level == Level.CONFIRMED and v.blind_clear and not v.near_target  # near_target counts even with TeslaLaneNearSideCheck off
   if action == Action.CONFIRMED_OPEN:
@@ -606,9 +603,10 @@ class TeslaChLaneGate:
     fresh = nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)  # checked first: sm may not carry navStateSP
     m = read_maneuver(self.sm["navStateSP"] if fresh else None, v_ego=self.v_ego)
     # Our own nav pulse keeps its turn through an aged-out phone sample: that sample is the pulse's last valid maneuver.
-    same_turn = bool((m.valid or (pulse and m.stale)) and m.turn == (LEFT if side == "Left" else RIGHT))
-    dist_valid = bool(m.valid and m.distance_m is not None)
-    return TurnNav(pulse, same_turn, dist_valid, bool(same_turn and dist_valid and m.distance_m <= MANUAL_TURN_APPROACH_M))
+    want = LEFT if side == "Left" else RIGHT
+    same_turn = bool((m.valid or (pulse and m.stale)) and m.turn == want)
+    opposite_near = bool(m.valid and m.turn == -want and m.distance_m is not None and m.distance_m <= TURN_DISTANCE_M)
+    return TurnNav(pulse, same_turn, opposite_near)
 
   def publish(self, state_sp, now_ns: int, nav_owned: bool = False, nav_turn_signal_pulse: bool = False,
               sm_now_ns: int | None = None) -> None:

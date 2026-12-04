@@ -31,14 +31,14 @@ class TestLanePermission(OpenpilotTestCase):
       adapter.observe_can([(STAMP + status, [lane_frame(status)])])
       adapter.publish_state(state, STAMP + 100)
       # Explicit blind-spot / side-blocked, NO_LANES (3), and directional/line availability states (8/9/16) restrict permission;
-      # only obstacle/side-blocked states (14/29/30/36) raise obstacle blocks. With CH enabled and no nearby nav turn, every
-      # explicit lane-change block also blocks a manual turn that way.
+      # only obstacle/side-blocked states (14/29/30/36) raise obstacle blocks. A manual junction turn is blocked by those
+      # physical obstructions only, never by a lane-change permission state.
       assert state.laneChangeLeftAllowed == (status not in (3, 9, 14, 16, 29, 36)), status
       assert state.laneChangeRightAllowed == (status not in (3, 8, 14, 16, 30, 36)), status
       assert state.laneChangeLeftObstacle == (status in (14, 29, 36)), status
       assert state.laneChangeRightObstacle == (status in (14, 30, 36)), status
-      assert state.laneTurnLeftBlocked == (not state.laneChangeLeftAllowed), status
-      assert state.laneTurnRightBlocked == (not state.laneChangeRightAllowed), status
+      assert state.laneTurnLeftBlocked == state.laneChangeLeftObstacle, status
+      assert state.laneTurnRightBlocked == state.laneChangeRightObstacle, status
       for side, available in (('Left', (8, 10, 27)), ('Right', (9, 10, 28))):
         blocks, ignored = describe_lane_gate(state.teslaLaneGate, side)
         shown = [r for r in blocks + ignored if r.startswith(f'0x247 availability={status}:')]

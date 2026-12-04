@@ -7,7 +7,9 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneCha
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Action
-from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import no_nav_sm
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import BASE, lane_frame, make_adapter, no_nav_sm
+from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_tesla_ch_overtake import lanes_frame
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import Owner
 
 
@@ -201,3 +203,15 @@ class TestTurnVeto(TestCase):
     apply(auto=11)
     gate.checks["TeslaLaneSideCheck"] = False
     self.assertTrue(gate.allows(Action.JUNCTION_TURN, -1, now))
+
+  def test_outer_lane_turn_through_0x239_no_lane(self):
+    # Leftmost lane at a junction, no nav: fresh 0x239 reports no lane on the left. That holds a lane change, never the turn.
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [lane_frame(4), lanes_frame(left=False)])])
+    state = messaging.new_message('carStateSP').carStateSP
+    adapter.publish_state(state, BASE + 1)
+    self.assertIn("0x239 reports no lane on this side", describe_lane_gate(state.teslaLaneGate, 'Left')[0])
+    self.assertFalse(state.laneChangeLeftAllowed)
+    self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+    self.dh.update(self.cs, True, 1., left_turn_blocked=state.laneTurnLeftBlocked)
+    self.assertEqual(self.dh.desire, log.Desire.turnLeft)

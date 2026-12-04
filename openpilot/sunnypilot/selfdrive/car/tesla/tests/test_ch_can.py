@@ -299,8 +299,8 @@ class TestChCan(TestCase):
         self.assertEqual(tuple(adapter.lane_gate.allows(Action.CH_0X24A, d, BASE + 1) for d in (-1, 1)), expected)
         if lane in (8, 9, 10, 16):
           self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
-          # No nav: an explicit CH lane-change block also blocks a manual turn that way.
-          self.assertEqual((not state.laneTurnLeftBlocked, not state.laneTurnRightBlocked), expected)
+          # No nav: CH lane-change blocks (no lane, solid line, one side only) never block a manual junction turn.
+          self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
         if lane == 10:
           for side, allowed in zip(("Left", "Right"), expected, strict=True):
             blocks, _ = describe_lane_gate(gate, side)
@@ -496,14 +496,14 @@ class TestChCan(TestCase):
         for side in ("Left", "Right"):
           self.assertEqual(describe_lane_gate(state.teslaLaneGate, side), ([], []))
     # 11/16 (lane marking type) block that side's lane-change start under TeslaLanePermissionCheck without flagging a side obstacle;
-    # with no nearby nav turn they block a manual turn that way too.
+    # they never block a manual junction turn.
     for request, blocked_side, expected in ((11, "Left", (False, True)), (16, "Right", (True, False))):
       with self.subTest(request=request):
         adapter = make_adapter()
         state = self.gate_state(adapter, [lane_frame(10, request), auto_frame(0)])
         self.assertEqual((state.laneChangeLeftAllowed, state.laneChangeRightAllowed), expected)
         self.assertFalse(state.laneChangeLeftObstacle or state.laneChangeRightObstacle)
-        self.assertEqual((not state.laneTurnLeftBlocked, not state.laneTurnRightBlocked), expected)
+        self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
         blocks, _ = describe_lane_gate(state.teslaLaneGate, blocked_side)
         self.assertTrue(blocks and blocks[0].startswith(f"0x247 request status={request}: "), blocks)
         adapter.lane_gate.checks["TeslaLanePermissionCheck"] = False
@@ -892,12 +892,43 @@ class TestRoadContextOrder(TestCase):
 class TestManualTurnNearSide(TestCase):
   def test_near_side_target_never_blocks_manual_turn(self):
     # A 3 m front-side target holds a lane-change start but, as for JUNCTION_TURN, never sets laneTurn*Blocked.
-    no_nav = TurnNav(pulse=False, same_turn=False, dist_valid=False, near=False)
+    no_nav = TurnNav(pulse=False, same_turn=False, opposite_turn_near=False)
     near = Verdict(Level.OBSTACLE, codes=(("near_side",),), physical=(("near_side",),), permission_check=True)
     self.assertTrue(is_allowed(Action.JUNCTION_TURN, near))
     self.assertTrue(is_allowed(Action.MANUAL_TURN, near, no_nav))
     blocked = Verdict(Level.OBSTACLE, codes=(("near_side",), ("auto", 11)), physical=(("near_side",), ("auto", 11)), permission_check=True)
     self.assertFalse(is_allowed(Action.MANUAL_TURN, blocked, no_nav))
+
+  def test_ch_lane_change_codes_never_block_manual_turn(self):
+    # Outer-lane turn: 0x239 no lane, solid line, lane type, one-side-only and slow-target codes restrict lane changes, not turns.
+    no_nav = TurnNav(pulse=False, same_turn=False, opposite_turn_near=False)
+    for codes in ((("no_lane_exists",),), (("availability", 16),), (("availability", 9),), (("request_line_type", 11),),
+                  (("auto_permission", 21),), (("request", 20),)):
+      self.assertTrue(is_allowed(Action.MANUAL_TURN, Verdict(Level.FORBIDDEN, codes=codes, permission_check=True), no_nav), codes)
+    # Blind spot and side obstacles still block.
+    for code in (("blindspot",), ("request", 7), ("auto", 11), ("availability", 29)):
+      v = Verdict(Level.OBSTACLE, codes=(code,), physical=(code,), permission_check=True)
+      self.assertFalse(is_allowed(Action.MANUAL_TURN, v, no_nav), code)
+
+  def test_only_an_opposite_nav_turn_vetoes_manual_turn(self):
+    forbidden = Verdict(Level.FORBIDDEN, codes=(("no_lane_exists",),), permission_check=True)
+    self.assertFalse(is_allowed(Action.MANUAL_TURN, forbidden, TurnNav(pulse=False, same_turn=False, opposite_turn_near=True)))
+    self.assertTrue(is_allowed(Action.MANUAL_TURN, forbidden, TurnNav(pulse=False, same_turn=True, opposite_turn_near=False)))
+    adapter = make_adapter()
+    adapter.observe_can([(BASE, [lane_frame(10)])])
+    for maneuver, distance, expected in ((10, 50, (True, False)),   # nav turns right in 50 m: a left blinker is the wrong way
+                                         (15, 50, (False, True)),   # nav turns left in 50 m
+                                         (10, 81, (False, False)),  # beyond TURN_DISTANCE_M: no veto
+                                         (8, 50, (False, False))):  # straight ahead: no veto
+      with self.subTest(maneuver=maneuver, distance=distance):
+        nav = nav_sample(100, maneuver)
+        nav.navState.distanceToManeuverM = distance
+        sm = SM(navStateSP=nav)
+        sm.valid, sm.logMonoTime = {'navStateSP': True}, {'navStateSP': BASE}
+        adapter.lane_gate.sm = sm
+        state = messaging.new_message('carStateSP').carStateSP
+        adapter.publish_state(state, BASE + 1)
+        self.assertEqual((state.laneTurnLeftBlocked, state.laneTurnRightBlocked), expected)
 
 
 def nav_sample(age_ms, maneuver=15, rerouting=False, on_route=True):
@@ -932,7 +963,10 @@ class TestNavStale(TestCase):
     self.assertFalse(state.laneTurnLeftBlocked)  # our own pulse's turn side: allowed through the aged-out sample
     self.assertTrue(state.laneTurnRightBlocked)  # never the other side
     lamp.owner, lamp.lease_until = Owner.NONE, 0  # no pulse: an aged-out sample stays "no navigation", as documented
-    adapter.lane_gate.lane_status = 16  # solid line (a FORBIDDEN turn code)
+    adapter.lane_gate.lane_status = 16  # solid line: a lane-change code, never a manual-turn veto
+    adapter.publish_state(state, BASE + 1)
+    self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
+    adapter.lane_gate.lane_status = 29  # left side obstructed: still blocks
     adapter.publish_state(state, BASE + 1)
     self.assertTrue(state.laneTurnLeftBlocked)
 

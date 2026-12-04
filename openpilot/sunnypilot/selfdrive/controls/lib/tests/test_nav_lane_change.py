@@ -134,10 +134,12 @@ def test_blindspot_holds_model_tap():
   assert d.update(1_050_000_000, True, True, left, right, True, blindspot_right=True) == LEFT
 
 
-def nav_state(maneuver=15, distance=50, location=True, route=True, rerouting=False, has_state=True):
+def nav_state(maneuver=15, distance=50, location=True, route=True, rerouting=False, has_state=True, remaining=None):
   from types import SimpleNamespace
-  return SimpleNamespace(phoneLocationOk=location, routeOk=route, rerouting=rerouting, hasNavState=has_state,
-                         navState=SimpleNamespace(maneuverType=maneuver, distanceToManeuverM=distance))
+  state = SimpleNamespace(maneuverType=maneuver, distanceToManeuverM=distance)
+  if remaining is not None:
+    state.routeRemainingM = remaining
+  return SimpleNamespace(phoneLocationOk=location, routeOk=route, rerouting=rerouting, hasNavState=has_state, navState=state)
 
 
 def test_turn_signal():
@@ -293,3 +295,59 @@ def test_turn_signal_stop_rearm_keeps_the_retry_and_waits_for_restart():
   assert t.update(nav_state(distance=t.remaining_m), 5., False) == LEFT  # 1.2 m/s or more restarts at once
   assert t.update(nav_state(distance=t.remaining_m), 5., False) == 0
   assert not t.rearm()  # the failed-tap retry was spent before the stops
+
+
+def test_read_maneuver_junction_m():
+  from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import read_maneuver
+  assert read_maneuver(nav_state(distance=48, remaining=2105), v_ego=5.).junction_m == 2057.
+  assert read_maneuver(nav_state(distance=48), v_ego=5.).junction_m is None  # no routeRemainingM
+  assert read_maneuver(nav_state(distance=48, remaining=0xFFFFFFFF), v_ego=5.).junction_m is None
+  assert read_maneuver(nav_state(distance=0xFFFFFFFF, remaining=2105), v_ego=5.).junction_m is None
+
+
+def drive(t, now, seconds, speed=5.):
+  for _ in range(seconds):
+    now += 10**9
+    t.advance(now, speed)
+  return now
+
+
+def test_turn_signal_back_to_back_junctions_by_junction_m():
+  from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import TurnSignal
+  t = TurnSignal()
+  t.advance(0, 5.)
+  # Junction A: right turn 30 m ahead, 1000 m of route left -> junction_m 970. The driver's stalk pauses this approach.
+  t.observe(nav_state(maneuver=10, distance=30, remaining=1000), physical_stalk=True, v_ego=5.)
+  assert t.update(nav_state(maneuver=10, distance=30, remaining=1000), 5., False) == 0
+  now = drive(t, 0, 2)  # 10 m on: same junction, routeRemainingM jitters by 8 m
+  assert t.update(nav_state(maneuver=10, distance=20, remaining=998), 5., False) == 0  # still paused for A
+  # Dead reckoning lags (A's point is still 20 m ahead) when nav already moved on to B: a right turn 40 m on (junction_m 930).
+  # B is further along the route and beyond A's point: a clean advance, B fires although the driver paused A.
+  assert t.update(nav_state(maneuver=10, distance=40, remaining=970), 5., False) == RIGHT
+  assert not t.driver_paused
+  assert t.update(nav_state(maneuver=10, distance=38, remaining=968), 5., False) == 0  # once per approach
+  # C, a left turn right behind B (junction_m 900): fires too, after B is passed.
+  now = drive(t, now, 8)
+  assert t.update(nav_state(maneuver=15, distance=30, remaining=930), 5., False) == LEFT
+
+
+def test_turn_signal_reroute_junction_must_persist_over_travel():
+  from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import TurnSignal
+  t = TurnSignal()
+  t.advance(0, 5.)
+  assert t.update(nav_state(maneuver=10, distance=50, remaining=1000), 5., False) == RIGHT  # junction_m 950
+  # A reroute moves the junction_m up (a longer route): not a clean advance, it must hold over 2 m of travel first.
+  assert t.update(nav_state(maneuver=10, distance=50, remaining=1300), 5., False) == 0
+  now = drive(t, 0, 1, speed=1.)  # 1 m
+  assert t.update(nav_state(maneuver=10, distance=49, remaining=1299), 5., False) == 0
+  drive(t, now, 1, speed=1.5)  # 2.5 m since the candidate
+  assert t.update(nav_state(maneuver=10, distance=48, remaining=1298), 5., False) == RIGHT
+
+
+def test_turn_signal_without_junction_m_keeps_the_distance_identity():
+  from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import TurnSignal
+  t = TurnSignal()
+  t.advance(0, 5.)
+  assert t.update(nav_state(maneuver=10, distance=30), 5., False) == RIGHT
+  drive(t, 0, 2)  # A's point is 20 m ahead by dead reckoning; nav (no routeRemainingM) already reports another turn at 40 m
+  assert t.update(nav_state(maneuver=10, distance=40), 5., False) == 0

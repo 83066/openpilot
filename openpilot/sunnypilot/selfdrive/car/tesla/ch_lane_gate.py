@@ -327,7 +327,7 @@ class Verdict:
 class TurnNav:
   """Navigation facts MANUAL_TURN needs for one side (built by the gate; the policy stays free of SubMaster)."""
   pulse: bool       # the nav turn-signal pulse is active
-  same_turn: bool   # a valid nav turn this way
+  same_turn: bool   # a valid nav turn this way (during our own pulse, also the turn of an aged-out sample)
   dist_valid: bool  # valid nav with a known distance to the maneuver
   near: bool        # that turn is within MANUAL_TURN_APPROACH_M
 
@@ -605,7 +605,8 @@ class TeslaChLaneGate:
   def _turn_nav(self, side: str, sm_now_ns: int, pulse: bool) -> TurnNav:
     fresh = nav_state_fresh(self.sm, sm_now_ns, self.prefer_log_time)  # checked first: sm may not carry navStateSP
     m = read_maneuver(self.sm["navStateSP"] if fresh else None, v_ego=self.v_ego)
-    same_turn = bool(m.valid and m.turn == (LEFT if side == "Left" else RIGHT))
+    # Our own nav pulse keeps its turn through an aged-out phone sample: that sample is the pulse's last valid maneuver.
+    same_turn = bool((m.valid or (pulse and m.stale)) and m.turn == (LEFT if side == "Left" else RIGHT))
     dist_valid = bool(m.valid and m.distance_m is not None)
     return TurnNav(pulse, same_turn, dist_valid, bool(same_turn and dist_valid and m.distance_m <= MANUAL_TURN_APPROACH_M))
 

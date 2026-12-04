@@ -72,6 +72,7 @@ class NavManeuver:
   rerouting: bool = False
   age_ms: int = 0
   status: str = ''
+  stale: bool = False  # every rule but the age holds: navStateSP still flows, the phone maneuver aged out (ageMs >= NAV_MAX_AGE_MS)
 
 
 NO_MANEUVER = NavManeuver()
@@ -87,15 +88,16 @@ def read_maneuver(nav, *, v_ego: float, fresh: bool = True) -> NavManeuver:
   age_ms = int(getattr(state, 'ageMs', 0) or 0)
   on_route = bool(getattr(state, 'onRoute', True))  # a stub without the field cannot say it is off route
   rerouting = bool(getattr(nav, 'rerouting', False))
-  valid = bool(getattr(nav, 'phoneLocationOk', False) and getattr(nav, 'routeOk', False) and getattr(nav, 'hasNavState', False) and
-               not rerouting and on_route and age_ms < NAV_MAX_AGE_MS)
+  route_ok = bool(getattr(nav, 'phoneLocationOk', False) and getattr(nav, 'routeOk', False) and getattr(nav, 'hasNavState', False) and
+                  not rerouting and on_route)
+  valid, stale = route_ok and age_ms < NAV_MAX_AGE_MS, route_ok and age_ms >= NAV_MAX_AGE_MS
   reported = getattr(state, 'distanceToManeuverM', INVALID_DISTANCE)
   reported_m = None if reported >= INVALID_DISTANCE else reported
   speed = max(v_ego, 0.0) if math.isfinite(v_ego) else 0.0
   distance_m = None if reported_m is None else max(0.0, reported_m - speed * age_ms / 1000.0)
   maneuver = getattr(state, 'maneuverType', INVALID_MANEUVER)
   return NavManeuver(valid, maneuver, LEFT if maneuver in TURN_LEFT else RIGHT if maneuver in TURN_RIGHT else 0,
-                     distance_m, reported_m, on_route, rerouting, age_ms, str(getattr(state, 'status', '')))
+                     distance_m, reported_m, on_route, rerouting, age_ms, str(getattr(state, 'status', '')), stale)
 
 
 class NavManeuverTracker:

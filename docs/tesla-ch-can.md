@@ -186,7 +186,7 @@ HUD 会按侧显示 `0x5D9 车头侧方有近距离目标`，并注明已阻止�
 | `DRIVER_LANE_CHANGE` / `NAV_LANE_CHANGE` / `CH_0X24A` | 等级 ≥ `UNKNOWN`（即 `laneChange*Allowed`） |
 | `ABORT` | 等级不是 `OBSTACLE`（即不是 `laneChange*Obstacle`；近侧目标计入） |
 | `JUNCTION_TURN` | 物理障碍里除近侧目标外没有（近侧目标不计入） |
-| `MANUAL_TURN` | `JUNCTION_TURN` 且导航规则（脉冲须同向转弯；手动转弯在有效导航且 30 m 内无同向转弯、或有非慢目标阻挡码时拒绝）= 发布的 `laneTurn*Blocked` 取反 |
+| `MANUAL_TURN` | `JUNCTION_TURN` 且导航规则（脉冲须同向转弯，脉冲期间过期样本保留其转弯；手动转弯在有效导航且 30 m 内无同向转弯、或有非慢目标阻挡码时拒绝）= 发布的 `laneTurn*Blocked` 取反 |
 | `ROUTE_ADVICE` | `CONFIRMED`、盲区肯定无车、无近侧目标（即使近侧检查开关关闭也计入） |
 | `AUTO_OVERTAKE` | 无硬否决（无车道 / 实线 / 盲区过期 / 占用 / 未确认，与 `TeslaLanePermissionCheck` 无关）、等级 ≥ `UNKNOWN`、盲区 1.5 s 锁存已过；近侧锁存 3.5 s 由规划器按 `recent_near` 单独给出「目标车道有车」 |
 | `OVERTAKE_PULSE` | 同 `AUTO_OVERTAKE`，不含锁存 |
@@ -198,6 +198,8 @@ CarState 自己的 `leftBlindspot/rightBlindspot` 通过 `Verdict.with_blindspot
 
 所有进程（card、plannerd、modeld、UI）都通过 `controls/lib/nav_maneuver.py` 读 `navStateSP` 的机动，不再各自手写判断。
 一个有效规则：`phoneLocationOk`、`routeOk`、`hasNavState`、非 `rerouting`、`navState.onRoute`、`ageMs < 2000`，再加调用方给的接收新鲜度（`NavManeuver.valid`）。
+`NavManeuver.stale`：除 `ageMs < 2000` 外其余规则都成立（`navStateSP` 仍在发，电话端机动已过期）；`route_lane_policy` 据此推算锁存，
+`MANUAL_TURN` 只在自己的导航转向灯脉冲期间据此保留同向转弯，手动转弯时过期样本仍算无导航。
 `ageMs` 未知（0xFFFF）或饱和（0xFFFE）= 机动无效（沿用 `map_controller`）。
 `distance_m` 已扣除电话端延迟：`max(0, distanceToManeuverM - v_ego * ageMs / 1000)`，未知为 `None`；`reported_m` 为原值。
 `ch_lane_gate.MANUAL_TURN_APPROACH_M`（30 m）、路线建议 / 导航转向灯的 80 m、路线车道策略区、UI 徽章都用补偿后的距离。

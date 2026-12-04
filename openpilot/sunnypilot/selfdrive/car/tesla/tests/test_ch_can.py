@@ -14,7 +14,9 @@ from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CH_BLE_SOURCE 
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CH_BUS1_REMAP, Action, Level, TurnNav, Verdict, describe_lane_gate, is_allowed,
                                                                     overtake_side_blocks, sm_fresh, valid_tesla_checksum)
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, STEP, stock, warning
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import Owner
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS
+from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import read_maneuver
 
 INTENT_RAW = {"invalid": 0, "none": 1, "left": 2, "right": 3}  # 1 = valid in-lane neutral, 0 = unavailable
 LANE_FIELDS = (0x1F << 40) | (0x3F << 50) | (0xF << 12) | (0x7F << 16)
@@ -896,6 +898,43 @@ class TestManualTurnNearSide(TestCase):
     self.assertTrue(is_allowed(Action.MANUAL_TURN, near, no_nav))
     blocked = Verdict(Level.OBSTACLE, codes=(("near_side",), ("auto", 11)), physical=(("near_side",), ("auto", 11)), permission_check=True)
     self.assertFalse(is_allowed(Action.MANUAL_TURN, blocked, no_nav))
+
+
+def nav_sample(age_ms, maneuver=15, rerouting=False, on_route=True):
+  nav = messaging.new_message('navStateSP').navStateSP
+  nav.phoneLocationOk = nav.routeOk = nav.hasNavState = True
+  nav.rerouting = rerouting
+  nav.navState.onRoute, nav.navState.ageMs, nav.navState.maneuverType, nav.navState.distanceToManeuverM = on_route, age_ms, maneuver, 20
+  return nav
+
+
+class TestNavStale(TestCase):
+  def test_read_maneuver_stale(self):
+    # stale: every validity rule but the phone age holds (navStateSP still flows, its maneuver aged out)
+    for age, valid_stale in {100: (True, False), 1999: (True, False), 2000: (False, True), 0xFFFE: (False, True), 0xFFFF: (False, True)}.items():
+      m = read_maneuver(nav_sample(age), v_ego=5.0)
+      self.assertEqual((m.valid, m.stale), valid_stale, age)
+    for kw in ({'rerouting': True}, {'on_route': False}):
+      m = read_maneuver(nav_sample(2500, **kw), v_ego=5.0)
+      self.assertEqual((m.valid, m.stale), (False, False), kw)
+    self.assertFalse(read_maneuver(nav_sample(2500), v_ego=5.0, fresh=False).stale)
+
+  def test_own_nav_pulse_keeps_turn_through_aged_out_sample(self):
+    adapter = make_adapter()
+    state = messaging.new_message('carStateSP').carStateSP
+    adapter.lane_gate.lane_status, adapter.lane_gate.lane_status_ns = 2, BASE
+    sm = SM(navStateSP=nav_sample(2500))
+    sm.valid, sm.logMonoTime = {'navStateSP': True}, {'navStateSP': BASE}
+    adapter.lane_gate.sm = sm
+    lamp = adapter.turn_signals.lamp
+    lamp.owner, lamp.lease_until = Owner.NAV_TURN, 1
+    adapter.publish_state(state, BASE + 1)
+    self.assertFalse(state.laneTurnLeftBlocked)  # our own pulse's turn side: allowed through the aged-out sample
+    self.assertTrue(state.laneTurnRightBlocked)  # never the other side
+    lamp.owner, lamp.lease_until = Owner.NONE, 0  # no pulse: an aged-out sample stays "no navigation", as documented
+    adapter.lane_gate.lane_status = 16  # solid line (a FORBIDDEN turn code)
+    adapter.publish_state(state, BASE + 1)
+    self.assertTrue(state.laneTurnLeftBlocked)
 
 
 class TestWiredBus1(TestCase):

@@ -46,6 +46,28 @@ Event union in `openpilot/cereal/log.capnp`:
   `LongitudinalPlanSP.dec @0`, `SelfdriveState.experimentalMode @10`, `OnroadEventSP.EventName.experimentalModeSwitched @14`;
   `Event.liveLocationKalman @72` became `liveLocationKalmanDEPRECATED` with the sunnypilot#2112 pre-port.
 
+### Slot migration plan (when upstream claims @136-@141)
+
+| Slot | Service | `services.py` (log, Hz, decimation) | In rlogs | Log readers |
+|---|---|---|---|---|
+| @136 | `trafficRadarState` | True, 20, 5 | yes | `traffic_control/tests/test_route_replay.py`, `controls/tests/tesla_ch_lead_e2e.py` |
+| @137 | `bigModelReply` | False, 0, - | no | none |
+| @138 | `bleTurnIntent` | True, 0, 1 | yes | `tools/tesla_ch_side_audit.py`, tesla `incident_replay` / `ch_differential` |
+| @139 | `navStateSP` | True, 20, 10 | yes | tesla `incident_replay` / `route_advice_replay` / `ch_differential` |
+| @140 | `gpsLocationSP` | True, 20, 20 | yes | none found |
+| @141 | `routeLaneAdvice` | True, 20, 10 | yes | tesla `incident_replay` / `route_advice_replay` / `ch_differential` |
+
+- Capacity: only @142-@145 are free typed slots, four for five logged services, and upstream takes them after @141.
+  Moving every slot one-for-one does not fit. Each claimed slot needs a decision at that sync (L3, user approval).
+- Order: `bigModelReply` gives up its slot first; it is unlogged, so only the code moves. Then the highest-numbered
+  claimed logged service moves to @145 and downward. If slots run out, merge `navStateSP` and `routeLaneAdvice`
+  (one publisher, `phonelinkd`, both 20 Hz with decimation 10) into one fork struct.
+- rlogs: an old @136 event decodes as upstream's new type, and the new schema cannot name the old struct. Rewrite the
+  Mac regression set offline with the old `log.capnp` loaded (old slot to new slot, same struct), store the rewritten
+  set and its new manifest hashes, then re-run it. A `migration.py` step is needed only to read pre-sync device rlogs.
+- Pre-sync checks: `git diff <sync-base> <new-base> -- openpilot/cereal/{log.capnp,custom.capnp,services.py}` and
+  `grep -nE "@(13[6-9]|14[0-5])" openpilot/cereal/log.capnp` on the new base.
+
 ## Params
 
 `openpilot/common/params_keys.h`: the fork added 71 keys in 9 `-U0` hunks and deleted 3 upstream keys

@@ -12,11 +12,14 @@ Entry needs speed >= MIN_EGO_SPEED, a closing speed >= MIN_CLOSING, a distant ha
 _entry_max_dx(), outside the close-range entry floor, TTC >= MIN_ENTRY_TTC_S; distance and TTC age-compensated to now) and two distinct
 kinematically consistent frames. Once active the lead is held through low speed, a matched lead speed and a full stop behind a stopped
 lead. The lead's speed is fixed when its frame is first seen; its distance is dead-reckoned from the frame toward now with the ego
-speed. Hold ends on: driver override / disengage, blinker, lane change, auto-overtake, tight curve, stale frame (ACTIVE_MAX_AGE_NS),
-vision or radar seeing the same or a closer car, target gone, target pulling away, or the target far away (beyond the entry window and
+speed. A new frame not kinematically consistent with the held one (a one-frame pop-in, or another target) counts as a missed frame:
+the held lead is dead-reckoned until ACTIVE_MAX_AGE_NS after its own frame, then released, and a real new target re-enters through the
+entry rules. Radar / vision seeing the car only blocks entry: once held, effective_radar_state() hands the MPC any closer radar lead
+each cycle. Hold ends on: driver override / disengage, blinker, lane change, auto-overtake, tight curve, stale frame
+(ACTIVE_MAX_AGE_NS), an inconsistent target, target gone, target pulling away, or the target far away (beyond the entry window and
 1.2x the entry distance). A stopped lead while stopped or below MIN_EGO_SPEED is the exception: only the driver (gas, override,
-disengage) or the target itself (gone, pulling away, vision sees it) ends it; 0x5D9 loss, blinker, curve, lane change and overtake do
-not.
+disengage) or the target itself (gone, pulling away) ends it; 0x5D9 loss, an inconsistent frame (adopted in place), blinker, curve,
+lane change and overtake do not.
 """
 import math
 import time
@@ -65,6 +68,13 @@ def _entry_max_dx(v_ego: float) -> float:
   return min(MAX_LEAD_DX_HIGHWAY, max(MAX_LEAD_DX, v_ego * ENTRY_MAX_HEADWAY_S))
 
 
+def _consistent(prev_dx: float, prev_vx_rel: float, dt_ns: int, dx: float, vx_rel: float) -> bool:
+  """Two 0x5D9 frames of one target: the distance moved by the mean relative speed, within the confirmation tolerance."""
+  dt_s = dt_ns * 1e-9
+  expected_dx = prev_dx + 0.5 * (prev_vx_rel + vx_rel) * dt_s
+  return abs(dx - expected_dx) <= max(CONFIRM_DX_TOL_M, CONFIRM_DX_RATE_TOL * dt_s)
+
+
 class TeslaChLead:
   def __init__(self, params=None, now_ns=boottime_ns):
     if params is None:
@@ -83,6 +93,8 @@ class TeslaChLead:
     self._lead_id = None
     self._frame_dx = 0.0
     self._frame_ns = 0
+    self._frame_vx_rel = 0.0
+    self._frame_id = None  # the adopted (held) frame
     self._closing0 = 0.0
     self._cand_v = 0.0  # latest frame's lead speed, fixed when the frame was first seen
     self._last_stamp_ns = 0
@@ -254,7 +266,7 @@ class TeslaChLead:
       yield_reason = None  # a blinker, curve, lane change or overtake state would launch the car at the target
     if 0 < frame_ns < self._last_stamp_ns:
       # Out-of-order older timestamp: never use its dx / vx_rel to update the lead, but still yield to the driver.
-      if yield_reason is None and self.active and -AGE_SKEW_NS <= now_ns - self._last_stamp_ns <= ACTIVE_MAX_AGE_NS:
+      if yield_reason is None and self.active and -AGE_SKEW_NS <= now_ns - self._frame_ns <= ACTIVE_MAX_AGE_NS:
         self._publish_lead(v_ego, now_ns)
         return True
       if yield_reason is None and self._stopped_hold_kept(cs, long_enabled, long_override):
@@ -280,51 +292,55 @@ class TeslaChLead:
     lead_dx, vx_rel = float(gate.leadTargetDx), float(gate.leadTargetVxRel)
     if not (gate.leadTargetVxRelValid and math.isfinite(lead_dx) and math.isfinite(vx_rel)) or lead_dx <= 0.0:
       return self._release("no_lead")
-    if not self._full_stop(cs) and self._bypassing_obstacle(sm, lead_dx):
-      return self._release("bypass")
     new_frame = frame_id != self._lead_id
     if new_frame:
       # The lead's own speed is fixed when its frame is first seen: v_ego + a stale vx_rel would read a braking ego as a slowing lead.
       v_new = max(0.0, v_ego + vx_rel)
-      self._lead_id, self._closing0 = frame_id, max(0.0, -vx_rel)
+      self._lead_id = frame_id
       self._cand_v = 0.0 if v_new < STOP_LEAD_SPEED else v_new
+    sample_ns = now_ns - age_ns
+    full_stop = self._full_stop(cs)
+    if self.active and not full_stop and frame_id != self._frame_id and not (
+        new_frame and _consistent(self._frame_dx, self._frame_vx_rel, sample_ns - self._frame_ns, lead_dx, vx_rel)):
+      # Not the held target (a one-frame adjacent-lane pop-in, or a new target): treat it as a missed frame and dead-reckon the
+      # held one for at most ACTIVE_MAX_AGE_NS; a real new target then re-enters through the entry rules.
+      if now_ns - self._frame_ns > ACTIVE_MAX_AGE_NS:
+        return self._release("jump")
+      self.reason = "hold_jump"
+      self._publish_lead(v_ego, now_ns)
+      return True
     v_lead = self._cand_v
+    # Distance at now, not at the frame time: an aged frame must not pass the close-range floor or a vision check on its stale distance.
+    closing = max(0.0, v_ego - v_lead)
+    dx_now = max(0.0, lead_dx - closing * (age_ns * 1e-9))
+    if not full_stop and self._bypassing_obstacle(sm, dx_now):
+      return self._release("bypass")
     if not self.active:
       if self._overruled_until_ns:
         return self._release("overruled")
       if v_ego < MIN_EGO_SPEED:
         return self._release("slow")
-      # Distance and TTC at now, not at the frame time: an aged frame must not pass the close-range floor on its stale distance.
-      closing = max(0.0, v_ego - v_lead)
-      dx_now = max(0.0, lead_dx - closing * (age_ns * 1e-9))
       ttc_now = dx_now / max(closing, MIN_CLOSING)
       if dx_now > _entry_max_dx(v_ego) or vx_rel > -MIN_CLOSING or v_lead >= v_cruise - CRUISE_MARGIN_MS:
         return self._release("no_lead")
-
-    # Without a valid radarState the vision state is unknown: never start on a guess, but keep holding what already started.
-    if sm.seen['radarState'] and sm.valid['radarState']:
+      # Never start when radar / vision already sees this car (or a closer one), or its state is unknown. A held lead is not
+      # released for it: effective_radar_state() hands the MPC that closer radar lead each cycle, so a flicker falls back here.
+      if not (sm.seen['radarState'] and sm.valid['radarState']):
+        return self._release("no_radar")
       lead = sm['radarState'].leadOne
-      if lead.present and lead.dRel <= lead_dx + VISION_COVER_M:
+      if lead.present and lead.dRel <= dx_now + VISION_COVER_M:
         return self._release("vision_sees")
-    elif not self.active:
-      return self._release("no_radar")
-
-    if not self.active:
       if not (ttc_now <= HAZARD_TTC_S or dx_now <= max(HAZARD_DX_MIN, v_ego * HAZARD_HEADWAY_S)):
         return self._release("no_hazard")
       if dx_now < max(MIN_ENTRY_DX, v_ego * MIN_ENTRY_HEADWAY_S) or ttc_now < MIN_ENTRY_TTC_S:
         return self._release("too_close")
-      sample_ns = now_ns - age_ns
       if frame_id != self._hazard_id:
         dt_ns = sample_ns - self._hazard_ns if self._hazard_id is not None else 0
         if self._hazard_id is None or dt_ns <= 0 or dt_ns > CONFIRM_MAX_GAP_NS:
           self._confirmed = False
           self._hazard_id, self._hazard_ns, self._hazard_dx, self._hazard_vx_rel = frame_id, sample_ns, lead_dx, vx_rel
         elif dt_ns >= CONFIRM_MIN_GAP_NS:
-          dt_s = dt_ns * 1e-9
-          expected_dx = self._hazard_dx + 0.5 * (self._hazard_vx_rel + vx_rel) * dt_s
-          tol = max(CONFIRM_DX_TOL_M, CONFIRM_DX_RATE_TOL * dt_s)
-          self._confirmed = abs(lead_dx - expected_dx) <= tol
+          self._confirmed = _consistent(self._hazard_dx, self._hazard_vx_rel, dt_ns, lead_dx, vx_rel)
           self._hazard_id, self._hazard_ns, self._hazard_dx, self._hazard_vx_rel = frame_id, sample_ns, lead_dx, vx_rel
       if not self._confirmed:
         self.reason = "confirming"
@@ -338,7 +354,8 @@ class TeslaChLead:
       return self._release("far")
 
     if new_frame:
-      self.v_lead, self._frame_dx, self._frame_ns = v_lead, lead_dx, now_ns - age_ns
+      self.v_lead, self._frame_dx, self._frame_ns, self._frame_vx_rel = v_lead, lead_dx, sample_ns, vx_rel
+      self._frame_id, self._closing0 = frame_id, max(0.0, -vx_rel)
     self._stopped_hold = bool(cs.standstill) and self.v_lead == 0.0
     self.reason = "active"
     self._publish_lead(v_ego, now_ns)

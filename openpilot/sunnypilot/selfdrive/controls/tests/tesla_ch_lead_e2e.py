@@ -18,6 +18,10 @@ Ways this can fail (each is covered by a scenario below):
   - a pulling-away target is not released
   - a traffic-light GO launches the car at a CH-only stopped car
   - the param off still changes the radarState or the plan
+  - while active, one inconsistent frame (a 20 m adjacent pop-in, a 190 m jump) or a 2-frame shoulder truck replaces the held lead
+  - a radar / vision flicker releases a held CH lead: moving, the MPC loses the lead; stopped, the car launches at the CH-only car
+  - an aged frame's raw distance, not its distance now, hides a CH target behind a farther radar lead at entry
+  - after the tracked lead changes lanes, the stopped car revealed behind it is braked for late (slam, or no stop)
 
 python -m openpilot.sunnypilot.selfdrive.controls.tests.tesla_ch_lead_e2e   (exit 0 only if every check passes)
 """
@@ -321,13 +325,104 @@ def s10_highway_phase_sweep(params, name, cls):
       check(f"[{name}] 10 stopped car @ {kph} km/h, frame phase {offset:.2f} s: early entry {detail}, braking starts", ok)
 
 
+def _until(s, cond, limit_s):
+  for _ in range(round(limit_s / DT)):
+    if cond(s):
+      return True
+    s.run(DT)
+  return cond(s)
+
+
+def _inject(s, frames):
+  """Replace the next 0x5D9 frames with (dx, vx_rel) readings 1 s apart, the plant running; then resume true frames."""
+  for dx, vx in frames:
+    s.run(DT, frames=False)  # a real frame has its own CAN stamp: never reuse the stamp of a true frame sent this cycle
+    s.frame = (s.clock, dx, vx)
+    s.run(1.0 - DT, frames=False)
+  s.next_frame_t = s.t
+
+
+def s11_active_one_frame_glitch(params, name, cls):
+  for label, glitch, at_gap in (("20 m adjacent pop-in", (20.06, -2.0), 110.0), ("190 m far jump", (190.0, -22.2), 80.0)):
+    s = new_sim(params, cls, v0=22.2, gap=165.0)
+    ok = _until(s, lambda s, at_gap=at_gap: s.trace and s.trace[-1].inj and s.gap < at_gap, 10.0)
+    n = len(s.trace)
+    _inject(s, [glitch])
+    s.run(25.0)
+    win = s.trace[n:n + 40]
+    min_a, min_gap = min(r.a_cmd for r in win), min(r.gap for r in s.trace)
+    near = [r for r in win if r.inj and r.mpc.one[1] < r.gap - 10.0]
+    check(f"[{name}] 11 active CH lead, one {label} frame at {at_gap:.0f} m: no jump, no slam, stops (min a {min_a:.2f}, min gap {min_gap:.1f})",
+          ok and not near and min_a > -3.0 and s.v < 0.1 and min_gap >= MIN_STOP_GAP)
+
+
+def s12_active_two_frame_shoulder_truck(params, name, cls):
+  # Active on a stopped car at 200 m; 0x5D9 then reports a stationary shoulder truck at 62 -> 40 m (consistent with each other, not
+  # with the held track; entry refuses it: TTC 1.8 s), then the real target again. Never adopt it in place.
+  s = new_sim(params, cls, v0=22.2, gap=200.0)
+  ok = _until(s, lambda s: s.trace and s.trace[-1].inj, 10.0)
+  n = len(s.trace)
+  _inject(s, [(62.0, -s.v), (40.0, -s.v)])
+  s.run(25.0)
+  win = s.trace[n:n + 50]
+  near = [r for r in win if r.inj and r.mpc.one[1] < 70.0 and r.gap > 90.0]
+  min_a = min(r.a_cmd for r in win)
+  check(f"[{name}] 12 active CH lead, 2-frame shoulder truck 62 -> 40 m: never adopted, no slam (min a {min_a:.2f})", ok and not near and min_a > -3.0)
+
+
+def s13_vision_flicker(params, name, cls):
+  s = new_sim(params, cls, v0=20.0, gap=150.0)
+  ok = _until(s, lambda s: s.trace and s.trace[-1].inj and s.gap < 50.0, 15.0)
+  n = len(s.trace)
+  s.run(0.15, radar=(None, 0.0, 0.7))  # radar / vision sees it for 3 cycles, then loses it
+  s.run(20.0)
+  lost = [r for r in s.trace[n:] if not r.mpc.one[0]]
+  min_gap = min(r.gap for r in s.trace)
+  check(f"[{name}] 13a radar flicker at 50 m while moving: the MPC keeps the lead, stops (min gap {min_gap:.1f}, cycles lost {len(lost)})",
+        ok and not lost and s.v < 0.1 and min_gap >= MIN_STOP_GAP)
+  s = new_sim(params, cls, v0=12.0, gap=60.0)
+  s.run(25.0)
+  stopped = s.v < 0.1
+  n = len(s.trace)
+  s.run(0.15, radar=(None, 0.0, 0.7))  # stopped behind the CH-only car; radar / vision sees it briefly, then loses it
+  s.run(10.0)
+  max_v = max(r.v for r in s.trace[n:])
+  check(f"[{name}] 13b radar flicker while stopped behind a CH-only car: stays stopped, lead kept (max v after {max_v:.2f})",
+        stopped and max_v < 0.1 and all(r.mpc.one[0] for r in s.trace[n:]))
+
+
+def s14_aged_frame_radar_beyond(params, name, cls):
+  # 1.0 s old frames @ 80 km/h; a radar lead 20 m beyond the CH target's distance now (the raw dx is 22 m larger): CH must enter.
+  s = new_sim(params, cls, v0=22.2, gap=150.0)
+  for _ in range(round(4.0 / DT)):
+    s.run(DT, frame_age_s=1.0, radar=(s.gap + 20.0, 0.0, 0.7))
+  last = s.trace[-1].mpc
+  check(f"[{name}] 14 aged frames, radar lead 20 m beyond the CH target now: CH enters as leadOne",
+        any(r.inj for r in s.trace) and last.one[3] == 0.0 and last.two[0])
+
+
+def s15_lead_leaves_reveals_stopped_car(params, name, cls):
+  # The tracked 5 m/s lead changes lanes; a stopped car 60 / 90 m beyond it is revealed. The held track bridges at most
+  # ACTIVE_MAX_AGE_NS, then the stopped car enters through the entry rules: the car must still stop without a slam.
+  for extra in (60.0, 90.0):
+    s = new_sim(params, cls, v0=22.2, gap=125.0, v_lead=lambda t: 5.0)
+    ok = _until(s, lambda s: s.trace and s.trace[-1].inj and s.gap < 70.0, 20.0)
+    n = len(s.trace)
+    s.gap, s.v_lead = s.gap + extra, (lambda t: 0.0)
+    s.run(20.0)
+    min_a, min_gap = min(r.a_cmd for r in s.trace[n:]), min(r.gap for r in s.trace)
+    check(f"[{name}] 15 lead leaves, stopped car revealed +{extra:.0f} m: stops, no slam (min a {min_a:.2f}, min gap {min_gap:.1f})",
+          ok and s.v < 0.1 and min_a > -3.0 and min_gap >= MIN_STOP_GAP)
+
+
 def main():
   with OpenpilotPrefix():
     params = Params()
     for name, cls in BACKENDS:
       for scenario in (s1_stop_behind_unseen_stopped_car, s2_close_range_popins, s3_kinematic_consistency_and_far_highway,
                        s4_radar_sees_it, s5_blinker, s6_stale_hold_and_gas, s7_target_pulls_away, s8_start_veto, s9_param_off,
-                       s10_highway_phase_sweep):
+                       s10_highway_phase_sweep, s11_active_one_frame_glitch, s12_active_two_frame_shoulder_truck, s13_vision_flicker,
+                       s14_aged_frame_radar_beyond, s15_lead_leaves_reveals_stopped_car):
         try:
           scenario(params, name, cls)
         except Exception as e:  # a crash is a failure of that scenario, not of the whole run

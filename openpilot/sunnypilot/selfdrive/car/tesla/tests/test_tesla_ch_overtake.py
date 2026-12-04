@@ -48,8 +48,8 @@ class TeslaAutoOvertake(_TeslaAutoOvertake):
   """Fake gates carry no recent-obstruction latches: TeslaChLaneGate.snapshot() owns them on the card thread, so this harness
   runs the same RecentObstruction over each fake gate before every update."""
 
-  def __init__(self, right_allowed: bool = False):
-    super().__init__(right_allowed)
+  def __init__(self):
+    super().__init__()
     self._recent = RecentObstruction()
 
   def set_enabled(self, enabled):
@@ -103,7 +103,7 @@ CC = SimpleNamespace(enabled=True, latActive=True)
 
 class TestOvertakeStateMachine(TestCase):
   def setUp(self):
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
 
   def run_for(self, seconds, start=BASE, gate=None, cs=None, sm=None, available=lambda d, t: True, conflict=0, nav=False):
@@ -134,7 +134,7 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual(self.run_for(0.2, t + OVERTAKE_COOLDOWN_NS + 550 * MS)[0],
                      (t + OVERTAKE_COOLDOWN_NS + OVERTAKE_CONFIRM_MIN_NS, LEFT))
     # Steady closing speed (vxRel=0) with moderate speed gain needs longer than 0.6 s, bounded by 1.5 s.
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     steady_cs = car_state(vEgo=18.0, vCruise=75.0)
     steady_gate = good_gate(leadTargetVxRel=0.0)
@@ -148,49 +148,35 @@ class TestOvertakeStateMachine(TestCase):
     # 0x24A intent there. Controlled-access roads now overtake like ordinary ones; only an unmatched 0x238 still blocks.
     self.assertEqual(self.run_for(1.0, gate=good_gate(ordinaryRoad=False))[0][1], LEFT)
 
-  def test_default_is_left_only(self):
-    # 2026-12-04 logs: 18 of 39 overtakes went right, into the slow lane. The production default never picks right.
-    for name, gate in {"right lane only": good_gate(leftLaneExists=False),
-                       "left occupied, right open": good_gate(leftLaneTargetDx=30.0, rightLaneTargetDx=0.0),
-                       "left line rejected": good_gate(leftLineUsage=0)}.items():
-      with self.subTest(name=name):
-        self.ot = TeslaAutoOvertake()
-        self.ot.set_enabled(True)
-        self.assertEqual(self.run_for(3.0, gate=gate), [])
-        self.assertEqual(self.ot.state, S.BLOCKED)
-    self.ot = TeslaAutoOvertake()
-    self.ot.set_enabled(True)
-    self.assertEqual(self.run_for(1.0)[0][1], LEFT)
-
   def test_right_fallback_and_dwell_restarts_on_flip_or_gap(self):
     self.assertEqual(self.run_for(1.2, gate=good_gate(leftLaneExists=False))[0][1], RIGHT)
-    ot = self.ot = TeslaAutoOvertake(right_allowed=True)
+    ot = self.ot = TeslaAutoOvertake()
     ot.set_enabled(True)
     self.assertEqual(self.run_for(0.4), [])
     # Left blind spot at 0.4 s: candidate flips to right and needs its own full dwell.
     self.assertEqual(self.run_for(0.5, BASE + 450 * MS, cs=car_state(leftBlindspot=True)), [])
     self.assertEqual(self.run_for(0.2, BASE + 1_000 * MS, cs=car_state(leftBlindspot=True))[0], (BASE + 1_050 * MS, RIGHT))
-    ot = self.ot = TeslaAutoOvertake(right_allowed=True)
+    ot = self.ot = TeslaAutoOvertake()
     ot.set_enabled(True)
     self.assertEqual(self.run_for(0.4), [])
     self.assertEqual(self.run_for(0.8, BASE + 800 * MS)[0][0], BASE + 1_400 * MS)  # a 400 ms gap restarts the dwell
 
   def test_proactive_early_planning_and_side_speed_selection(self):
     # Highway speed (100 km/h) closing on a slow lead at 95 m starts proactively BEFORE decelerating.
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     fired = self.run_for(0.8, cs=car_state(vEgo=100.0 / 3.6, vCruise=100.0),
                          gate=good_gate(leadTargetDx=95.0, leadTargetVxRel=-6.0))
     self.assertEqual(fired[0][1], LEFT)
 
     # Empty right lane beats an occupied left lane (middle lane: car at 65 m on left, open road on right).
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     fired = self.run_for(1.0, gate=good_gate(leftLaneTargetDx=65.0, rightLaneTargetDx=0.0))
     self.assertEqual(fired[0][1], RIGHT)
 
     # Slow car on the left (tracked via 0x5D9 mux 4 timestamps) is avoided in favor of a faster car on the right.
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     sm = model_sm()
     cs = car_state(vEgo=25.0, vCruise=105.0)
@@ -212,7 +198,7 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual(picked[0][1], RIGHT)
 
     # Faster left lane beats a slower right lane even when the right target is slightly farther ahead.
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     gate = good_gate(leadTargetDx=45.0, leadTargetVxRel=-5.0,
                      leftLaneTargetDx=62.0, leftLaneTargetVxRel=3.0,   # 28 m/s
@@ -222,7 +208,7 @@ class TestOvertakeStateMachine(TestCase):
   def test_moving_below_60_and_approaching_at_cruise(self):
     self.assertEqual(self.run_for(1.5, cs=car_state(vEgo=10.0, vCruise=60.0))[0][1], LEFT)
     # Approaching a slow lead while ego is still at set cruise speed starts evaluating without waiting to slow down.
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     self.assertEqual(self.run_for(1.5, cs=car_state(vEgo=70.0 / 3.6, vCruise=70.0),
                                   gate=good_gate(leadTargetDx=55.0, leadTargetVxRel=-4.0))[0][1], LEFT)
@@ -233,7 +219,7 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual(self.run_for(1.5, cs=car_state(vEgo=50.0 / 3.6, vCruise=70.0),
                                   gate=good_gate(virtualLaneViewRange=20))[0][1], LEFT)
     # Brief < 400 ms dip below hold floor pauses dwell without wiping it; sustained >= 400 ms dip resets.
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     self.assertEqual(self.run_for(0.4), [])
     self.assertEqual(self.run_for(0.2, BASE + 450 * MS, gate=good_gate(virtualLaneViewRange=8)), [])
@@ -242,7 +228,7 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual(len(fired), 1)
     self.assertEqual(fired[0][1], LEFT)
     # Sustained dip >= 400 ms resets to BLOCKED / NO_PASSING_LANE.
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     self.assertEqual(self.run_for(0.4), [])
     self.assertEqual(self.run_for(INVALIDATE_GRACE_NS / 1e9 + 0.1, BASE + 450 * MS, gate=good_gate(virtualLaneViewRange=8)), [])
@@ -275,26 +261,35 @@ class TestOvertakeStateMachine(TestCase):
     # A faster car close ahead in the target lane pulls clear before the pass completes: not occupied.
     gate = good_gate(leftLaneTargetDx=35.0, leftLaneTargetVxRel=5.0, rightLaneExists=False)
     self.assertEqual(self.run_for(1.5, gate=gate)[0][1], LEFT)
-    # A slower car far ahead (110 m) is not reached before the pass completes: not occupied.
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    # A car far ahead (110 m), slower than ego but faster than the lead, is not reached before the pass completes: not occupied.
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
-    gate = good_gate(leftLaneTargetDx=110.0, leftLaneTargetVxRel=-6.0, rightLaneExists=False)
+    gate = good_gate(leftLaneTargetDx=110.0, leftLaneTargetVxRel=-4.0, rightLaneExists=False)
     self.assertEqual(self.run_for(1.5, gate=gate)[0][1], LEFT)
+    # Slow-lane report (0000003f--75e7c82cbb/9): the only open lane's target is past clear_dx but slower than the lead. Either side.
+    for side in ("left", "right"):
+      with self.subTest(side=side):
+        self.ot = TeslaAutoOvertake()
+        self.ot.set_enabled(True)
+        other = "right" if side == "left" else "left"
+        gate = good_gate(leadTargetVxRel=-5.0, **{f"{side}LaneTargetDx": 72.0, f"{side}LaneTargetVxRel": -6.65, f"{other}LaneExists": False})
+        self.assertEqual(self.run_for(3.0, gate=gate), [])
+        self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.TARGET_LANE_OCCUPIED))
     # A slow car that will be reached during the pass blocks.
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     gate = good_gate(leftLaneTargetDx=70.0, leftLaneTargetVxRel=-6.0, rightLaneExists=False)
     self.assertEqual(self.run_for(3.0, gate=gate), [])
     self.assertEqual((self.ot.state, self.ot.reason), (S.BLOCKED, R.TARGET_LANE_OCCUPIED))
     # Hard floor: a target this close never counts as clear, however fast it is.
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     self.assertEqual(self.run_for(3.0, gate=good_gate(leftLaneTargetDx=15.0, leftLaneTargetVxRel=20.0, rightLaneExists=False)), [])
 
     def tracked(dxs, seconds=3.0, steady=True, states=None):
       """0x5D9 mux 4 left-lane samples every 0.5 s, then held. steady: behind a lead 2 m/s under cruise (~1.3 s dwell);
       otherwise closing at 5 m/s (0.6 s dwell)."""
-      self.ot = TeslaAutoOvertake(right_allowed=True)
+      self.ot = TeslaAutoOvertake()
       self.ot.set_enabled(True)
       sm, fired = model_sm(), []
       cs = car_state(vCruise=27.0 * 3.6) if steady else car_state()
@@ -367,11 +362,11 @@ class TestOvertakeStateMachine(TestCase):
     }
     for name, (kwargs, state, reason) in cases.items():
       with self.subTest(name=name):
-        self.ot = TeslaAutoOvertake(right_allowed=True)
+        self.ot = TeslaAutoOvertake()
         self.ot.set_enabled(True)
         self.assertEqual(self.run_for(4.0, **kwargs), [])
         self.assertEqual((self.ot.state, self.ot.reason), (state, reason))
-    self.ot = TeslaAutoOvertake(right_allowed=True)  # TeslaAutoOvertake off
+    self.ot = TeslaAutoOvertake()  # TeslaAutoOvertake off
     self.assertEqual(self.run_for(4.0), [])
     self.assertEqual((self.ot.state, self.ot.reason), (S.OFF, R.DISABLED))
 
@@ -384,7 +379,7 @@ class TestOvertakeStateMachine(TestCase):
       return self.ot.update(car_state(vEgo=v_ego, vCruise=v_ego * 3.6 + 15.0), CC, good_gate(), sm, t, lambda d, t: True, 0, False,
                             traffic_control=tc)
     for v_ego, clear_m, veto_m in ((15.0, 101.0, 99.0), (20.0, 101.0, 99.0), (100.0 / 3.6, 140.0, 138.0)):
-      self.ot = TeslaAutoOvertake(right_allowed=True)
+      self.ot = TeslaAutoOvertake()
       self.ot.set_enabled(True)
       tc_update(BASE, clear_m, v_ego)
       self.assertEqual((self.ot.state, self.ot.reason), (S.EVALUATING, R.NONE), v_ego)
@@ -438,17 +433,17 @@ class TestOvertakeStateMachine(TestCase):
                          "left line rejected": {"gate": good_gate(leftLineUsage=0)},
                          "left CH block": {"available": lambda d, t: d == RIGHT}}.items():
       with self.subTest(name=name):
-        self.ot = TeslaAutoOvertake(right_allowed=True)
+        self.ot = TeslaAutoOvertake()
         self.ot.set_enabled(True)
         self.assertEqual(self.run_for(3.1, **kwargs)[0][1], RIGHT)
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     self.assertEqual(self.run_for(3.1, gate=good_gate(leftLaneTargetDx=55.0, rightLaneExists=False))[0][1], LEFT)  # far enough ahead
     for usage in (1, 2):  # AVAILABLE and FUSED both count as an actively used line
-      self.ot = TeslaAutoOvertake(right_allowed=True)
+      self.ot = TeslaAutoOvertake()
       self.ot.set_enabled(True)
       self.assertEqual(self.run_for(3.1, gate=good_gate(leftLineUsage=usage, rightLineUsage=0))[0][1], LEFT)
-    self.ot = TeslaAutoOvertake(right_allowed=True)
+    self.ot = TeslaAutoOvertake()
     self.ot.set_enabled(True)
     self.assertEqual(self.run_for(3.1, gate=good_gate(laneStatusFresh=False, autoLaneStatusFresh=True))[0][1], LEFT)  # 0x399 alone
 
@@ -629,11 +624,6 @@ class TestOvertakePulse(TestCase):
         self.assertEqual(self.drive(4.0, blindspot=blindspot), [])  # CarState reads raw SNA as no blind spot; overtake must not
         self.assertEqual(self.adapter.turn_signals.auto_overtake.reason, R.LANE_BLOCKED)
 
-  def test_production_overtake_never_pulses_right(self):
-    right_only = lanes_frame(left=False)
-    self.assertEqual([t for t in range(BASE, BASE + 3_000 * MS, STEP) if self.tick(t, right_only, blindspot=None)], [])
-    self.assertEqual(self.adapter.turn_signals.auto_overtake.reason, R.NO_PASSING_LANE)
-
   def test_native_0x39b_gap_during_right_overtake_pulse(self):
     # Native 0x39B arrives at only ~2 Hz: one sample keeps the blind-spot clear fresh for 1 s, then the pulse aborts.
     pulse_start = BASE + OVERTAKE_CONFIRM_NS
@@ -642,7 +632,6 @@ class TestOvertakePulse(TestCase):
     for next_sample in (True, False):
       with self.subTest(next_sample=next_sample):
         self.setUp()
-        self.adapter.turn_signals.auto_overtake.right_allowed = True  # the 0x39B gap mechanics, not the side policy
         self.adapter.observe_can([(first, [das_status_frame(0, 0)])])
         sends = [t for t in range(BASE, pulse_start + 1, STEP) if self.tick(t, right_only, blindspot=None)]
         self.assertEqual(sends, [pulse_start])

@@ -2,9 +2,8 @@
 
 A slow 0x5D9 mux 4 lead plus a clear 0x239 passing lane, confirmed over a closing-speed-scaled dwell (0.6-1.5 s), requests
 one turn-stalk pulse, then a 10 s cooldown. TurnSignalArbiter owns the 0x249 pulse; this class only decides when and which
-way. Only the left side is eligible unless right_allowed; comparable target clearances rank eligible sides, with left as
-the tie-break. Driver input, a blinker, a lane change in progress, a navigation request or a fresh 0x24A intent stops it
-immediately.
+way. Comparable target clearances rank eligible sides, with left as the tie-break. Driver input, a blinker, a lane change in
+progress, a navigation request or a fresh 0x24A intent stops it immediately.
 
 It never starts below the configurable TeslaAutoOvertakeMinSpeedKph (default 20 km/h), near a stop-type traffic control
 (Tesla 0x2B9 traffic-control distance, latched and dead-reckoned through brief dropouts), while the model or radar shows the
@@ -165,10 +164,7 @@ class _SideTargetTracker:
 
 
 class TeslaAutoOvertake:
-  def __init__(self, right_allowed: bool = False):
-    # Left only by default: Chinese traffic rules pass on the left, and the right lanes are the slow lanes. The 2026-12-04
-    # log set (26 routes) had 18 of 39 overtakes start to the right, which the driver reported as moving into the slow lane.
-    self.right_allowed = right_allowed
+  def __init__(self):
     self.enabled = False
     self.last_overtake_ns: int | None = None
     self.last_direction = 0
@@ -328,8 +324,6 @@ class TeslaAutoOvertake:
     for direction, side, exists, usage, fork, blindspot, side_dx in (
         (LEFT, "Left", gate.leftLaneExists, gate.leftLineUsage, gate.leftFork, cs.leftBlindspot, gate.leftLaneTargetDx),
         (RIGHT, "Right", gate.rightLaneExists, gate.rightLineUsage, gate.rightFork, cs.rightBlindspot, gate.rightLaneTargetDx)):
-      if direction == RIGHT and not self.right_allowed:
-        continue
       if route_lane_allowed is not None and not route_lane_allowed(direction):
         continue
       if not exists or usage not in LINE_USABLE or fork == FORK_SELECTED:
@@ -350,11 +344,18 @@ class TeslaAutoOvertake:
         continue
       side_vrel, pending = None, False
       if speeds is not None:
-        # Occupied when the target is still inside clear_dx after t_surpass. Two consecutive blocking raw estimates
-        # veto; a lone one (1 Hz noise) keeps the dwell running but holds the pulse until the next estimate decides.
+        # Occupied when the target is still inside clear_dx after t_surpass, or runs slower than the lead: a lane slower than
+        # the one ego leaves is no overtake (2026-12-04 slow-lane report, 0000003f--75e7c82cbb/9 right: the only eligible lane's
+        # target, 72 m ahead and past clear_dx, ran 1.65 m/s under the lead and ego then lost 4.5 m/s over +10..+20 s; starts
+        # with a tracked side target that went well had it +0.93 / +2.07 m/s (P10 / P50) over the lead). Two consecutive
+        # blocking raw estimates veto; a lone one (1 Hz noise) keeps the dwell running but holds the pulse until the next decides.
         side_vrel, latest, previous = speeds
-        if side_dx + latest * t_surpass < clear_dx:
-          if side_dx < clear_dx or (previous is not None and side_dx + previous * t_surpass < clear_dx):
+
+        def blocks(v_rel: float, dx: float = side_dx) -> bool:
+          return dx + v_rel * t_surpass < clear_dx or cs.vEgo + v_rel < v_lead
+
+        if blocks(latest):
+          if side_dx < clear_dx or (previous is not None and blocks(previous)):
             reasons.append(OvertakeReason.TARGET_LANE_OCCUPIED)
             continue
           pending = True

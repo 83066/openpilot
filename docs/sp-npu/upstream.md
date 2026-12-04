@@ -112,8 +112,8 @@ Classes:
 - `i18n`: take upstream, regenerate, re-add the fork strings. Never three-way merge `.po` files.
 - `build`, `ci`, `binary`, `test`: as named. `binary` takes one side whole and rebuilds.
 
-Counts: inline 61, hook 29, del-port 20, test 11, build 9, seam 8, tesla 9, port 6, ci 4, submodule 4, binary 4,
-schema 3, i18n 3, del-fork 2, params 1, pick 1 (175).
+Counts: inline 60, hook 29, del-port 20, test 10, build 9, seam 8, tesla 9, port 6, ci 4, submodule 4, binary 4,
+schema 3, i18n 3, del-fork 2, params 1, pick 1 (173).
 
 | Path | St | +/- | Hunks | Class | Why |
 |---|---|---|---|---|---|
@@ -208,16 +208,14 @@ schema 3, i18n 3, del-fork 2, params 1, pick 1 (175).
 | `openpilot/sunnypilot/mapd/live_map_data/base_map_data.py` | M | +3/-3 | 3 | port | sunnypilot#2112 GPS fuser pre-port (`2f22fe43a`) |
 | `openpilot/sunnypilot/mapd/live_map_data/osm_map_data.py` | M | +4/-6 | 4 | port | sunnypilot#2112 pre-port |
 | `openpilot/sunnypilot/mapd/tests/test_osm_map_data.py` | M | +12/-16 | 11 | port | sunnypilot#2112 pre-port |
-| `openpilot/sunnypilot/modeld_v2/blendful.py` | M | +21/-9 | 8 | inline | Blendful avoidance (`YIELD`, obstacle yield); Tesla `ch_obstacle_avoid` moved to `car/tesla/model_hooks.py` |
 | `openpilot/sunnypilot/modeld_v2/compile_warp.py` | M | +12/-4 | 4 | inline | pinned artifacts; pick 2100 (`a839b07d8`) |
 | `openpilot/sunnypilot/modeld_v2/fill_model_msg.py` | M | +7/-3 | 4 | inline | precomputed path polynomial fit (perf) |
 | `openpilot/sunnypilot/modeld_v2/frame_fusion.py` | M | +9/-6 | 5 | inline | pinned artifacts; pick 2100 |
 | `openpilot/sunnypilot/modeld_v2/helpers.py` | M | +18/-1 | 4 | inline | pinned artifacts; pick 2100 |
 | `openpilot/sunnypilot/modeld_v2/model_adapters.py` | M | +19/-5 | 8 | inline | Chestnut loading, selected-model readiness |
-| `openpilot/sunnypilot/modeld_v2/modeld.py` | M | +103/-13 | 19 | inline | phone NPU model over xlink, SubMaster checks; brand behavior through `model_brand_hooks` (no `CP.brand` checks) |
+| `openpilot/sunnypilot/modeld_v2/modeld.py` | M | +104/-14 | 19 | inline | phone NPU model over xlink, SubMaster checks; brand behavior through `model_brand_hooks` (no `CP.brand` checks); `BlendfulSP` import (`sp-npu: blendful`) |
 | `openpilot/sunnypilot/modeld_v2/models/driving_warp_1344x760_tinygrad.pkl` | M | +2/-2 | 1 | binary | rebuilt warp kernels |
 | `openpilot/sunnypilot/modeld_v2/models/driving_warp_1928x1208_tinygrad.pkl` | M | +2/-2 | 1 | binary | rebuilt warp kernels |
-| `openpilot/sunnypilot/modeld_v2/tests/test_blendful.py` | M | +25/-0 | 1 | test | Blendful avoidance |
 | `openpilot/sunnypilot/modeld_v2/tests/test_plain_artifact.py` | M | +15/-0 | 1 | test | pick 2100 |
 | `openpilot/sunnypilot/selfdrive/car/interfaces.py` | M | +6/-6 | 3 | tesla | Tesla `control_profile` initialization snapshot |
 | `openpilot/sunnypilot/selfdrive/controls/lib/accel_boost.py` | D | +0/-67 | 1 | del-port | removed by the 2124 hand-port (`08e47ce69`) |

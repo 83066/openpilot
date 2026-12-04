@@ -40,7 +40,7 @@ from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
-from openpilot.sunnypilot.modeld_v2.blendful import Blendful
+from openpilot.sunnypilot.modeld_v2.blendful_sp import BlendfulSP as Blendful  # sp-npu: blendful
 from openpilot.sunnypilot.modeld_v2.brand_hooks import model_brand_hooks  # sp-npu: brand-hooks
 from openpilot.sunnypilot.modeld_v2.big_model import (SourceBlender, BigReplyLatch, FrameDelayEstimator, get_phone_action_from_model,
                                                       ms_since_eof, nanos_since_boot, select_frame)

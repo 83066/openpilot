@@ -1762,11 +1762,14 @@ msgstr "前车正在停车"
 msgid "Navigation route"
 msgstr "导航路线限制"
 
+msgid "Road type unknown"
+msgstr "道路类型未知"
+
 msgid "CH CAN Auto Overtake (Trial)"
 msgstr "CH CAN 自动超车（试用）"
 
-msgid "On a confirmed non-controlled-access road, when a slower lead stays ahead for 0.6–1.5 s (shorter when closing fast) and 0x239 reports a clear passing lane, send one turn-stalk pulse to change lanes; 10 s cooldown. Only above the minimum speed. Blind spots, CH blocks, solid lines, close targets, curves, traffic lights and stop controls ahead, a stopping lead, an upcoming navigation turn, navigation and driver input stop it. Requires CH CAN Frames and CH CAN Turn Signals. Off by default."
-msgstr "在已确认的非封闭道路上，若较慢前车持续 0.6–1.5 秒（接近越快越短）且 0x239 报告有畅通的超车车道，则发送一次拨杆脉冲变道；冷却 10 秒。仅在高于最低车速时触发。盲区、CH 阻挡、实线、近距离目标、弯道、前方红绿灯和停车控制、前车正在停车、即将到来的导航转弯、导航和驾驶员操作都会阻止超车。需要开启 CH CAN 报文和 CH CAN 转向灯。默认关闭。"
+msgid "On a road 0x238 has matched (ordinary roads, elevated roads and expressways), when a slower lead stays ahead for 0.6–1.5 s (shorter when closing fast) and 0x239 reports a clear passing lane on the left, send one turn-stalk pulse to change lanes left; 10 s cooldown. Only above the minimum speed. Blind spots, CH blocks, solid lines, close targets, curves, traffic lights and stop controls ahead, a stopping lead, an upcoming navigation turn, navigation and driver input stop it. Requires CH CAN Frames and CH CAN Turn Signals. Off by default."
+msgstr "在 0x238 已匹配的道路上（普通道路、高架和快速路），若较慢前车持续 0.6–1.5 秒（接近越快越短）且 0x239 报告左侧有畅通的超车车道，则发送一次拨杆脉冲向左变道；冷却 10 秒。仅在高于最低车速时触发。盲区、CH 阻挡、实线、近距离目标、弯道、前方红绿灯和停车控制、前车正在停车、即将到来的导航转弯、导航和驾驶员操作都会阻止超车。需要开启 CH CAN 报文和 CH CAN 转向灯。默认关闭。"
 
 msgid "Auto Overtake Min Speed"
 msgstr "自动超车最低车速"

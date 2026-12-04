@@ -474,7 +474,7 @@ class TurnSignalArbiter:
     # 0x24A, traffic control, shouldStop, route-lane conflict, or a stopped lead abort the pulse and clear the HUD.
     if (not self.auto_overtake.enabled or not (car_control.enabled and car_control.latActive and cs.canValid) or
         driver_input(cs) or (cs.rightBlinker if left else cs.leftBlinker) or
-        gate is None or not is_allowed(Action.OVERTAKE_PULSE, verdicts[turn]) or not gate.ordinaryRoad or
+        gate is None or not is_allowed(Action.OVERTAKE_PULSE, verdicts[turn]) or gate.ordinaryRoad is None or
         not self.stalk.warning_fresh(now_ns) or
         self._status_conflict(turn) or nav_active or ch_conflict):
       self._cancel_overtake()

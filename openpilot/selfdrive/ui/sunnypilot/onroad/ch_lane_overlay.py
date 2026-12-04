@@ -37,7 +37,7 @@ OVERTAKE_LABELS = {1: tr_noop("Overtake: Evaluating"), 2: tr_noop("Overtaking le
 OVERTAKE_REASON_LABELS = {2: tr_noop("Speed too low"), 3: tr_noop("No slow lead"), 4: tr_noop("No passing lane"),
                           5: tr_noop("Lane blocked"), 6: tr_noop("Target lane occupied"), 7: tr_noop("Curve ahead"),
                           8: tr_noop("Navigation or stalk conflict"), 11: tr_noop("Traffic light or stop ahead"),
-                          12: tr_noop("Lead stopping"), 13: tr_noop("Navigation route")}
+                          12: tr_noop("Lead stopping"), 13: tr_noop("Navigation route"), 14: tr_noop("Road type unknown")}
 # phonelinkd xlink_lane_shadow.json (lane_fusion_shadow): the route lane strategy.
 SHADOW_STALE_NS, SHADOW_READ_NS = 2_000_000_000, 250_000_000
 NAV_FRESH_S = 2.0

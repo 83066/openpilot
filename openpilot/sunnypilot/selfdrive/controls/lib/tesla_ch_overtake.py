@@ -54,6 +54,7 @@ class OvertakeReason(IntEnum):  # carStateSP.teslaLaneGate.autoOvertakeReason
   TRAFFIC_CONTROL = 11
   LEAD_STOPPING = 12
   NAV_ROUTE = 13
+  ROAD_UNKNOWN = 14  # 0x238 stale or not GPS-matched: ordinary vs controlled-access road unknown
 
 
 OVERTAKE_CONFIRM_MIN_NS = 600_000_000  # 0.6 s when closing quickly or large speed gain (proactive before braking)
@@ -309,7 +310,11 @@ class TeslaAutoOvertake:
                  route_forbidden_dir: int = 0) -> tuple[int, OvertakeReason, bool, bool]:
     """Returns (direction, reason, soft_view_drop, pending). pending: the chosen side has a lone blocking estimate.
     Ranks eligible lanes by passable speed, catch horizon, and clearance."""
-    if not gate.ordinaryRoad or not gate.lanesFresh:
+    # Ordinary and controlled-access roads both qualify: 2026-12-04 logs had 90 s of controlled-access (elevated road) reason-4
+    # blocks with a confirmed-open left lane, and 0 stock 0x24A intents in 246 s on such roads, so deferring to 0x24A never passed.
+    if gate.ordinaryRoad is None:
+      return 0, OvertakeReason.ROAD_UNKNOWN, False, False
+    if not gate.lanesFresh:
       return 0, OvertakeReason.NO_PASSING_LANE, False, False
     if gate.virtualLaneViewRange < min_view_range(cs.vEgo, active=bool(self.candidate)):
       return 0, OvertakeReason.NO_PASSING_LANE, True, False

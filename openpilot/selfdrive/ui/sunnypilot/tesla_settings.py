@@ -58,8 +58,9 @@ CAN_ROWS = (
    tr_noop("When 0x24A requests a lane change, send one turn-stalk pulse (0x249) while sunnypilot is engaged. " +
            "Requires CH CAN Frames. Takes effect on the next drive.")),
   ("TeslaAutoOvertake", tr_noop("CH CAN Auto Overtake (Trial)"),
-   tr_noop("On a confirmed non-controlled-access road, when a slower lead stays ahead for 0.6–1.5 s (shorter when closing fast) and 0x239 " +
-           "reports a clear passing lane, send one turn-stalk pulse to change lanes; 10 s cooldown. Only above the minimum speed. " +
+   tr_noop("On a road 0x238 has matched (ordinary roads, elevated roads and expressways), when a slower lead stays ahead " +
+           "for 0.6–1.5 s (shorter when closing fast) and 0x239 reports a clear passing lane on the left, send one turn-stalk " +
+           "pulse to change lanes left; 10 s cooldown. Only above the minimum speed. " +
            "Blind spots, CH blocks, solid lines, close targets, curves, traffic lights and stop controls ahead, a stopping lead, " +
            "an upcoming navigation turn, navigation and driver input stop it. Requires CH CAN Frames and CH CAN Turn Signals. Off by default.")),
   ("LaneChangeRecheck", tr_noop("Recheck Obstacles During Lane Change"),

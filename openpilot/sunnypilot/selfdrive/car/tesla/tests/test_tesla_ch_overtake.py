@@ -143,6 +143,11 @@ class TestOvertakeStateMachine(TestCase):
     self.assertEqual(self.run_for((expected_ns - 100 * MS) / 1e9, cs=steady_cs, gate=steady_gate), [])
     self.assertEqual(self.run_for(0.2, BASE + expected_ns - 50 * MS, cs=steady_cs, gate=steady_gate)[0][1], LEFT)
 
+  def test_controlled_access_road_overtakes_left(self):
+    # 2026-12-04 logs: 90 s of NO_PASSING_LANE on controlled-access (elevated) roads with a confirmed-open left lane, and no stock
+    # 0x24A intent there. Controlled-access roads now overtake like ordinary ones; only an unmatched 0x238 still blocks.
+    self.assertEqual(self.run_for(1.0, gate=good_gate(ordinaryRoad=False))[0][1], LEFT)
+
   def test_default_is_left_only(self):
     # 2026-12-04 logs: 18 of 39 overtakes went right, into the slow lane. The production default never picks right.
     for name, gate in {"right lane only": good_gate(leftLaneExists=False),
@@ -331,7 +336,7 @@ class TestOvertakeStateMachine(TestCase):
       "0x5D9 stale": ({"gate": good_gate(carLogMux4Fresh=False)}, S.OFF, R.NO_SLOW_LEAD),
       "stopped": ({"cs": car_state(vEgo=0.0)}, S.OFF, R.LOW_SPEED),
       "crawling": ({"cs": car_state(vEgo=5.0, vCruise=50.0)}, S.OFF, R.LOW_SPEED),
-      "unknown or controlled road": ({"gate": good_gate(ordinaryRoad=False)}, S.BLOCKED, R.NO_PASSING_LANE),
+      "unknown road": ({"gate": good_gate(ordinaryRoad=None)}, S.BLOCKED, R.ROAD_UNKNOWN),
       "cruise unset": ({"cs": car_state(vCruise=255.0)}, S.OFF, R.LOW_SPEED),
       "curve": ({"sm": model_sm(curvature=-0.004)}, S.BLOCKED, R.HIGH_CURVATURE),
       "NaN curvature": ({"sm": model_sm(curvature=math.nan)}, S.BLOCKED, R.HIGH_CURVATURE),

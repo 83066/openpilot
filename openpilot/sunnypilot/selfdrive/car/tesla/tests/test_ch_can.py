@@ -11,8 +11,8 @@ from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.sunnypilot.selfdrive.car.tesla import card_adapter
 from openpilot.sunnypilot.selfdrive.car.tesla import ch_can_bled
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CH_BLE_SOURCE as CH, CH_WIRED_PRIORITY_NS, TeslaCardAdapter
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CH_BUS1_REMAP, Action, describe_lane_gate, overtake_side_blocks, sm_fresh,
-                                                                    valid_tesla_checksum)
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (CH_BUS1_REMAP, Action, Level, TurnNav, Verdict, describe_lane_gate, is_allowed,
+                                                                    overtake_side_blocks, sm_fresh, valid_tesla_checksum)
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, STEP, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import INTENT_CONFIRM_NS
 
@@ -636,7 +636,8 @@ class TestChCan(TestCase):
     # The 8-byte 0x24A still drives turn intent. Only the 1.25 m mux 4 target blocks (left, 3 m default); other diagnostics never do.
     self.assertEqual((adapter.turn_signals.ch.direction, gate.turnIntentFresh), ("left", True))
     self.assertTrue(not state.laneChangeLeftAllowed and state.laneChangeRightAllowed)
-    self.assertTrue(state.laneTurnLeftBlocked and not state.laneTurnRightBlocked)
+    # The 1.25 m left near-side target holds the lane-change start only, never a junction / manual turn.
+    self.assertFalse(state.laneTurnLeftBlocked or state.laneTurnRightBlocked)
 
     adapter.observe_can([(BASE + 10 * MS, [car_log_frame(0, alc=3, abort=9), car_log_frame(4, 4095, 3), status2_frame(100)])])
     gate = self.published(adapter, BASE + 11 * MS).teslaLaneGate
@@ -863,6 +864,28 @@ def with_checksum(data, address):
 
 def ble_disconnect():
   return SimpleNamespace(valid=False, bleTurnIntent=None)  # ch_can_bled's invalid bleTurnIntent (BOOT / BUS_OFF / disconnect)
+
+
+class TestRoadContextOrder(TestCase):
+  def test_delayed_corrupt_0x238_keeps_newer_road_context(self):
+    adapter = make_adapter()
+    corrupt = ORDINARY_ROAD[:7] + bytes(((ORDINARY_ROAD[7] + 1) & 0xFF,))
+    adapter.observe_can([(BASE + 100 * MS, [(0x238, ORDINARY_ROAD, CH)])], now_ns=BASE + 100 * MS)
+    adapter.observe_can([(BASE, [(0x238, corrupt, CH)])], now_ns=BASE + 100 * MS)  # older corrupt frame arrives late
+    self.assertEqual(adapter.lane_gate.snapshot(BASE + 100 * MS).ordinaryRoad, True)
+    adapter.observe_can([(BASE + 200 * MS, [(0x238, corrupt, CH)])], now_ns=BASE + 200 * MS)  # a newer one still drops it
+    self.assertIsNone(adapter.lane_gate.snapshot(BASE + 200 * MS).ordinaryRoad)
+
+
+class TestManualTurnNearSide(TestCase):
+  def test_near_side_target_never_blocks_manual_turn(self):
+    # A 3 m front-side target holds a lane-change start but, as for JUNCTION_TURN, never sets laneTurn*Blocked.
+    no_nav = TurnNav(pulse=False, same_turn=False, dist_valid=False, near=False)
+    near = Verdict(Level.OBSTACLE, codes=(("near_side",),), physical=(("near_side",),), permission_check=True)
+    self.assertTrue(is_allowed(Action.JUNCTION_TURN, near))
+    self.assertTrue(is_allowed(Action.MANUAL_TURN, near, no_nav))
+    blocked = Verdict(Level.OBSTACLE, codes=(("near_side",), ("auto", 11)), physical=(("near_side",), ("auto", 11)), permission_check=True)
+    self.assertFalse(is_allowed(Action.MANUAL_TURN, blocked, no_nav))
 
 
 class TestWiredBus1(TestCase):

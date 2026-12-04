@@ -370,8 +370,8 @@ def is_allowed(action: Action, v: Verdict, nav: TurnNav | None = None) -> bool:
     if nav.pulse:
       return not (blocked or not nav.same_turn)
     # Manual turn (explicit-block only): absent, stale, rerouting or invalid-distance nav and CH never block.
-    # Slow-target requests (20/21) gate highway lane-change starts, not junction turns.
-    turn_codes = [code for code in v.codes if not (code[0] == "request" and code[1] in (20, 21))]
+    # Slow-target requests (20/21) gate highway lane-change starts, not junction turns; nor does a near-side target (as JUNCTION_TURN).
+    turn_codes = [code for code in v.codes if code[0] != "near_side" and not (code[0] == "request" and code[1] in (20, 21))]
     return not (blocked or (nav.dist_valid and not nav.near) or (bool(turn_codes) and v.permission_check and not nav.near))
   if action == Action.ROUTE_ADVICE:
     return v.level == Level.CONFIRMED and v.blind_clear and not v.near_target  # near_target counts even with TeslaLaneNearSideCheck off

@@ -9,7 +9,7 @@ import math
 
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import nav_state_fresh
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuver import (DistanceLatch, INVALID_DISTANCE, LEFT,  # noqa: F401  (re-exported)
-                                                                      NavManeuverTracker, RIGHT)
+                                                                      NAV_MAX_AGE_MS, NavManeuverTracker, RIGHT)
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_maneuvers import (ROUTE_ALL_JUNCTIONS, ROUTE_LEFT,  # noqa: F401  (re-exported)
                                                                         ROUTE_NEUTRAL_JUNCTION, ROUTE_RIGHT)
 
@@ -66,6 +66,10 @@ class RouteLanePolicy:
     m = self.nav.update(nav, v_ego=v_ego)
     if m.rerouting:
       return self._from_latch(v_ego, now_ns)  # brief reroute: keep the latched junction
+    stale_only = (m.status not in ('arrived', 'idle', 'mapMissing', 'fault') and m.on_route and m.age_ms >= NAV_MAX_AGE_MS and
+                  bool(getattr(nav, 'phoneLocationOk', False) and getattr(nav, 'routeOk', False) and getattr(nav, 'hasNavState', False)))
+    if stale_only:
+      return self._from_latch(v_ego, now_ns)  # phone maneuver aged out while navStateSP still flows: dead-reckon the latch
     if m.status in ('arrived', 'idle', 'mapMissing', 'fault') or not m.valid:
       self.reset()
       return CLEAR_DECISION

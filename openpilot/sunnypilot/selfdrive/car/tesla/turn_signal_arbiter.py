@@ -95,7 +95,6 @@ class TurnSignalArbiter:
     self.stopped = False
     self.physical_stalk = False
     self.lamp = Lamp()
-    self._stop_rearm = False  # lamp-off ended a junction lamp our stop cancel turned off: re-arm once the CH branch has passed
     self.auto_overtake = TeslaAutoOvertake()
     self.route_policy = RouteLanePolicy()  # navigation-junction lane protection for auto-overtake only
     # Post-lane-change blinker cancel state (same-side 1st-detent 0x249 tap once laneChangeStarting finishes)
@@ -154,8 +153,8 @@ class TurnSignalArbiter:
   def _start_pulse(self, owner: Owner, direction: int, now_ns: int) -> None:
     """A source (CH, navigation, advice, auto-overtake) starts the lamp: it owns the stalk, any pending cancel is dropped."""
     L = self.lamp
-    if L.dir != direction:
-      L.stop_ok = False  # a stop-cancel eligibility belongs to one side's lamp
+    # A stop-cancel eligibility belongs to one tap's lamp: _track_nav_stop re-arms it once this pulse's own lamp shows.
+    L.stop_ok = L.stop_turn = L.stop_armed = L.stop_sent = False
     L.owner, L.dir, L.since_ns, L.lit, L.abort_spent, L.tx, L.lease_lit = owner, direction, now_ns, False, False, 0, False
     L.lease_until = L.verify_ns = 0
     if owner in NAV_OWNERS:

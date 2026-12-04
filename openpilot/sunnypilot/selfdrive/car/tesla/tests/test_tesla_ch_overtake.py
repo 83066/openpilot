@@ -19,7 +19,7 @@ from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import CH, auto_
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, MS, stock, warning
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import PULSE_NS, create_stalk_frame
 from openpilot.sunnypilot.selfdrive.controls.lib.nav_lane_change import LEFT, RIGHT
-from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import _zones
+from openpilot.sunnypilot.selfdrive.controls.lib.route_lane_policy import RouteLanePolicy, _zones
 from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_overtake import (
   INVALIDATE_GRACE_NS, OVERTAKE_CONFIRM_MAX_NS, OVERTAKE_CONFIRM_MIN_NS, OVERTAKE_CONFIRM_NS, OVERTAKE_COOLDOWN_NS,
   OvertakeReason as R, OvertakeState as S, confirm_duration_ns, min_view_range)
@@ -854,3 +854,37 @@ class TestOvertakePulse(TestCase):
     self.adapter.observe_can([(t0 + 460 * MS, [(0x249, manual, 1)])])
     sends = self.c3_lane_change(t0, blindspot=(2, 0), start_ms=500, until_ms=2_000)
     self.assertFalse(any(sends.values()), sends)
+
+
+class _NavSM(SimpleNamespace):
+  def __getitem__(self, k):
+    return self.data[k]
+
+
+class TestRouteLanePolicyStaleAge(TestCase):
+  """A fresh navStateSP whose phone ageMs aged out (>= 2000 ms, 0xFFFE, 0xFFFF) dead-reckons the junction latch instead of
+  clearing it; explicit arrived / off-route / routeOk=False still clear at once."""
+
+  @staticmethod
+  def _update(policy, now_ns, age_ms=100, status='navigating', on_route=True, route_ok=True):
+    state = SimpleNamespace(ageMs=age_ms, onRoute=on_route, distanceToManeuverM=100.0, maneuverType=6, status=status)
+    nav = SimpleNamespace(navState=state, phoneLocationOk=True, routeOk=route_ok, hasNavState=True, rerouting=False, frameIndex=now_ns)
+    sm = _NavSM(valid={'navStateSP': True}, logMonoTime={'navStateSP': now_ns}, recv_time={}, data={'navStateSP': nav})
+    return policy.update(sm, v_ego=10.0, now_ns=now_ns)
+
+  def test_stale_age_keeps_latch_explicit_states_clear(self):
+    for age in (2000, 0xFFFE, 0xFFFF):
+      p = RouteLanePolicy()
+      d = self._update(p, BASE)
+      self.assertTrue(d.block_both)
+      self.assertEqual(d.forbidden_dir, RIGHT)
+      d = self._update(p, BASE + 1_000 * MS, age_ms=age)
+      self.assertTrue(d.block_both, age)
+      self.assertEqual(d.forbidden_dir, RIGHT, age)
+      self.assertTrue(p.latch.active, age)
+    for kw in ({'status': 'arrived'}, {'on_route': False}, {'route_ok': False}):
+      p = RouteLanePolicy()
+      self.assertTrue(self._update(p, BASE).block_both)
+      d = self._update(p, BASE + 1_000 * MS, age_ms=0xFFFF, **kw)
+      self.assertFalse(d.block_both, kw)
+      self.assertFalse(p.latch.active, kw)

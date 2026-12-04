@@ -8,6 +8,7 @@ from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapt
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import describe_lane_gate
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_can import intent_frame, lane_frame, auto_frame, das_status_frame
 from openpilot.sunnypilot.selfdrive.car.tesla.tests.test_ch_turn_signals import BASE, controller, stock, warning
+from openpilot.sunnypilot.selfdrive.car.tesla.turn_signal_arbiter import LEFT, Owner
 from openpilot.sunnypilot.selfdrive.car.tesla.turn_signals import TeslaChTurnSignals
 
 
@@ -498,6 +499,15 @@ class TestTurnSignalPriority(TestCase):
       self.assertEqual(self.junction_tick(k + 1, speed=1.), [])  # creep below TURN_RESTART_SPEED: not yet a restart
       self.assertEqual(self.junction_tick(k + 2, speed=1.5), [6])
       k += 3
+
+  def test_same_side_restart_drops_stale_stop_cancel(self):
+    # A same-side restart after a stop cancel was armed and sent must not inherit it: an inherited stop_ok skips the
+    # re-init in _track_nav_stop, so stop_armed would block the next stop cancel and stop_sent could re-arm the junction tap.
+    L = self.arbiter.lamp
+    L.dir, L.stop_ok, L.stop_turn, L.stop_armed, L.stop_sent = LEFT, True, True, True, True
+    self.arbiter._start_pulse(Owner.NAV_TURN, LEFT, BASE)
+    self.assertEqual((L.stop_ok, L.stop_turn, L.stop_armed, L.stop_sent), (False, False, False, False))
+    self.assertFalse(hasattr(self.arbiter, '_stop_rearm'))
 
   def stopped_nav_lamp(self, steer_touch=True):
     """C3 R20 seg 5-6: a 48 m junction tap lights the left lamp (echoed on 0x81), the driver briefly touches the wheel, the car stops."""

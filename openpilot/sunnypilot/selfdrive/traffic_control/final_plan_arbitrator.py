@@ -39,6 +39,18 @@ TERMINAL_MAX_SPEED = 1.5
 TERMINAL_LOOKAHEAD_S = 0.05
 PLANNER_TRAFFIC_STALE_NS = 350_000_000
 MAX_TRAFFIC_STOP_BRAKE = 3.0
+# Final traffic-STOP output jerk bounds. 3b+3c baseline (0000003b--ee18795a08 + 0000003c--c7671c043b, 13 STOP events,
+# n=5,911): 20 Hz aTarget jerk p95 0.629, peak 3.580 m/s^3; 0.5 s mean aEgo jerk p95 0.631, peak 2.222 m/s^3. Tightening
+# faster than 2.5 m/s^3 is allowed only when a 2.5 m/s^3 stop no longer fits the remaining distance.
+STOP_TIGHTEN_JERK = 2.5
+STOP_RELEASE_JERK = 1.0
+OUTPUT_DT_MIN_S = 0.02
+OUTPUT_DT_MAX_S = 0.2
+# Terminal style (3.0 m/s^2 ceiling, >= 1.0 m/s^3, >= 1.10 margin) blends in over this time instead of one 20 Hz frame.
+TERMINAL_BLEND_NS = 500_000_000
+# Lift throttle (cap aTarget at 0, released at STOP_RELEASE_JERK) for a confirmed RED within this much travel time of the
+# activation horizon. shortcut: synthetic-only value, no rlog statistic yet; derive it from approach rlogs before tuning.
+PRE_ARM_COAST_S = 2.0
 FIRM_STOP_JERK = 1.0  # a red reassessed after a rejected yellow is admitted and executed with at least this jerk and a 3 m/s^2 ceiling
 YELLOW_MARGIN_BASE = 1.0
 YELLOW_MARGIN_TIME = 0.15
@@ -163,6 +175,10 @@ class FinalPlanArbitrator:
     self._red_reassess_session_id = 0
     self._traffic_service_gap = False
     self._last_published_a_target: float | None = None
+    self._last_published_ns = 0
+    self._traffic_bound_ns = 0
+    self._terminal_since_ns = 0
+    self._terminal_last_ns = 0
     self.diagnostics = TrafficPlanDiagnostics()
 
   def _reset_lead_gate(self) -> None:
@@ -228,9 +244,10 @@ class FinalPlanArbitrator:
       or before[4] != bool(plan.shouldStop)
     )
 
-  def _finalize_diagnostics(self, before, plan) -> None:
+  def _finalize_diagnostics(self, before, plan, now_ns: int) -> None:
     published = float(plan.aTarget)
     self._last_published_a_target = published if math.isfinite(published) else None
+    self._last_published_ns = now_ns
     self.diagnostics.final_a_target = float(plan.aTarget)
     self.diagnostics.should_stop = bool(plan.shouldStop)
     if self.diagnostics.action == TrafficPlanAction.none:
@@ -329,7 +346,8 @@ class FinalPlanArbitrator:
   def _speed_jerk_scale(v_ego: float) -> float:
     return float(np.interp(v_ego * 3.6, [0.0, 30.0, 60.0, 90.0], [0.70, 0.85, 1.10, 1.25]))
 
-  def _traffic_stop_style(self, sm, *, remaining_distance: float, terminal: bool, firm: bool = False) -> _TrafficStopStyle:
+  def _traffic_stop_style(self, sm, *, remaining_distance: float, terminal: bool, firm: bool = False,
+                          terminal_blend: float = 1.0) -> _TrafficStopStyle:
     base = self._base_stop_style(sm)
 
     v_ego = max(0.0, float(sm["carState"].vEgo))
@@ -353,9 +371,9 @@ class FinalPlanArbitrator:
       comfort_brake = MAX_TRAFFIC_STOP_BRAKE
       jerk_limit = max(jerk_limit, FIRM_STOP_JERK)
     if terminal:
-      comfort_brake = MAX_TRAFFIC_STOP_BRAKE
-      jerk_limit = max(jerk_limit, 1.0)
-      decel_margin = max(decel_margin, 1.10)
+      comfort_brake += terminal_blend * (MAX_TRAFFIC_STOP_BRAKE - comfort_brake)
+      jerk_limit += terminal_blend * max(0.0, 1.0 - jerk_limit)
+      decel_margin += terminal_blend * max(0.0, 1.10 - decel_margin)
     return _TrafficStopStyle(comfort_brake, jerk_limit, decel_margin)
 
   def _traffic_activation_distance(self, sm, *, yellow_admission: bool = False) -> float:
@@ -412,13 +430,56 @@ class FinalPlanArbitrator:
     )
     return remaining_distance >= required_distance + uncertainty_margin
 
-  def _apply_stop_constraint(self, plan, sm, *, remaining_distance: float,
+  def _output_dt(self, now_ns: int) -> float | None:
+    """Seconds since the last published aTarget, or None when there is no continuous previous output."""
+    if self._last_published_a_target is None:
+      return None
+    gap_ns = now_ns - self._last_published_ns
+    if not 0 <= gap_ns <= PLANNER_TRAFFIC_STALE_NS:
+      return None
+    return float(np.clip(gap_ns / 1e9, OUTPUT_DT_MIN_S, OUTPUT_DT_MAX_S))
+
+  def _terminal_blend(self, terminal: bool, now_ns: int) -> float:
+    if not terminal:
+      self._terminal_since_ns = 0
+      return 0.0
+    if self._terminal_since_ns == 0 or not 0 <= now_ns - self._terminal_last_ns <= PLANNER_TRAFFIC_STALE_NS:
+      self._terminal_since_ns = now_ns
+    self._terminal_last_ns = now_ns
+    return float(np.clip((now_ns - self._terminal_since_ns) / TERMINAL_BLEND_NS, 0.0, 1.0))
+
+  def _limit_stop_jerk(self, traffic_a_target: float, sm, remaining_distance: float, now_ns: int) -> float:
+    dt = self._output_dt(now_ns)
+    v_ego = float(sm["carState"].vEgo)
+    if dt is None or v_ego <= 0.01:
+      return traffic_a_target
+    last = self._last_published_a_target
+    tighten_floor = last - STOP_TIGHTEN_JERK * dt
+    if traffic_a_target < tighten_floor:
+      # Use the less-braking of measured and commanded accel so the fit check can only bypass the limit more often.
+      needed = StopProfileGenerator.required_stop_distance(
+        v_ego=v_ego, a_ego=max(float(sm["carState"].aEgo), last),
+        actuator_delay=self._actuator_delay + TERMINAL_LOOKAHEAD_S,
+        max_brake=MAX_TRAFFIC_STOP_BRAKE, jerk_limit=STOP_TIGHTEN_JERK,
+      )
+      if needed <= remaining_distance:
+        traffic_a_target = tighten_floor
+    if self._traffic_bound_ns == self._last_published_ns:
+      # Traffic owned the last published output: release it no faster than a GO ramps.
+      traffic_a_target = min(traffic_a_target, last + STOP_RELEASE_JERK * dt)
+    return traffic_a_target
+
+  def _apply_stop_constraint(self, plan, sm, now_ns: int, *, remaining_distance: float,
                              hold: bool, terminal: bool, firm: bool = False) -> float:
     base_speeds = np.asarray(plan.speeds, dtype=float)
     base_accels = np.asarray(plan.accels, dtype=float)
     times = self._times(len(base_speeds))
     v_ego = float(sm["carState"].vEgo)
-    style = self._traffic_stop_style(sm, remaining_distance=remaining_distance, terminal=terminal, firm=firm)
+    style = self._traffic_stop_style(sm, remaining_distance=remaining_distance, terminal=terminal, firm=firm,
+                                     terminal_blend=self._terminal_blend(terminal, now_ns))
+    if self._profile.previous_accel is None and self._output_dt(now_ns) is not None:
+      # Continue from what was published instead of restarting from the noisy measured aEgo.
+      self._profile.previous_accel = min(float(plan.aTarget), self._last_published_a_target)
     stop_speeds, stop_accels, _ = self._profile.build_stop(
       v_ego=v_ego,
       a_ego=float(sm["carState"].aEgo),
@@ -432,6 +493,9 @@ class FinalPlanArbitrator:
     final_speeds = np.minimum(base_speeds, stop_speeds)
     final_accels = np.minimum(base_accels, stop_accels)
     traffic_a_target = self._stop_target_accel(stop_accels, times, terminal=terminal)
+    traffic_a_target = self._limit_stop_jerk(traffic_a_target, sm, remaining_distance, now_ns)
+    if traffic_a_target < float(plan.aTarget) - 1e-3:
+      self._traffic_bound_ns = now_ns
     final_a_target = min(float(plan.aTarget), traffic_a_target)
 
     plan.speeds = final_speeds.tolist()
@@ -459,7 +523,7 @@ class FinalPlanArbitrator:
       )
     )
     traffic_a_target = self._apply_stop_constraint(
-      plan, sm,
+      plan, sm, now_ns,
       remaining_distance=remaining_distance,
       hold=hold,
       terminal=hold or terminal_stop,
@@ -736,11 +800,11 @@ class FinalPlanArbitrator:
     self.diagnostics.traffic_a_target = start_a_target
     return True
 
-  def _apply_latched_hold(self, plan, sm) -> None:
+  def _apply_latched_hold(self, plan, sm, now_ns: int) -> None:
     v_ego = float(sm["carState"].vEgo)
     should_stop = self._hold_latched_should_stop or v_ego <= 0.3
     traffic_a_target = self._apply_stop_constraint(
-      plan, sm,
+      plan, sm, now_ns,
       remaining_distance=0.0,
       hold=should_stop,
       terminal=True,
@@ -769,10 +833,25 @@ class FinalPlanArbitrator:
     self.diagnostics.action = TrafficPlanAction.hold if holding else TrafficPlanAction.stop
     self.diagnostics.traffic_a_target = 0.0
 
-  def _apply_release(self, plan, sm) -> None:
+  def _apply_pre_arm_coast(self, plan, base_a_target: float, now_ns: int) -> None:
+    """Tighten-only: do not accelerate toward a confirmed RED that will own a STOP within PRE_ARM_COAST_S."""
+    dt = self._output_dt(now_ns)
+    reference = base_a_target if dt is None else self._last_published_a_target
+    # Lift throttle gently (STOP_RELEASE_JERK) and never brake: the cap stops at 0 m/s^2.
+    cap = max(0.0, reference - STOP_RELEASE_JERK * (dt or self._profile.planner_dt))
+    if float(plan.aTarget) <= cap:
+      return
+    plan.aTarget = cap
+    self.diagnostics.action = TrafficPlanAction.stop
+    self.diagnostics.applied = True
+    self.diagnostics.traffic_a_target = cap
+
+  def _apply_release(self, plan, sm, now_ns: int) -> None:
     if not self._was_stopping:
       self._profile.reset()
       return
+    if self._profile.previous_accel is None and self._output_dt(now_ns) is not None:
+      self._profile.previous_accel = self._last_published_a_target
     base_speeds = np.asarray(plan.speeds, dtype=float)
     base_accels = np.asarray(plan.accels, dtype=float)
     times = self._times(len(base_speeds))
@@ -880,12 +959,13 @@ class FinalPlanArbitrator:
         self._profile.reset()
       else:
         self._apply_invalid_motion_fallback(plan)
-      self._finalize_diagnostics(base_snapshot, plan)
+      self._finalize_diagnostics(base_snapshot, plan, now_ns)
       return
     trackable_stop = bool(
       traffic is not None and traffic.targetPresent and float(traffic.confidence) >= 0.9
       and int(traffic.phase) in STOP_CONTROL_PHASES
     )
+    pre_arm_coast = False
     if trackable_stop:
       session_id = int(traffic.stopSessionId)
       self._seen_stop_session_id = int(traffic.stopSessionId)
@@ -903,11 +983,14 @@ class FinalPlanArbitrator:
       if decision_pending:
         phase = TrafficControlPhase(int(traffic.phase))
         remaining_distance = float(traffic.distanceToStopPoint)
-        inside_horizon = bool(
-          phase == TrafficControlPhase.hold
-          or remaining_distance <= self._traffic_activation_distance(
-            sm, yellow_admission=phase in (TrafficControlPhase.yellowStop, TrafficControlPhase.flashingGreenStop),
-          )
+        activation_distance = None if phase == TrafficControlPhase.hold else self._traffic_activation_distance(
+          sm, yellow_admission=phase in (TrafficControlPhase.yellowStop, TrafficControlPhase.flashingGreenStop),
+        )
+        inside_horizon = bool(activation_distance is None or remaining_distance <= activation_distance)
+        pre_arm_coast = bool(
+          not inside_horizon and int(traffic.lightState) == 1 and traffic.stopControlAllowed
+          and phase in (TrafficControlPhase.approachRed, TrafficControlPhase.braking)
+          and remaining_distance <= activation_distance + PRE_ARM_COAST_S * max(0.0, float(sm["carState"].vEgo))
         )
         if inside_horizon:
           feasible = self._traffic_stop_feasible(sm, remaining_distance, phase,
@@ -967,13 +1050,15 @@ class FinalPlanArbitrator:
       self._profile.reset()
     elif (self._hold_latched and float(sm["carState"].vEgo) <= TERMINAL_MAX_SPEED
           and driver_allows_stop):
-      self._apply_latched_hold(plan, sm)
+      self._apply_latched_hold(plan, sm, now_ns)
     else:
       if self._active_start_session_id != 0:
         self._finish_start(self._active_start_session_id)
-      self._apply_release(plan, sm)
+      self._apply_release(plan, sm, now_ns)
+      if pre_arm_coast and driver_allows_stop and base_a_target > 0.0:
+        self._apply_pre_arm_coast(plan, base_a_target, now_ns)
 
-    self._finalize_diagnostics(base_snapshot, plan)
+    self._finalize_diagnostics(base_snapshot, plan, now_ns)
 
   def annotate_plan_sp(self, plan_sp) -> None:
     diagnostics = self.diagnostics

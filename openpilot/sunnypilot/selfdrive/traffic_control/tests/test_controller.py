@@ -1367,3 +1367,72 @@ def test_gas_with_turn_signal_on_green_does_not_dismiss_later_red():
     t += 0.5
     d -= 4.0
   assert decision.apply_constraint
+
+
+def test_route3c2_farther_jump_inside_the_approach_gate_keeps_the_session_and_fuses_with_slew():
+  # 0000003c--c7671c043b/2: the red-light point jumped 51 -> 61 m (+10 m/+20 %) mid-brake and rebuilt five
+  # sessions. Inside max(15 m, 30 %) it is the same approach: same session, confirmed farther point fused slowly.
+  c = controller()
+  establish_red(c, distance=56.0, speed=5.0)
+  session_id = c.stop_session_id
+  before = update(c, 1.8, observation(54.0, 1, 1.8), v_ego=5.0).remaining_distance
+
+  glitch = update(c, 2.0, observation(61.0, 1, 2.0), v_ego=5.0)
+  second = update(c, 2.5, observation(58.5, 1, 2.5), v_ego=5.0)
+  assert glitch.stop_session_id == second.stop_session_id == session_id
+  # Unconfirmed farther evidence never relaxes the owned point.
+  assert second.remaining_distance <= before
+
+  confirmed = update(c, 3.0, observation(56.0, 1, 3.0), v_ego=5.0)
+  assert confirmed.stop_session_id == session_id
+  assert c.transition_reason == "candidate_replaced"
+  assert second.remaining_distance - 2.5 < confirmed.remaining_distance < confirmed.can_remaining - 1.0
+
+  previous = confirmed.remaining_distance
+  for now_s in (3.5, 4.0, 4.5, 5.0):
+    decision = update(c, now_s, observation(56.0 - 5.0 * (now_s - 3.0), 1, now_s), v_ego=5.0)
+    assert decision.stop_session_id == session_id
+    assert decision.remaining_distance <= previous + 2.0
+    previous = decision.remaining_distance
+  assert abs(decision.remaining_distance - decision.can_remaining) < 1.5
+
+
+def test_nearer_jump_inside_the_approach_gate_keeps_the_session_and_tightens_at_once():
+  c = controller()
+  establish_red(c, distance=70.0, speed=10.0)
+  session_id = c.stop_session_id
+
+  first = update(c, 2.0, observation(48.0, 1, 2.0), v_ego=10.0)
+  assert math.isclose(first.remaining_distance, 55.0, abs_tol=0.1)  # one nearer frame is not yet trusted
+  confirmed = update(c, 2.5, observation(43.0, 1, 2.5), v_ego=10.0)
+
+  assert confirmed.stop_session_id == session_id
+  assert confirmed.phase in c.ACTIVE_PHASES
+  assert math.isclose(confirmed.remaining_distance, 38.0, abs_tol=0.1)
+
+
+def test_jump_after_passing_the_owned_stop_point_starts_a_new_session():
+  c = controller()
+  establish_red(c, distance=70.0, speed=10.0)
+  session_id = c.stop_session_id
+  c.stop_station = c.ego_station - 4.0  # ego is already 4 m beyond the owned point
+
+  update(c, 2.0, observation(48.0, 1, 2.0), v_ego=10.0)
+  confirmed = update(c, 2.5, observation(43.0, 1, 2.5), v_ego=10.0)
+
+  assert confirmed.stop_session_id == session_id + 1
+
+
+def test_same_approach_red_replacing_a_flashing_green_stop_ends_the_flash_latch():
+  c = controller()
+  establish_red(c, distance=70.0, speed=10.0)
+  session_id = c.stop_session_id
+  c.phase, c.flash_latched = TrafficControlPhase.flashingGreenStop, True
+
+  update(c, 2.0, observation(48.0, 1, 2.0), v_ego=10.0)
+  confirmed = update(c, 2.5, observation(43.0, 1, 2.5), v_ego=10.0)
+  after = update(c, 3.0, observation(38.0, 1, 3.0), v_ego=10.0)
+
+  assert confirmed.stop_session_id == after.stop_session_id == session_id
+  assert not c.flash_latched
+  assert after.phase in (TrafficControlPhase.approachRed, TrafficControlPhase.braking)

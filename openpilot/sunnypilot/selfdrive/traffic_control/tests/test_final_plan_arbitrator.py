@@ -15,13 +15,14 @@ from openpilot.sunnypilot.selfdrive.traffic_control.final_plan_arbitrator import
   START_MAX_ACCEL,
   START_MAX_DURATION_NS,
   START_NEAR_LEAD_DISTANCE,
+  STOP_RELEASE_JERK,
+  STOP_TIGHTEN_JERK,
   START_MAX_SPEED,
   TrafficPlanAction,
   TrafficStartBlockReason,
   create_final_plan_arbitrator,
 )
 from openpilot.sunnypilot.selfdrive.traffic_control.radar_state import TrafficRadarSource
-from openpilot.sunnypilot.selfdrive.traffic_control.stop_profile import StopProfileGenerator
 from openpilot.sunnypilot.selfdrive.traffic_control.tests.test_radar_state import red_light_sm
 
 
@@ -927,7 +928,10 @@ def test_aggressive_flashing_green_uses_the_earlier_comfort_activation_horizon()
   red_plan = base_plan(a_target=0.4)
   original = plan_output(red_plan)
   red_arbitrator.apply(red_plan, flash, NOW_NS)
-  assert plan_output(red_plan) == original
+  # Not armed and no braking; just outside the horizon the pre-arm coast only lifts throttle at 1 m/s^3.
+  assert red_arbitrator._armed_stop_session_id == 0
+  assert plan_output(red_plan)[:3] == original[:3]
+  assert red_plan.aTarget == pytest.approx(0.4 - STOP_RELEASE_JERK * 0.05)
 
 
 def test_early_flashing_green_with_clear_comfort_margin_stops_before_yellow():
@@ -944,17 +948,19 @@ def test_early_flashing_green_with_clear_comfort_margin_stops_before_yellow():
 
 
 def test_decided_stop_sessions_do_not_recompute_stop_ownership_envelopes(monkeypatch):
+  # Count the ownership envelopes themselves: the executor's output jerk limiter also uses
+  # required_stop_distance, but it is not an ownership decision.
   calls = 0
-  original_required_distance = StopProfileGenerator.required_stop_distance
 
-  def counted_required_distance(**kwargs):
-    nonlocal calls
-    calls += 1
-    return original_required_distance(**kwargs)
+  def counted(original):
+    def wrapper(*args, **kwargs):
+      nonlocal calls
+      calls += 1
+      return original(*args, **kwargs)
+    return wrapper
 
-  monkeypatch.setattr(
-    StopProfileGenerator, "required_stop_distance", staticmethod(counted_required_distance),
-  )
+  for name in ("_traffic_activation_distance", "_traffic_stop_feasible"):
+    monkeypatch.setattr(FinalPlanArbitrator, name, counted(getattr(FinalPlanArbitrator, name)))
 
   armed = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.2))
   red = fake_sm(
@@ -2571,3 +2577,190 @@ def test_plan_sp_schema_records_base_final_and_start_diagnostics():
   assert diagnostics.finalATarget == pytest.approx(plan.aTarget)
   assert not diagnostics.terminalCatchActive
   assert message.longitudinalPlanSP.aTarget == pytest.approx(plan.aTarget)
+
+
+def _published(arbitrator, a_target, now_ns, *, traffic_bound=True):
+  arbitrator._last_published_a_target = a_target
+  arbitrator._last_published_ns = now_ns
+  arbitrator._traffic_bound_ns = now_ns if traffic_bound else 0
+
+
+def test_stop_output_jerk_limiter_bounds_tightening_unless_the_stop_no_longer_fits():
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.15))
+  sm = fake_sm(v_ego=10.0)
+  _published(arbitrator, -1.5, NOW_NS)
+  later = NOW_NS + 50_000_000
+
+  assert arbitrator._limit_stop_jerk(-3.0, sm, 60.0, later) == pytest.approx(-1.5 - STOP_TIGHTEN_JERK * 0.05)
+  # A 2.5 m/s^3 stop from -1.5 m/s^2 at 10 m/s needs about 23 m: nearer than that, tighten at once.
+  assert arbitrator._limit_stop_jerk(-3.0, sm, 15.0, later) == pytest.approx(-3.0)
+  # The fit check uses the less-braking of measured and commanded accel.
+  sm["carState"].aEgo = 1.0
+  assert arbitrator._limit_stop_jerk(-3.0, sm, 30.0, later) == pytest.approx(-3.0)
+
+
+def test_stop_output_jerk_limiter_releases_slowly_only_while_traffic_owned_motion():
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.15))
+  sm = fake_sm(v_ego=10.0)
+  _published(arbitrator, -1.5, NOW_NS)
+  assert arbitrator._limit_stop_jerk(-0.2, sm, 60.0, NOW_NS + 50_000_000) == pytest.approx(
+    -1.5 + STOP_RELEASE_JERK * 0.05)
+  # dt is bounded to [0.02, 0.2] s; a gap beyond the planner staleness bound is not continuous.
+  assert arbitrator._limit_stop_jerk(-0.2, sm, 60.0, NOW_NS + 300_000_000) == pytest.approx(-1.3)
+  assert arbitrator._limit_stop_jerk(-0.2, sm, 60.0, NOW_NS + 400_000_000) == pytest.approx(-0.2)
+  assert arbitrator._limit_stop_jerk(-0.2, sm, 60.0, NOW_NS) == pytest.approx(-1.5 + STOP_RELEASE_JERK * 0.02)
+
+  _published(arbitrator, -1.5, NOW_NS, traffic_bound=False)
+  assert arbitrator._limit_stop_jerk(-0.2, sm, 60.0, NOW_NS + 50_000_000) == pytest.approx(-0.2)
+  sm["carState"].vEgo = 0.0
+  _published(arbitrator, -1.5, NOW_NS)
+  assert arbitrator._limit_stop_jerk(0.0, sm, 0.0, NOW_NS + 50_000_000) == 0.0
+
+
+def test_stop_entry_from_cruise_tightens_at_the_output_jerk_limit():
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.15))
+  cruise = base_plan(a_target=0.4)
+  arbitrator.apply(cruise, fake_sm(v_ego=10.0), NOW_NS)
+  red = fake_sm(
+    phase=TrafficControlPhase.braking, light_state=1, target=True,
+    allowed=True, event_id=301, session_id=301, distance=50.0, v_ego=10.0,
+  )
+  last = cruise.aTarget
+  for cycle in range(1, 21):
+    now_ns = NOW_NS + cycle * 50_000_000
+    red["trafficRadarState"].publishMonoTime = now_ns
+    red["trafficRadarState"].distanceToStopPoint = 50.0 - 0.5 * cycle
+    plan = base_plan(a_target=0.4)
+    arbitrator.apply(plan, red, now_ns)
+    assert arbitrator.diagnostics.action == TrafficPlanAction.stop
+    assert plan.aTarget >= last - STOP_TIGHTEN_JERK * 0.05 - 1e-6
+    last = plan.aTarget
+  assert last < 0.0
+
+
+def test_stop_profile_restart_continues_from_the_published_output_not_noisy_a_ego():
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.15))
+  red = fake_sm(
+    phase=TrafficControlPhase.braking, light_state=1, target=True,
+    allowed=True, event_id=302, session_id=302, distance=40.0, v_ego=10.0,
+  )
+  arbitrator.apply(base_plan(a_target=-1.0), red, NOW_NS)
+  assert arbitrator.diagnostics.final_a_target <= -1.0
+
+  arbitrator._profile.reset()
+  red["carState"].aEgo = 0.8
+  red["trafficRadarState"].publishMonoTime = NOW_NS + 50_000_000
+  arbitrator.apply(base_plan(a_target=-1.0), red, NOW_NS + 50_000_000)
+  assert arbitrator._profile.previous_accel <= -0.9
+
+
+def test_release_after_a_profile_restart_ramps_from_the_published_braking():
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.15))
+  arbitrator._was_stopping = True
+  _published(arbitrator, -1.0, NOW_NS)
+  plan = base_plan(a_target=0.4)
+  arbitrator._apply_release(plan, fake_sm(v_ego=5.0), NOW_NS + 50_000_000)
+  assert plan.aTarget == pytest.approx(-1.0 + START_JERK_LIMIT * (0.15 + 0.05))
+
+
+def test_terminal_style_blends_in_over_half_a_second():
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.15))
+  sm = fake_sm(v_ego=1.4)
+  plain = arbitrator._traffic_stop_style(sm, remaining_distance=2.0, terminal=False)
+  start = arbitrator._traffic_stop_style(sm, remaining_distance=2.0, terminal=True, terminal_blend=0.0)
+  full = arbitrator._traffic_stop_style(sm, remaining_distance=2.0, terminal=True, terminal_blend=1.0)
+  assert start == plain
+  assert full.comfort_brake == MAX_TRAFFIC_STOP_BRAKE
+  assert full.jerk_limit >= 1.0 and full.decel_margin >= 1.10
+
+  blends = [arbitrator._terminal_blend(True, NOW_NS + offset_ms * 1_000_000) for offset_ms in (0, 50, 250, 500, 600)]
+  assert blends == pytest.approx([0.0, 0.1, 0.5, 1.0, 1.0])
+  assert arbitrator._terminal_blend(False, NOW_NS + 650_000_000) == 0.0
+  assert arbitrator._terminal_blend(True, NOW_NS + 700_000_000) == 0.0
+  # A gap longer than the planner staleness bound restarts the blend.
+  assert arbitrator._terminal_blend(True, NOW_NS + 750_000_000) == pytest.approx(0.1)
+  assert arbitrator._terminal_blend(True, NOW_NS + 1_200_000_000) == 0.0
+
+
+def _pre_arm_red(*, coast_s, v_ego=10.0, light_state=1, phase=TrafficControlPhase.braking):
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.15))
+  sm = fake_sm(
+    phase=phase, light_state=light_state, target=True,
+    allowed=True, event_id=303, session_id=303, v_ego=v_ego,
+  )
+  sm["trafficRadarState"].distanceToStopPoint = arbitrator._traffic_activation_distance(sm) + coast_s * v_ego
+  return arbitrator, sm
+
+
+def test_pre_arm_coast_lifts_throttle_toward_a_confirmed_red_without_braking():
+  arbitrator, red = _pre_arm_red(coast_s=1.0)
+  expected = 0.4
+  for cycle in range(12):
+    now_ns = NOW_NS + cycle * 50_000_000
+    red["trafficRadarState"].publishMonoTime = now_ns
+    plan = base_plan(a_target=0.4)
+    original = plan_output(plan)
+    arbitrator.apply(plan, red, now_ns)
+    expected = max(0.0, expected - STOP_RELEASE_JERK * 0.05)
+    assert plan.aTarget == pytest.approx(expected)
+    assert plan_output(plan)[:3] == original[:3]
+    assert arbitrator._armed_stop_session_id == 0
+    assert arbitrator.diagnostics.applied
+  assert plan.aTarget == 0.0
+
+
+@pytest.mark.parametrize("case", ["far", "yellow", "base_not_accelerating", "not_allowed", "gas"])
+def test_pre_arm_coast_is_transparent_outside_its_conditions(case):
+  arbitrator, sm = _pre_arm_red(
+    coast_s=3.0 if case == "far" else 1.0,
+    light_state=3 if case == "yellow" else 1,
+    phase=TrafficControlPhase.yellowStop if case == "yellow" else TrafficControlPhase.braking,
+  )
+  if case == "not_allowed":
+    sm["trafficRadarState"].stopControlAllowed = False
+  if case == "gas":
+    sm["carState"].gasPressed = True
+  plan = base_plan(a_target=0.0 if case == "base_not_accelerating" else 0.4)
+  original = plan_output(plan)
+  arbitrator.apply(plan, sm, NOW_NS)
+  assert plan_output(plan) == original
+  assert arbitrator.diagnostics.action == TrafficPlanAction.none
+
+
+def test_route3c2_point_jump_keeps_one_session_and_bounded_jerk_through_the_chain():
+  # 0000003c--c7671c043b/2: 0x25D moved the red-light point 51 -> 61 m (+10 m/+20 %) mid-brake and the chain rebuilt
+  # five sessions. TrafficRadarSource -> FinalPlanArbitrator, 2 Hz CAN, 20 Hz planner, Model Y actuator delay 0.15 s.
+  # Before this change the same synthetic approach opened 2 sessions with -8.9 / +4.0 m/s^3 output jerk.
+  source = TrafficRadarSource(TrafficControlConfig(mode=TrafficControlMode.stopGo))
+  radar_sm = red_light_sm()
+  car = radar_sm["carState"]
+  car.vEgo, car.vCruise = 10.0, 50.0
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.15))
+  plan_sm = fake_sm(v_ego=10.0)
+  plan_sm.values["carState"] = car
+  raw = radar_sm["carStateSP"].teslaTrafficControl
+  light, ego, jumped = 95.0, 0.0, False
+  sessions, last = set(), None
+  for cycle in range(400):
+    now_ns = NOW_NS + cycle * 50_000_000
+    if cycle % 10 == 0:
+      if not jumped and light - ego <= 51.0:
+        light, jumped = light + 10.0, True
+      raw.frameMonoTime, raw.distance = now_ns, max(0.0, light - ego)
+    target = source.update(radar_sm, now_ns).trafficRadarState
+    plan_sm.values["trafficRadarState"] = target
+    plan = base_plan(a_target=0.3)
+    arbitrator.apply(plan, plan_sm, now_ns)
+    sessions.add(int(target.stopSessionId))
+    if last is not None and car.vEgo > 0.01:
+      assert -STOP_TIGHTEN_JERK * 0.05 - 1e-6 <= plan.aTarget - last <= STOP_RELEASE_JERK * 0.05 + 1e-6
+    last = plan.aTarget
+    car.aEgo = plan.aTarget
+    car.vEgo = max(0.0, car.vEgo + plan.aTarget * 0.05)
+    ego += car.vEgo * 0.05
+
+  assert jumped
+  assert sessions - {0} == {1}
+  # LongControl's stopping state owns the last creep once shouldStop is set; the sim does not model it.
+  assert plan.shouldStop and car.vEgo < 0.3
+  assert abs(ego - (light - 5.0)) < 1.0

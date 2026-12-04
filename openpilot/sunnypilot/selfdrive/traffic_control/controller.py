@@ -61,6 +61,14 @@ class TrafficControlConfig:
   flash_min_half_cycle_s: float = 0.15
   far_candidate_confirm_s: float = 0.5
   farther_replacement_confirm_s: float = 1.0
+  # A confirmed RED/YELLOW jump within max(15 m, 30 % of d) of the tracked point is the same approach: keep the stop
+  # session and fuse the new geometry. 56 segments (29 archived + 0000003b--ee18795a08, 0000003c--c7671c043b):
+  # 0x25D red-light |innovation| p99 3.68 m, max 22.02 m, |innovation|/d p99 10.6 %, max 58.3 % (n=4,158 pairs
+  # <= 0.75 s); this gate covers 99.9 % (4,154/4,158). 3c/2 51 -> 61 m (+10 m/+20 %) rebuilt 5 sessions mid-brake.
+  same_approach_gate_min: float = 15.0
+  same_approach_gate_ratio: float = 0.30
+  # A jump seen this far past the owned stop point belongs to the next control point, not this approach.
+  same_approach_passed_margin: float = 3.0
   flashing_green_stop: bool = True
   # Gas with a turn signal this close to the light dismisses that light (turns).
   driver_pass_max_distance: float = 60.0
@@ -795,8 +803,9 @@ class TeslaTrafficControlController:
       # A single discontinuous tuple cannot replace or release the current
       # lane event. A nearer track confirms in two motion-consistent frames;
       # a farther track needs three frames spanning one second because it
-      # relaxes braking. Start a fresh session so geometry and feasibility are
-      # both recomputed. HOLD and flashing STOP stay latched and can only be
+      # relaxes braking. Within the same-approach gate the session is kept and the
+      # geometry fused; beyond it a fresh session recomputes geometry and
+      # feasibility. HOLD and flashing STOP stay latched and can only be
       # released by their existing GREEN/driver rules.
       replaceable_phase = self.phase in (
         TrafficControlPhase.approachRed,
@@ -825,10 +834,28 @@ class TeslaTrafficControlController:
           self.green_count = 0
         self.last_real_color = observation.light_state
         return self._decision()
+      # _same_track left this frame's raw-distance innovation against the tracked point.
+      innovation = self.last_distance_innovation
+      expected = observation.distance - innovation
+      # After a long raw dropout ego travel was clipped, so the innovation is not geometry: re-establish fresh.
+      same_approach = bool(
+        not self.stop_reconfirm_required
+        and self.stop_station is not None
+        and self.stop_station - self.ego_station > -self.config.same_approach_passed_margin
+        and abs(innovation) <= max(self.config.same_approach_gate_min,
+                                   self.config.same_approach_gate_ratio * max(observation.distance, expected))
+      )
+      if same_approach:
+        # A confirmed RED/YELLOW ends a flashing-green interpretation, as a new session did.
+        self.flash_latched = False
+        self._clear_flash_candidate()
+      if same_approach and innovation < 0.0:
+        # A confirmed nearer point tightens at once; a farther one relaxes through the gain and slew limit.
+        self.stop_station = None
       self.last_raw_distance = observation.distance
       replacement_phase = (TrafficControlPhase.yellowStop if observation.light_state == 3
                            else TrafficControlPhase.approachRed)
-      self._start_stop(observation, v_ego, replacement_phase, "candidate_replaced")
+      self._start_stop(observation, v_ego, replacement_phase, "candidate_replaced", preserve_session=same_approach)
       self.event_continuous = True
       self.last_distance_ego_station = self.ego_station
       self.stop_reconfirm_required = False

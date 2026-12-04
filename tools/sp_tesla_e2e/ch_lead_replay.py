@@ -39,6 +39,7 @@ from openpilot.tools.lib.logreader import LogReader
 
 MODULE = "openpilot/sunnypilot/selfdrive/controls/lib/tesla_ch_lead.py"
 DEFAULT_BASELINE_REF = "11b26c0e0"  # TeslaChLead before hold_jump: every new frame adopted, a radar sighting releases a held lead
+SELF_TEST_CURRENT_REF = "dfea73ee2"  # the TeslaChLead (hold_jump) the --self-test expectations were written for
 SERVICES = ("carState", "carStateSP", "radarState", "modelV2", "carControl")
 VERSIONS = ("baseline", "current")
 DIFF_D_REL_M = 1.0
@@ -421,7 +422,8 @@ def self_test() -> int:
     return x is not None and abs(x - want) <= tol
 
   baseline, baseline_info = load_baseline(DEFAULT_BASELINE_REF)  # the expectations below are this change's: 11b26c0e0 vs hold_jump
-  modules = {"baseline": baseline, "current": current_module}
+  current, _ = load_baseline(SELF_TEST_CURRENT_REF)  # pinned too: later TeslaChLead changes must not break the replay's own test
+  modules = {"baseline": baseline, "current": current}
   with tempfile.TemporaryDirectory(prefix="ch_lead_replay_") as tmp:
     rlog = Path(tmp) / "synthetic--0" / "rlog"
     rlog.parent.mkdir()

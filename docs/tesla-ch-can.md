@@ -269,27 +269,36 @@ CH GPS: 等待报文
 跟车、停车、加加速度和释放都由 MPC 按驾驶风格完成。不替代大模型和雷达前车识别，也不替代原车 AEB。参数每约 1 s 刷新，
 需 `TeslaChLongSafety` 与 `TeslaChCan` 同时开启。
 
-- 接入点：`LongitudinalPlannerSP.effective_radar_state()` 每周期在任何后端之前算一次。CH 前车未激活，或雷达 `leadOne` 存在且
+- 接入点：`LongitudinalPlannerSP.effective_radar_state()`（钩子，实体在 `TeslaChLead.effective_radar_state()`）每周期在任何后端之前算一次。CH 前车未激活，或雷达 `leadOne` 存在且
   `dRel ≤ CH dRel + 12 m` 时原样返回 `sm['radarState']`；否则返回一份副本：`leadOne` 换成 CH 前车（`modelProb 0`，走 MPC 的纯雷达
   路径，不与 `modelV2.leadsV3` 融合，也不触发 FCW，FCW 需要 `modelProb > 0.9`），原 `leadOne` 比原 `leadTwo` 近（或 `leadTwo` 不存在）时
   移到 `leadTwo`。Official（两处 `mpc.update`、`hasLead`）、legacy/Experimental 与 TN-NoDEC（`mpc.update`、`hasLead`、`accel_controller`）都读它。
-- 距离与速度：前车速度在该帧第一次出现时固定（`vEgo + vxRel`，< 0.5 m/s 视为静止 0）；`dRel` 从帧时刻按自车速度推算到当前。
+- 距离与速度：前车速度在该帧第一次出现时固定（帧时刻的 `vEgo`（最近 3 s 自车速度记录）`+ vxRel`，< 0.5 m/s 视为静止 0）；`dRel` 从帧时刻按自车速度推算到当前。
+- 视觉确认（D2）与权限上限（D1）：保持中雷达/视觉 `leadOne` 与 CH `dRel` 相差 `≤ max(12 m, 20%·dRel)` 连续 2 个周期即视为视觉确认，直到释放。
+  未确认时交给 MPC 的距离不小于 `authority_distance()`：在这个距离上，恒定 `-A_CH(v)` 刹停（8.3/13.9/25/33.3 m/s 对应 1.0/1.2/1.5/1.8 m/s²）
+  在 MPC 预测各节点上与 MPC 自己的目标车距平均误差为零（按规划器 MPC 的实时调参、驾驶风格、TN-NoDEC 高速舒适减速度计算），
+  因此三种规划器的减速度都不超过 `A_CH(v) + 0.25 m/s²`；确认后直接用真实 `dRel`，恢复 MPC 全部制动权限。决策和回放始终用真实 `dRel`。
 - 输入与时间戳：`carStateSP.teslaLaneGate` 的 `chEnabled`、`carLogMux4Fresh`、`carLogMux4MonoTime`（`CLOCK_BOOTTIME`）、`leadTargetDx`、
   `leadTargetVxRel(Valid)`、`autoOvertakeState`；以 `sm.logMonoTime['carState']` 计算帧龄（进入 ≤ 1.2 s、保持 ≤ 2.2 s），实车与回放一致。
-- 进入：`vEgo ≥ 3 m/s`、接近速度 `≥ 0.5 m/s`、`max(20 m, 1.2 s·vEgo) ≤ Dx_now ≤ min(200 m, max(100 m, 7 s·vEgo))`（进入窗口随车速放大：
+- 进入：`vEgo ≥ 3 m/s`、接近速度 `≥ 0.5 m/s`、`max(45 m, 1.2 s·vEgo) ≤ Dx_now ≤ min(200 m, max(100 m, 7 s·vEgo))`（进入窗口随车速放大：
   90 km/h 175 m、100 km/h 194 m、120 km/h 200 m，任何 1 Hz 帧相位都能提前两帧确认）、前车速度比设定速度低 1 m/s 以上、危险判定（`ttc ≤ 7 s` 或
   `Dx_now ≤ max(18 m, 1.8 s·vEgo)`）且 `ttc ≥ 3 s`（80 km/h 在 40 m、TTC 1.8 s 不进入，避免 -3.5 m/s² 急刹）。距离和 TTC 都按帧龄补偿到当前：
   `Dx_now = max(0, Dx − 接近速度·帧龄)`、`ttc = Dx_now / max(接近速度, 0.5 m/s)`，旧帧不能凭过期距离通过近距下限。还需两帧不同 `0x5D9 mux 4`（间隔 `0.2–2.0 s` 且第 2 帧距离与帧间相对速度积分一致，容差 `max(8 m, 6·dt m)`）确认、
-  `radarState` 有效且未看到这辆车（雷达 `leadOne.dRel ≤ Dx_now + 12 m` 即视为看到）、模型规划没有从侧面绕开它（同样按 `Dx_now`）。无单帧快通道：近距突现或邻车道轻微压线瞬态交给视觉大模型和原车 AEB，不触发 `0x5D9` 急刹。
+  `radarState` 有效且未看到这辆车（雷达 `leadOne.dRel ≤ Dx_now + 12 m` 即视为看到）、视觉没有否定它（D3：雷达 `leadOne.dRel > Dx_now + max(12 m, 20%·Dx_now)`
+  说明车道在 CH 距离处是空的）、目标不是对向来车（D5：帧时刻 `vEgo + vxRel < -3.5 m/s` 的帧既不进入也不更新前车）、
+  模型规划没有从侧面绕开它（同样按 `Dx_now`）。无单帧快通道：近距突现或邻车道轻微压线瞬态交给视觉大模型和原车 AEB，不触发 `0x5D9` 急刹。
+  45 m（`D_VS`）、3.5 m/s（`V_ONC`）与一致性容差的实车统计见 `tesla_ch_lead.py` 注释（56 段 rlog，含 12 月 4 日 `0000003b--ee18795a08`、`0000003c--c7671c043b`）。
 - 让行：油门、override、退出、转向灯、变道、自动超车、`|curvature| > 0.005`、帧过期、目标消失、
   目标远离（`vxRel > 0.5 m/s` 且低于 3 m/s 或在危险车距外；在车距内继续跟随，由 MPC 拉开距离，避免锯齿）、`Dx > max(进入窗口上限, 1.2·进入距离)`。
 - 保持中的新帧：与已保持目标运动学不一致（容差同进入确认）的新 `0x5D9` 帧按丢帧处理，CH 前车继续按已保持帧推算；距已保持帧
-  超过 2.2 s 仍不一致则释放（`jump`），真实新目标须重新满足全部进入条件（近距切入交给雷达/视觉）。雷达/视觉看到车只阻止进入：
-  保持中 `effective_radar_state()` 每周期把更近的雷达前车交给 MPC，雷达闪现不会让 CH 前车丢失。
-- 例外：跟停在静止 CH 前车后（已静止或低于 3 m/s）时，0x5D9 丢失、不一致帧（原地采用，释放会让车起步）、转向灯、弯道、变道和超车状态都不释放，只有驾驶员或目标本身结束；
-  从这种停车中踩油门离开后 10 s 内不再进入。此时交通灯绿灯起步被 `FinalPlanArbitrator.start_veto`（= `TeslaChLead.start_veto`）否决。
+  超过 2.2 s 仍不一致则释放（`jump`），连续两帧都比推算位置更远则立即释放（`jump_far`，D6），真实新目标须重新满足全部进入条件（近距切入交给雷达/视觉）。
+  保持中 `effective_radar_state()` 每周期把更近的雷达前车交给 MPC，雷达闪现不会让已确认的 CH 前车丢失。
+- 未确认的 CH 前车（D3/D4）：`dRel < 45 m` 时释放（`unconfirmed_close`，近距交给视觉），雷达/视觉 `leadOne` 超出上述容差时释放（`vision_contradicts`）。
+- 例外：跟停在已视觉确认的静止 CH 前车后（已静止或低于 3 m/s）时，0x5D9 丢失、不一致帧（原地采用，释放会让车起步）、转向灯、弯道、变道和超车状态都不释放，只有驾驶员或目标本身结束；
+  从这种停车中踩油门离开后 10 s 内不再进入。此时交通灯绿灯起步被 `FinalPlanArbitrator.start_veto`（= `TeslaChLead.start_veto`）否决。未确认的 CH 前车既不跟停也不否决起步（D4）。
 - 已知限制：DEC 模式选择和 E2E 前车提示仍读真实 `radarState`；停车距离按 MPC 的正常停车距离，不再有额外 8 m 余量；`0x5D9` 只有 1 Hz，
-  帧间前车急刹会让推算距离偏乐观约 `0.5·a` m，高速对静止目标只能起降速兜底作用（120 km/h 最早约 4–5 s TTC 确认，MPC 最大 -3.5 m/s² 不一定能停住）；
+  帧间前车急刹会让推算距离偏乐观约 `0.5·a` m，高速对静止目标只能起降速兜底作用（120 km/h 最早约 4–5 s TTC 确认，MPC 最大 -3.5 m/s² 不一定能停住；
+  视觉确认前只有 `A_CH(v)` 的预减速，视觉晚看到时停车更依赖视觉本身）；
   跟停后 `0x5D9` 丢失时即使视觉已看到前车也保持 CH 停车，直到驾驶员踩油门（停住为安全侧）；前车变道后露出的更远静止车
   最多晚约 2 s 接管（先按旧目标推算，再走进入条件）。
 

@@ -29,7 +29,7 @@ class LongitudinalPlannerSP:
     self.scc = SmartCruiseControl()
     self.tesla_resolver = SpeedLimitResolver("Tesla") if CP.brand == "tesla" else None
     self.sla = SpeedLimitAssist(CP, CP_SP)
-    self.tesla_ch_lead = TeslaChLead() if CP.brand == "tesla" else None
+    self.tesla_ch_lead = TeslaChLead(mpc=mpc) if CP.brand == "tesla" else None
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
     self.source = LongitudinalPlanSource.cruise
     self.e2e_alerts_helper = E2EAlertsHelper()

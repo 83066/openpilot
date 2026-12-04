@@ -1,6 +1,6 @@
 """Field-incident replays for the Tesla CH lane-change / turn-signal stack. They lock CURRENT behavior as a refactor safety net.
 
-Each scenario drives the production path: wired bus 1 0x600-0x608 frames and/or BLE bleTurnIntent messages (ch_can_bled.ble_message ->
+Each scenario drives the production path: wired bus 1 0x560-0x568 frames and/or BLE bleTurnIntent messages (ch_can_bled.ble_message ->
 card_adapter.ble_can_list) -> TeslaCardAdapter.observe_can -> control_sends -> publish_state into a carStateSP message, then
 update_desire_helper / DesireHelper where the incident is about a lane change or a turn desire. Frames carry valid Tesla checksums and
 0x399 counters like ch_can_e2e.py. No vehicle or radio I/O.
@@ -71,7 +71,7 @@ class Rig:
     self.sends, self.state = [], None
 
   def tick(self, ms=50, wired=(), ble=(), raw=(), ble_invalid=False, stalk=True):
-    """wired / ble: CH frames (builders of test_ch_can; sent on bus 1 under 0x600-0x608 / as bleTurnIntent). raw: (address, data, bus)."""
+    """wired / ble: CH frames (builders of test_ch_can; sent on bus 1 under 0x560-0x568 / as bleTurnIntent). raw: (address, data, bus)."""
     self.t += ms * MS
     for service in self.live:
       self.sm.logMonoTime[service] = self.t

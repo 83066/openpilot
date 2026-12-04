@@ -4,7 +4,7 @@ safety. Vehicle bus frames ride the can socket as pandad sends them. No vehicle 
 Also covers the 0.6 s 0x24A confirmation, explicit-block-only 0x247 / 0x399 gating of the 0x249 pulse, 0x399 checksum and
 rolling-counter rejection, the 0x247 side-obstacle codes, the read-only 0x24A / 0x5D9 / 0x389 diagnostics and auto-overtake (0x239 lanes +
 a slow 0x5D9 lead held 3 s with a fresh modelV2 and a native bus 2 0x39B blind-spot clear -> one left 0x249 pulse that Panda accepts),
-the wired link (the same CH frames on Panda bus 1 under 0x600-0x608, riding the can socket) outranking a stale BLE 0x399
+the wired link (the same CH frames on Panda bus 1 under 0x560-0x568, riding the can socket) outranking a stale BLE 0x399
 and a BLE BOOT, and that every 0x249 card sends survives pandad's sendcan age check (nanos_since_boot() - logMonoTime < 1 s) over msgq.
 Runs twice: once with CLOCK_BOOTTIME == CLOCK_MONOTONIC and once with the can clock 10 s ahead, as pandad's CLOCK_BOOTTIME
 is after a suspend.
@@ -279,14 +279,14 @@ def run(suspend_ns: int):
       time.sleep(.05)
     assert all(t < PULSE_NS / 1e9 + 0.06 and send.dat[2] & 15 == 6 for t, send in later), later  # bounded pulse, then cooldown
 
-    # Wired link: all 9 CH frames on Panda bus 1 under 0x600-0x608 ride the can socket and decode as their original IDs.
+    # Wired link: all 9 CH frames on Panda bus 1 under 0x560-0x568 ride the can socket and decode as their original IDs.
     rejected = gate().teslaLaneGate.rejectedFrames
     # highway_road: an ordinary road would let auto-overtake suppress (disarm) stock 0x24A intent.
     can(*(wired(f) for f in (highway_road, (0x239, bytes.fromhex("52225b7e7b7dfab0"), CH), lane_frame(10, alc=6, report=8),
                              visual_frame("none", planner=6, offset=1), (0x2F8, bytes(8), CH), (0x309, bytes(8), CH),
                              status2_frame(128 + 25), auto_frame(12), car_log_frame(4, 24, 0))))
     lg = gate().teslaLaneGate
-    assert adapter.lane_gate.snapshot(card_adapter.can_now_ns()).ordinaryRoad is False, "0x600 -> 0x238 checksum"
+    assert adapter.lane_gate.snapshot(card_adapter.can_now_ns()).ordinaryRoad is False, "0x560 -> 0x238 checksum"
     assert (lg.virtualLaneViewRange, lg.laneStatus, lg.alcInternalState, lg.plannerState, lg.offsetSide) == (34, 10, 6, 6, 1), lg
     assert (lg.autoLaneStatus, lg.leftLaneTargetDx, lg.rejectedFrames) == (12, 1.5, rejected), lg
     assert lg.lanesFresh and lg.visualDebugFresh and lg.status2Fresh and lg.carLogMux4Fresh and lg.gpsMotionAgeMs < 1000, lg
@@ -295,7 +295,7 @@ def run(suspend_ns: int):
     can(wired(intent_frame("none")), auto_frame(0), packets=[record(0, b"", ch_can_bled.BOOT)])
     lg = gate().teslaLaneGate
     assert (lg.autoLaneStatus, lg.rejectedFrames) == (12, rejected) and adapter.turn_signals.ch.armed, "BLE must not override wired"
-    assert can(wired(intent_frame("left"), dlc=1)) == [] and not adapter.turn_signals.ch.armed, "short wired 0x603 must disarm"
+    assert can(wired(intent_frame("left"), dlc=1)) == [] and not adapter.turn_signals.ch.armed, "short wired 0x563 must disarm"
     assert gate().teslaLaneGate.rejectedFrames == rejected + 1
 
     params.put_bool("TeslaChCan", False, block=True)

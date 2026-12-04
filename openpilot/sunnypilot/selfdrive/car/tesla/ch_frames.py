@@ -123,9 +123,9 @@ ZERO_FRAMES = {key: decode(key, bytes(8)) for key in MESSAGES}  # what a field r
 CH_ADDRESSES = tuple(dict.fromkeys(key if isinstance(key, int) else key[0] for key in MESSAGES if key != DAS_STATUS_ADDRESS))
 # Wired link: the ESP32 forwards the same CH frames onto the Vehicle bus (Panda bus 1) under these free IDs, raw 8-byte
 # payload untouched. The intake restores the original ID before decoding and checksum checks.
-CH_BUS1_REMAP: dict[int, int] = {0x600: ROAD_ADDRESS, 0x601: LANES_ADDRESS, 0x602: LANE_ADDRESS, 0x603: VISUAL_DEBUG_ADDRESS,
-                                 0x604: GPS_MOTION_ADDRESS, 0x605: GPS_POSITION_ADDRESS, 0x606: STATUS2_ADDRESS,
-                                 0x607: AUTO_LANE_ADDRESS, 0x608: CAR_LOG_ADDRESS}
+CH_BUS1_REMAP: dict[int, int] = {0x560: ROAD_ADDRESS, 0x561: LANES_ADDRESS, 0x562: LANE_ADDRESS, 0x563: VISUAL_DEBUG_ADDRESS,
+                                 0x564: GPS_MOTION_ADDRESS, 0x565: GPS_POSITION_ADDRESS, 0x566: STATUS2_ADDRESS,
+                                 0x567: AUTO_LANE_ADDRESS, 0x568: CAR_LOG_ADDRESS}
 
 INTENT_NAMES = ("invalid", "none", "left", "right")  # DAS_behaviorType: 0 unavailable, 1 in-lane (the only neutral)
 # Bus 1 is the Vehicle bus, whose own 0x24A (1 byte) and 0x399 (3 bytes) must not be read as CH frames, so only remapped

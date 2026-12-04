@@ -5,7 +5,7 @@
   tools/tesla_ch_side_audit.py --self-test
 
 Prints a change-only timeline of CH frames (0x5D9 mux 4/0, 0x247, 0x24A, 0x399, 0x389, 0x3E9, 0x5E9) from bleTurnIntent
-(ESP32 over BLE, stamped at publish), the wired ESP32 link (bus 1 0x600-0x608, mapped back to the CH ID) or, in older
+(ESP32 over BLE, stamped at publish), the wired ESP32 link (bus 1 0x560-0x568, mapped back to the CH ID) or, in older
 gateway logs, bus 1,
 AP-PARTY 0x39B on bus 0/2 and carState, then lists Scenario 1 windows: fresh 0 < same-side Dx <= threshold while at
 least one fresh raw CAN source (0x399, 0x39B level 0) reports that side clear and none (0x399, 0x39B, valid carState)
@@ -327,7 +327,7 @@ def _self_test() -> None:
   samples = list(iter_samples([ble(1 * s, 0x5D9, mux4(3.0, 0)), ble(2 * s, 0x5D9, mux4(3.0, 0), valid=False)]))
   assert [sample[:2] for sample in samples] == [(1 * s, "ch5D9m4"), (2 * s, None)], samples
 
-  # (j) wired ESP32 link: bus 1 0x600-0x608 decode as their CH IDs (raw payload); short ones and other buses never do.
+  # (j) wired ESP32 link: bus 1 0x560-0x568 decode as their CH IDs (raw payload); short ones and other buses never do.
   wired = {original: remapped for remapped, original in CH_BUS1_REMAP.items()}
   frames = [(wired[0x5D9], mux4(2.5, 0), 1, 8), (wired[0x399], 1 << 6, 1, 8), (wired[0x247], 6 << 12, 1, 8),
             (wired[0x24A], 5 << 28, 1, 8), (wired[0x389], 3 << 26, 1, 8), (wired[0x5D9], mux4(0.5, 0), 1, 7),

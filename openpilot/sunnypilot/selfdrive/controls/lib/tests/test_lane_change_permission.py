@@ -124,36 +124,17 @@ class TestLanePermission(OpenpilotTestCase):
                         'still_in_origin_lane': None, 'suppress_lane_turn': False,
                         'left_blindspot_critical': False, 'right_blindspot_critical': False}, (brand, fresh)
 
-    # Fresh CH affirmatively confirming left lane suppresses a false-positive model road-edge block on that side only;
-    # solid line, AP inactive, missing adjacent lane, or CH block keeps RELC active.
+    # The model's road-edge block always stands: even a fresh CH CONFIRMED side never clears it (CH only tightens).
     gate = state.teslaLaneGate
     gate.chEnabled = gate.lanesFresh = gate.leftLaneExists = gate.rightLaneExists = True
     gate.laneStatusFresh, gate.laneStatus = True, 10
-    state.laneChangeLeftAllowed, state.laneChangeRightAllowed = True, False
+    state.laneChangeLeftAllowed = state.laneChangeRightAllowed = True
     sm.fresh = True
-    dh = Mock()
     publish_levels(state)
-    update_desire_helper(dh, sm, 'tesla', .5, True, True)
-    assert dh.update.call_args.args[3:5] == (False, True)  # left suppressed, right still CH-blocked so edge kept
-
-    for mutate in (
-      lambda g: setattr(g, 'laneStatus', 4),           # Stock AP inactive: permission unknown
-      lambda g: setattr(g, 'laneStatus', 16),          # Solid line / lane marking type
-      lambda g: setattr(g, 'requestStatus', 11),       # Left lane marking type
-      lambda g: setattr(g, 'leftLaneExists', False),   # 0x239 reports no left lane
-      lambda g: setattr(g, 'laneStatusFresh', False),  # 0x247 & 0x399 both stale
-    ):
-      state2 = messaging.new_message('carStateSP').carStateSP
-      state2.laneChangeLeftAllowed = state2.laneChangeRightAllowed = True
-      g2 = state2.teslaLaneGate
-      g2.chEnabled = g2.lanesFresh = g2.leftLaneExists = g2.rightLaneExists = True
-      g2.laneStatusFresh, g2.laneStatus = True, 10
-      mutate(g2)
-      sm2 = SM(carStateSP=state2, carState='cs', carControl=SimpleNamespace(latActive=True))
-      dh2 = Mock()
-      publish_levels(state2)
-      update_desire_helper(dh2, sm2, 'tesla', .5, True, False)
-      assert dh2.update.call_args.args[3] is True
+    for edges in ((True, True), (True, False), (False, True), (False, False)):
+      dh = Mock()
+      update_desire_helper(dh, sm, 'tesla', .5, *edges)
+      assert dh.update.call_args.args[3:5] == edges
 
   def test_critical_blindspot_wiring_from_native_level(self):
     from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import update_desire_helper

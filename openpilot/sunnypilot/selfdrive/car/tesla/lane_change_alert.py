@@ -1,6 +1,5 @@
 """selfdrived preLaneChange verdict for Tesla CH, and the blocked-alert category events.py reads."""
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import (SELFDRIVED_SP_FRESH_NS, Action, lane_change_block_category,
-                                                                    published_allows)
+from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import SELFDRIVED_SP_FRESH_NS, lane_change_block_category
 
 _block_category: str | None = None
 
@@ -27,7 +26,6 @@ def pre_lane_change_verdict(brand: str, cs_sp, car_state_ns: int, car_state_sp_n
     return 'blindspot', None
   if cs_sp is not None and side is not None and not (cs_sp.laneChangeLeftAllowed if is_left else cs_sp.laneChangeRightAllowed):
     return 'ch_blocked', lane_change_block_category(cs_sp.teslaLaneGate, side) or "permission"
-  if (left_edge_block and is_left and not published_allows(Action.CONFIRMED_OPEN, cs_sp, 'Left')) or \
-     (right_edge_block and is_right and not published_allows(Action.CONFIRMED_OPEN, cs_sp, 'Right')):
+  if (left_edge_block and is_left) or (right_edge_block and is_right):
     return 'edge_blocked', None
   return ('pre_left' if is_left else 'pre_right'), None

@@ -8,7 +8,6 @@ from openpilot.cereal import log
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.desire_helper import (DesireHelper, LaneChangeState, LaneChangeDirection, TurnDirection,
                                                             LANE_CHANGE_SPEED_MIN, LANE_CHANGE_TIME_MAX, TURN_DESIRES)
-from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Action, published_allows
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 
 __all__ = ["DesireHelperSP", "update_desire_helper", "still_in_origin_lane", "LaneChangeState", "LaneChangeDirection",
@@ -86,12 +85,7 @@ def update_desire_helper(DH, sm, brand: str, lane_change_prob: float, left_edge:
   permission = sm['carStateSP']
   fresh = sm.all_checks(['carStateSP'])
   in_origin = still_in_origin_lane(DH, _lane_measurements(model, permission.teslaLaneGate if (tesla and fresh) else None))
-  # Suppress false-positive model road-edge blocks only when fresh CH affirmatively confirms that side's lane and permission.
-  confirmed = permission if (tesla and fresh) else None
-  if left_edge and published_allows(Action.CONFIRMED_OPEN, confirmed, 'Left'):
-    left_edge = False
-  if right_edge and published_allows(Action.CONFIRMED_OPEN, confirmed, 'Right'):
-    right_edge = False
+  # The model's road-edge block always stands: CH may tighten a lane change, never clear a model block.
   DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
             not tesla or not fresh or permission.laneChangeLeftAllowed,
             not tesla or not fresh or permission.laneChangeRightAllowed,

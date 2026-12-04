@@ -190,7 +190,7 @@ HUD 会按侧显示 `0x5D9 车头侧方有近距离目标`，并注明已阻止�
 | `ROUTE_ADVICE` | `CONFIRMED`、盲区肯定无车、无近侧目标（即使近侧检查开关关闭也计入） |
 | `AUTO_OVERTAKE` | 无硬否决（无车道 / 实线 / 盲区过期 / 占用 / 未确认，与 `TeslaLanePermissionCheck` 无关）、等级 ≥ `UNKNOWN`、盲区 1.5 s 锁存已过；近侧锁存 3.5 s 由规划器按 `recent_near` 单独给出「目标车道有车」 |
 | `OVERTAKE_PULSE` | 同 `AUTO_OVERTAKE`，不含锁存 |
-| `CONFIRMED_OPEN` | 等级 = `CONFIRMED`（界面车道可变道提示、道路边缘误报抑制） |
+| `CONFIRMED_OPEN` | 等级 = `CONFIRMED`（仅界面车道可变道提示；不解除模型道路边缘阻挡） |
 
 CarState 自己的 `leftBlindspot/rightBlindspot` 通过 `Verdict.with_blindspot()` 并入同一裁决。
 
@@ -244,7 +244,7 @@ CH GPS: 等待报文
 - 本车道线：该侧「可变道」时绿色 `(0, 255, 64)`，否则灰色 `(150, 150, 150)`。可变道要求 `0x239` 报告该侧车道存在、
   新鲜 `0x247` 或 `0x399` **明确许可**该侧（`0x247` 左 8/10/27、右 9/10/28，或 `0x399` 左 6/8/9、右 7/8/10）且两边均无线型/单侧限制
   （`0x247` 8/9/14/16/29/30/36、`requestStatus` 左 11 / 右 16、`0x399` 6/7/21/26/27）、`carStateSP.laneChange{Left,Right}Allowed` 放行且盲区无车；
-  实线限制、AP 未激活或许可未知一律显示灰色。同样的新鲜明确许可也会在 `desire_helper` 中抑制该侧模型道路边缘检测（RELC）的误挡。
+  实线限制、AP 未激活或许可未知一律显示灰色。模型道路边缘检测（RELC）的阻挡始终有效，CH 许可不会解除它（模型优先）。
 - 外侧线：`0x239` 报告该侧车道存在时浅灰 `(200, 200, 200)`，否则暗灰 `(110, 110, 110)`。
 - 透明度 `clip(prob, 0, 0.75)`。样式每个 SubMaster 帧只算一次。
 

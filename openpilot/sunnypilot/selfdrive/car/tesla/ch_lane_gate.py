@@ -291,7 +291,7 @@ class Action(IntEnum):
   ROUTE_ADVICE = 6        # route lane advice signal / phone lane shadow
   AUTO_OVERTAKE = 7       # start of a self-initiated overtake
   OVERTAKE_PULSE = 8      # recheck while the overtake blinker pulse is sent
-  CONFIRMED_OPEN = 9      # UI lane-open and road-edge suppression: affirmative CH permission only
+  CONFIRMED_OPEN = 9      # UI lane-open hint only: affirmative CH permission; never clears a model block
 
 
 @dataclass(frozen=True)

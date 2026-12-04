@@ -1,6 +1,6 @@
 # Working rules (dev-sp-npu)
 
-Details on demand: `docs/sp-npu/upstream.md` (sync base, ledger, capnp slots, sync runbook), `docs/sp-npu/tesla.md` (seams, truth sources, signal evidence, flags), `docs/sp-npu/validation.md` (evidence levels, checks, rlog regression set), `docs/tesla-ch-can.md`.
+Details on demand: `docs/sp-npu/feature-standard.md` (layer contracts, new-feature checklist, extension recipes; read before any new feature), `docs/sp-npu/upstream.md` (sync base, ledger, capnp slots, sync runbook), `docs/sp-npu/tesla.md` (seams, truth sources, signal evidence, flags), `docs/sp-npu/validation.md` (evidence levels, checks, rlog regression set), `docs/tesla-ch-can.md`.
 
 ## Git
 - Work on `dev-sp-npu` in this checkout. Create no branch or worktree unless the user asks.
@@ -22,7 +22,7 @@ Details on demand: `docs/sp-npu/upstream.md` (sync base, ledger, capnp slots, sy
 ## Tesla
 - Extend, never bypass, the single sources of truth: CH frames, decoding and freshness `ch_frames.py`; side permission `ch_lane_gate.side_verdict()`; lamp and stalk ownership `TurnSignalArbiter.lamp`; nav maneuvers `nav_maneuver.read_maneuver()`. No other module parses raw CH bytes, keeps its own freshness window, or sends lamp or stalk frames.
 - Community DBC signals stay unverified until a real rlog confirms address, mux, scale, period and checksum; register them in `ch_signal_table_check.py`.
-- CH/HW4 data may only tighten openpilot decisions (veto, slow, delay). Loosening or overriding an openpilot block is L3.
+- CH/HW4, nav and phone data may only tighten openpilot decisions (veto, slow, delay); a model block always wins. Loosening or overriding an openpilot block is L3.
 - Each feature ships behind its own Params flag, default off, with flag-off output identical to before, revertable as one commit.
 - New CAN TX frames, rates or payloads go through panda safety with tests. Driver input always wins.
 

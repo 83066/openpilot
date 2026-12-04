@@ -1,6 +1,7 @@
 import json
 import math
 from pathlib import Path
+import platform
 import threading
 
 import openpilot.cereal.messaging as messaging
@@ -14,6 +15,114 @@ from openpilot.sunnypilot.selfdrive.car.tesla.ch_can_bled import ReceiveClock, b
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_frames import CH_ADDRESSES
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Action, published_allows
 from openpilot.sunnypilot.system.ch_gps_xlink import ChGpsBridge, MdnsPhone, XlinkCompanionGpsPusher, companion_peer, companion_token
+
+
+NAV_EXPIRE_MS = 2500  # a phone nav_state received this long ago, or this old by its own ageMs, is cleared
+NAV_PERIOD_NS = 50_000_000  # navStateSP at 20 Hz, with or without modelV2
+NAV_DROP_LOG_NS = 10_000_000_000
+U16_SATURATED, U16_INVALID = 0xFFFE, 0xFFFF
+CURVE_SPACING_M = 10  # the only spacing map_controller.read_targets accepts
+
+
+def mem_params():
+  return Params("/dev/shm/params") if platform.system() != "Darwin" else Params()
+
+
+def aged_ms(base_ms: int, received_ns: int, now_ns: int) -> int:
+  """The phone's age plus the time since receipt; unknown stays unknown, the rest saturates."""
+  return base_ms if base_ms == U16_INVALID else min(base_ms + (now_ns - received_ns) // 1_000_000, U16_SATURATED)
+
+
+def live_nav_state(stored, now_ns: int):
+  """The pusher's (received_ns, nav_state) while fresh: received at most NAV_EXPIRE_MS ago and its navState no older."""
+  if stored is None:
+    return None
+  received_ns, nav = stored
+  if not 0 <= now_ns - received_ns <= NAV_EXPIRE_MS * 1_000_000:
+    return None
+  state = nav["navState"]
+  return None if state is not None and aged_ms(state["ageMs"], received_ns, now_ns) > NAV_EXPIRE_MS else stored
+
+
+def nav_state_message(live, now_ns: int):
+  """navStateSP for the live phone nav_state with honest ages; invalid with every flag cleared when there is none."""
+  msg = messaging.new_message("navStateSP", valid=live is not None)
+  if live is None:
+    return msg
+  received_ns, nav = live
+  ns = msg.navStateSP
+  ns.frameIndex, ns.timestampEofNs = nav["seq"] & 0xFFFFFFFF, received_ns
+  for key in ("phoneLocationOk", "routeOk", "navOk", "rerouting"):
+    setattr(ns, key, nav[key])
+  for block, flag in (("navState", "hasNavState"), ("roadAttributes", "hasRoadAttributes"), ("curveAhead", "hasCurveAhead")):
+    if nav[block] is not None:
+      setattr(ns, flag, True)
+      fields = getattr(ns, block)
+      for key, value in nav[block].items():
+        setattr(fields, key, aged_ms(value, received_ns, now_ns) if key == "ageMs" else value)
+  if nav["curveAhead"] is not None:
+    ns.curveAhead.pointCount = len(nav["curveAhead"]["curvaturesPerM"])
+  return msg
+
+
+def map_targets(live, now_ns: int) -> str:
+  """The NavMapTargetVelocities envelope map_controller.read_targets accepts (bigmodeld MapTargetWriter's rules), or "[]"."""
+  if live is None:
+    return "[]"
+  received_ns, nav = live
+  state, curve = nav["navState"], nav["curveAhead"]
+  if (state is None or curve is None or not nav["phoneLocationOk"] or nav["rerouting"] or
+      (curve["alongRoute"] and not nav["routeOk"]) or U16_INVALID in (state["ageMs"], curve["ageMs"])):
+    return "[]"
+  ks, offset = curve["curvaturesPerM"], curve["firstOffsetM"]
+  if (curve["spacingM"] != CURVE_SPACING_M or not ks or not all(math.isfinite(k) and abs(k) <= 0.32767 for k in ks) or
+      not math.isfinite(offset) or abs(offset) > 1200 or offset + (len(ks) - 1) * CURVE_SPACING_M < 0):
+    return "[]"
+  sample_ns = received_ns - curve["ageMs"] * 1_000_000
+  valid_until_ns = min(sample_ns, received_ns - state["ageMs"] * 1_000_000) + 2_000_000_000
+  if not 0 < sample_ns <= now_ns <= valid_until_ns:
+    return "[]"
+  return json.dumps({"sample_time_ns": sample_ns, "valid_until_ns": valid_until_ns, "spacing_m": CURVE_SPACING_M,
+                     "first_offset_m": offset, "curvatures": ks}, separators=(",", ":"))
+
+
+class NavStateLink:
+  """phonelinkd is the only owner of navStateSP and NavMapTargetVelocities: both come from the phone's nav_state on
+  ws://phone:7071/v1. Published at 20 Hz so consumers see ages grow and a revoke / disconnect / expiry clear at once."""
+
+  def __init__(self, pm, params):
+    self.pm = pm
+    self.params = params  # mem Params, as map_controller reads them
+    self.next_ns = 0
+    self.targets = None  # last NavMapTargetVelocities written
+    self.nav = None  # the last published navStateSP, for the lane shadow
+    self.ok_path = None  # AMap path of the lane observations while navStateSP had a route
+    self.drop_log_ns = None
+
+  def tick(self, stored, report, now_ns: int) -> None:
+    if now_ns < self.next_ns:
+      return
+    # Keep the 20 Hz cadence; after a stall restart it rather than burst.
+    self.next_ns = self.next_ns + NAV_PERIOD_NS if now_ns - self.next_ns < NAV_PERIOD_NS else now_ns + NAV_PERIOD_NS
+    live = live_nav_state(stored, now_ns)
+    msg = nav_state_message(live, now_ns)
+    self.pm.send("navStateSP", msg)
+    self.nav = msg.navStateSP
+    targets = map_targets(live, now_ns)
+    if targets != self.targets:
+      self.targets = targets  # a failed write is not retried at 20 Hz: the next sample rewrites, valid_until expires it
+      try:
+        self.params.put("NavMapTargetVelocities", targets)
+      except Exception:
+        cloudlog.exception("phonelinkd: NavMapTargetVelocities write failed")
+    path = report[1].get("path") if report and isinstance(report[1], dict) else None
+    lane_fresh = type(path) is int and path > 0 and 0 <= now_ns - report[0] < LANE_OBSERVATION_TTL_NS
+    if msg.valid and self.nav.routeOk and self.nav.hasNavState:
+      self.ok_path = path if lane_fresh else self.ok_path
+    elif lane_fresh and path == self.ok_path and (self.drop_log_ns is None or now_ns - self.drop_log_ns >= NAV_DROP_LOG_NS):
+      cloudlog.warning("phonelinkd: navStateSP lost its route while AMap lane observations continue on path %s (phone nav %s)",
+                       path, "absent, revoked or expired" if live is None else "without route")
+      self.drop_log_ns = now_ns
 
 
 def should_relay_ch_ble(params) -> bool:
@@ -52,8 +161,9 @@ def lane_raw_key(raw: dict) -> dict:
 
 
 def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
-  sm = messaging.SubMaster(['deviceState', 'carState', 'carStateSP', 'modelV2', 'navStateSP'])
-  pm = messaging.PubMaster(["routeLaneAdvice"])
+  sm = messaging.SubMaster(['deviceState', 'carState', 'carStateSP', 'modelV2'])
+  pm = messaging.PubMaster(["routeLaneAdvice", "navStateSP"])
+  nav_link = NavStateLink(pm, mem_params())
   tracker = LaneShadow()
   started = False
   output = Path(Paths.shm_path()) / "xlink_lane_shadow.json"
@@ -61,7 +171,7 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
   written = 0
   raw_key = None
   while True:
-    sm.update(100)
+    sm.update(50)
     if sm.updated['deviceState'] or sm.updated['carState']:
       onroad = sm.valid['deviceState'] and sm['deviceState'].started
       gear, speed = 'unknown', 0.0
@@ -77,6 +187,7 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
       started = sm['deviceState'].started
     if sm.updated['carStateSP'] and sm.valid['carStateSP']:  # an invalid carStateSP is never a fix
       ch_gps.ingest(sm['carStateSP'].teslaLaneGate, ch_gps.clock_ns())
+    nav_link.tick(getattr(pusher, "nav_state", None), getattr(pusher, "lane_observation", None), ch_gps.clock_ns())
 
     model_updated = sm.updated["modelV2"]
     if not model_updated and previous is None:
@@ -92,10 +203,9 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
     checked = model_updated and sm.all_checks(["deviceState", "carState", "carStateSP", "modelV2"])
     result = None
     if checked and shadow_enabled and report:
-      nav = sm["navStateSP"] if sm.valid.get("navStateSP") and sm.alive.get("navStateSP") else None
       result = tracker.observe(report, now, g, car, sm["modelV2"],
                                published_allows(Action.ROUTE_ADVICE, state, "Left", car.leftBlindspot),
-                               published_allows(Action.ROUTE_ADVICE, state, "Right", car.rightBlindspot), nav)
+                               published_allows(Action.ROUTE_ADVICE, state, "Right", car.rightBlindspot), nav_link.nav)
     if model_updated:
       msg = messaging.new_message("routeLaneAdvice", valid=result is not None)
       if result is not None:

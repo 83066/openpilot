@@ -1,7 +1,7 @@
 #pragma once
 // Host boundary of bigmodeld: everything main.cc does NOT own (capture / warp / encode / uplink stay in main.cc).
 // Two backends, chosen at build time in main.cc's make_host_io():
-//   cereal_host_io.cpp  (default, SConscript): msgq bigModelReply/navStateSP, Params, modelDataV2SP, mem Params.
+//   cereal_host_io.cpp  (default, SConscript): msgq bigModelReply, Params, modelDataV2SP (navStateSP: phonelinkd).
 //   mailbox_host_io.cpp (-DBIGMODELD_MAILBOX, xpilot lean_mici): ModelSource mailbox, nav.bin/peer side files.
 // Pure helpers below are shared by the backends and host-tested in test_host_io.cc.
 

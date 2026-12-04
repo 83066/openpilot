@@ -1,31 +1,16 @@
-// Default HostIO (dev-sp-npu device build): REPLY -> msgq bigModelReply + navStateSP for modeld / SCC-map,
-// model inputs from modelDataV2SP, link state / server host / bitrate in Params, curve targets in mem Params.
+// Default HostIO (dev-sp-npu device build): REPLY -> msgq bigModelReply for modeld, model inputs from
+// modelDataV2SP, link state / server host / bitrate in Params. navStateSP and the NavMapTargetVelocities curve targets
+// belong to phonelinkd alone (phone nav_state over ws://phone:7071/v1): this backend writes neither, so the base
+// HostIO's no-op write_map_targets / clear_map_targets apply.
 #include <mutex>
 
 #include "common/params.h"
-#include "common/swaglog.h"
-#include "common/timing.h"
 #include "cereal/messaging/messaging.h"
 
 #include "frame_meta.h"
 #include "host_io.h"
-#include "nav_outputs.h"
 
 namespace {
-
-cereal::NavStateSP::NavState::Status nav_status_from_wire(uint8_t status) {
-  using Status = cereal::NavStateSP::NavState::Status;
-  switch (status) {
-    case 0: return Status::NOT_RUNNING;
-    case 1: return Status::IDLE;
-    case 2: return Status::NAVIGATING;
-    case 3: return Status::REROUTING;
-    case 4: return Status::POSITION_LOST;
-    case 5: return Status::ARRIVED;
-    case 6: return Status::MAP_MISSING;
-    default: return Status::FAULT;
-  }
-}
 
 class CerealHostIO : public HostIO {
  public:
@@ -64,7 +49,6 @@ class CerealHostIO : public HostIO {
       st.setReplyWaitMs(s->reply_wait);
     }
     pm_.send("bigModelReply", msg);
-    publish_nav_state(r);
   }
 
   std::vector<const char*> meta_services() const override { return {"modelDataV2SP"}; }
@@ -80,106 +64,11 @@ class CerealHostIO : public HostIO {
     }
   }
 
-  // Calib thread only. A failed put means SCC-map misses new targets: log it, rate-limited to 1 Hz per key
-  // (the 1 s refresh heals it).
-  void write_map_targets(const std::string& json) override {
-    static constexpr const char* kKey = "NavMapTargetVelocities";
-    if (mem_params_.put(kKey, json) == 0) return;
-    const uint64_t now_ns = nanos_since_boot();
-    if (now_ns - map_error_log_ns_ < 1'000'000'000ULL) return;
-    map_error_log_ns_ = now_ns;
-    LOGE("bigmodeld: 写 mem Params %s 失败", kKey);
-  }
-
-  void clear_map_targets() override {
-    ::clear_map_targets(MapParamsOps{
-        [this](const char* key, const std::string& value) { mem_params_.put(key, value); }});
-  }
-
  private:
-  void publish_nav_state(const bgm1::Reply& r) {
-    const NavStateSnapshot s = nav_state_snapshot_from_reply(r);
-    MessageBuilder msg;
-    auto ns = msg.initEvent().initNavStateSP();
-    ns.setFrameIndex(s.frame_index);
-    ns.setTimestampEofNs(s.timestamp_eof_ns);
-    ns.setPhoneLocationOk(s.phone_location_ok);
-    ns.setRouteOk(s.route_ok);
-    ns.setNavOk(s.nav_ok);
-    ns.setRerouting(s.rerouting);
-    ns.setHasNavState(s.has_nav_state);
-    ns.setHasRoadAttributes(s.has_road_attributes);
-    ns.setHasCurveAhead(s.has_curve_ahead);
-    ns.setHasNavDebug(s.has_nav_debug);
-
-    if (s.has_nav_state) {
-      auto nav = ns.initNavState();
-      nav.setStatus(nav_status_from_wire(s.nav_state.status));
-      nav.setManeuverType(s.nav_state.maneuver_type);
-      nav.setNextManeuverType(s.nav_state.next_maneuver_type);
-      nav.setRoundaboutExitIndex(s.nav_state.roundabout_exit_index);
-      nav.setDistanceToManeuverM(s.nav_state.distance_to_maneuver_m);
-      nav.setRouteRemainingM(s.nav_state.route_remaining_m);
-      nav.setRouteRemainingSeconds(s.nav_state.route_remaining_seconds);
-      nav.setAgeMs(s.nav_state.age_ms);
-      nav.setNavMapFed(s.nav_state.nav_map_fed);
-      nav.setNavigationFed(s.nav_state.navigation_fed);
-      nav.setOnRoute(s.nav_state.on_route);
-      nav.setOffRouteDistanceM(s.nav_state.off_route_distance_m);
-      nav.setHeadingDeg(s.nav_state.heading_deg);
-    }
-    if (s.has_road_attributes) {
-      auto road = ns.initRoadAttributes();
-      road.setSpeedLimitKph(s.road_attributes.speed_limit_kph);
-      road.setSpeedLimitSource(s.road_attributes.speed_limit_source);
-      road.setSpeedLimitAheadKph(s.road_attributes.speed_limit_ahead_kph);
-      road.setSpeedLimitAheadDistanceM(s.road_attributes.speed_limit_ahead_distance_m);
-      road.setRoadClass(s.road_attributes.road_class);
-      road.setRamp(s.road_attributes.ramp);
-      road.setTunnel(s.road_attributes.tunnel);
-      road.setBridge(s.road_attributes.bridge);
-      road.setRoundabout(s.road_attributes.roundabout);
-      road.setToll(s.road_attributes.toll);
-      road.setOneway(s.road_attributes.oneway);
-      road.setLaneCount(s.road_attributes.lane_count);
-      road.setMatchDistanceM(s.road_attributes.match_distance_m);
-      road.setMatchTrusted(s.road_attributes.match_trusted);
-      road.setAgeMs(s.road_attributes.age_ms);
-    }
-    if (s.has_curve_ahead) {
-      auto curve = ns.initCurveAhead();
-      const uint8_t max_samples = uint8_t(bgm1::kCurveMaxSamples);
-      const uint8_t count = s.curve_ahead.sample_count > max_samples ? max_samples
-                                                                     : s.curve_ahead.sample_count;
-      curve.setPointCount(count);
-      curve.setHorizonDistanceM(s.curve_ahead.horizon_distance_m);
-      curve.setAgeMs(s.curve_ahead.age_ms);
-      curve.setAlongRoute(s.curve_ahead.along_route);
-      curve.setRoadLookahead(s.curve_ahead.road_lookahead);
-      curve.setSmoothed(s.curve_ahead.smoothed);
-      curve.setSpacingM(s.curve_ahead.spacing_m);
-      curve.setFirstOffsetM(s.curve_ahead.first_offset_m);
-      auto curvatures = curve.initCurvaturesPerM(count);
-      for (uint8_t i = 0; i < count; i++) {
-        curvatures.set(i, s.curve_ahead.curvatures_per_m[i]);
-      }
-    }
-    if (s.has_nav_debug) {
-      auto debug = ns.initNavDebug();
-      debug.setRenderDurationUs(s.nav_debug.render_duration_us);
-      debug.setMapMatchDurationUs(s.nav_debug.map_match_duration_us);
-      debug.setRouteComputeDurationMs(s.nav_debug.route_compute_duration_ms);
-      debug.setNavCpuUsagePercent(s.nav_debug.nav_cpu_usage_percent);
-    }
-    pm_.send("navStateSP", msg);
-  }
-
-  PubMaster pm_{{"bigModelReply", "navStateSP"}};
+  PubMaster pm_{{"bigModelReply"}};
   Params params_;                          // calib thread (bitrate) only
   Params link_params_;                     // under link_mtx_
   std::mutex link_mtx_;
-  Params mem_params_{"/dev/shm/params"};   // SCC-map reads these (same path as the Python Params)
-  uint64_t map_error_log_ns_ = 0;          // calib thread only
 };
 
 }  // namespace

@@ -20,7 +20,7 @@ VisionIPC 取 road（`VISION_STREAM_NARROW_ROAD`）/wide（`VISION_STREAM_WIDE_R
 | `frame_stages.h` | C4 本机分段计时（取帧/warp/配对/硬编/发送/等 REPLY，按 frame_idx 环形槽），随 bigModelReply 上报 |
 | `main.cc` | 进程组装：取帧/配对、V4L 编码、发送、REPLY 接收、标定线程 |
 | `host_io.h` | 宿主边界 `HostIO`（CLI/连接目标、码率、链路状态、REPLY 去向、输入元数据、弯道目标）+ 共用纯函数 |
-| `cereal_host_io.cpp` | 默认宿主：`bigModelReply`/`navStateSP`、`modelDataV2SP`、Params、mem Params `NavMapTargetVelocities` |
+| `cereal_host_io.cpp` | 默认宿主：`bigModelReply`、`modelDataV2SP`、Params（`navStateSP` 与 mem Params `NavMapTargetVelocities` 只归 phonelinkd，来自手机 ws 7071 的 `nav_state`） |
 | `mailbox_host_io.cpp` · `mailbox_io.{h,cpp}` | xpilot 宿主（`-DBIGMODELD_MAILBOX`）：ModelSource 邮箱、`nav.bin`/`peer` 旁路文件 |
 | `gen_warp_golden.py` | 矩阵 golden 表生成（宿主测试对照 Python ≤1e-5） |
 | `make_warp_golden.py` · `fixtures/` | warp 对 tinygrad `make_frame_prepare` 的 golden 生成与数据（`test_warp_golden.cc` 对照） |

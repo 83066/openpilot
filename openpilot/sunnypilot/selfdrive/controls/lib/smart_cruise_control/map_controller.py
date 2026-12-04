@@ -115,6 +115,8 @@ class SmartCruiseControlMap:
   def update_params(self):
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
       self.enabled = self.params.get_bool("SmartCruiseControlMap")
+      # sp-npu: nav-junction: NavLaneChange alone runs the navStateSP junction slowdown, never phone / OSM curve speeds
+      self.curves_enabled, self.enabled = self.enabled, self.enabled or self.params.get_bool("NavLaneChange")
 
   def clear_targets(self):
     self.snapshot = None
@@ -301,6 +303,8 @@ class SmartCruiseControlMap:
     targets = self.nav_targets(now_ns, previous_ns)
     if targets is None:
       targets = self.osm_targets()
+    if self.enabled and not getattr(self, "curves_enabled", True):  # sp-npu: nav-junction
+      targets = None
     # The junction turn merges with the curve targets; select_target keeps the stricter one.
     targets = (targets or []) + self.junction_targets(now_ns, travelled_m)
     if not targets:

@@ -6,7 +6,8 @@ advances once per accepted 0x309 frame (stationary repeats included), and fix_ag
 the 0x309 arrival on the can bus, so time spent in carStateSP queues counts, never from when carStateSP was read.
 
 XlinkCompanionGpsPusher is a websocket-client RFC 6455 client that pushes each new fix and backs off (1 s -> 15 s) while
-the phone does not expose port 7071.
+the phone does not expose port 7071. On the same socket it keeps the phone's latest `nav_state` (parse_nav_state), which
+phonelinkd republishes as navStateSP: the single source of phone navigation.
 """
 import ipaddress
 import json
@@ -259,6 +260,83 @@ def parse_ch_can_frames(msg: dict) -> list[dict]:
   return parsed
 
 
+# Phone nav_state blocks -> navStateSP field: kind. Unsigned kinds take the wire value as is (its invalid sentinel included);
+# "m8" is metres as a float rounded into UInt8 (254 max, 255 invalid), "f" a float where null is NaN (the invalid sentinel).
+NAV_STATE_FIELDS = {
+  "status": ("status", 8), "maneuver_type": ("maneuverType", 8), "next_maneuver_type": ("nextManeuverType", 8),
+  "roundabout_exit_index": ("roundaboutExitIndex", 8), "distance_to_maneuver_m": ("distanceToManeuverM", 32),
+  "route_remaining_m": ("routeRemainingM", 32), "route_remaining_seconds": ("routeRemainingSeconds", 32),
+  "age_ms": ("ageMs", 16), "nav_map_fed": ("navMapFed", bool), "navigation_fed": ("navigationFed", bool),
+  "on_route": ("onRoute", bool), "off_route_distance_m": ("offRouteDistanceM", "m8"), "heading_deg": ("headingDeg", "f"),
+}
+ROAD_ATTRIBUTE_FIELDS = {
+  "speed_limit_kph": ("speedLimitKph", 8), "speed_limit_source": ("speedLimitSource", 8),
+  "speed_limit_ahead_kph": ("speedLimitAheadKph", 8), "speed_limit_ahead_distance_m": ("speedLimitAheadDistanceM", 16),
+  "road_class": ("roadClass", 8), "ramp": ("ramp", bool), "tunnel": ("tunnel", bool), "bridge": ("bridge", bool),
+  "roundabout": ("roundabout", bool), "toll": ("toll", bool), "oneway": ("oneway", bool), "lane_count": ("laneCount", 8),
+  "match_distance_m": ("matchDistanceM", "f"), "match_trusted": ("matchTrusted", bool), "age_ms": ("ageMs", 16),
+}
+CURVE_AHEAD_FIELDS = {
+  "horizon_distance_m": ("horizonDistanceM", 16), "age_ms": ("ageMs", 16), "along_route": ("alongRoute", bool),
+  "road_lookahead": ("roadLookahead", bool), "smoothed": ("smoothed", bool), "spacing_m": ("spacingM", 8),
+  "first_offset_m": ("firstOffsetM", "f"),
+}
+CURVE_MAX_SAMPLES = 120
+
+
+def _nav_value(value, kind):
+  """The wire value as its navStateSP field, or raise ValueError."""
+  if kind is bool:
+    if type(value) is bool:
+      return value
+  elif kind == "f":
+    if value is None:
+      return math.nan
+    if type(value) in (int, float) and math.isfinite(value):
+      return float(value)
+  elif kind == "m8":
+    if value is None:
+      return 255
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+      return min(round(value), 254)
+  elif type(value) is int and 0 <= value < 1 << kind:
+    return value
+  raise ValueError(value)
+
+
+def _nav_block(block, fields):
+  """A nav_state sub-block keyed by navStateSP field names; None when absent or any field is missing or malformed."""
+  if not isinstance(block, dict):
+    return None
+  try:
+    return {name: _nav_value(block.get(key), kind) for key, (name, kind) in fields.items()}
+  except ValueError:
+    return None
+
+
+def parse_nav_state(msg: dict) -> dict | None:
+  """Validate a phone `nav_state` message (ws://phone:7071/v1). None for a malformed envelope; a malformed sub-block is
+  dropped (its has* flag clears), never guessed."""
+  epoch, seq, revoked = msg.get("route_epoch"), msg.get("seq"), msg.get("revoked", False)
+  flags = {name: msg.get(key) for key, name in (("phone_location_ok", "phoneLocationOk"), ("route_ok", "routeOk"),
+                                                ("nav_ok", "navOk"), ("rerouting", "rerouting"))}
+  if (type(epoch) is not int or type(seq) is not int or epoch < 0 or seq < 0 or type(revoked) is not bool or
+      not revoked and not all(type(v) is bool for v in flags.values())):
+    return None
+  curve = _nav_block(msg.get("curve_ahead"), CURVE_AHEAD_FIELDS)
+  if curve is not None:
+    ks = msg["curve_ahead"].get("curvatures_per_m")
+    try:
+      if not isinstance(ks, list) or len(ks) > CURVE_MAX_SAMPLES:
+        raise ValueError(ks)
+      curve["curvaturesPerM"] = [_nav_value(k, "f") for k in ks]
+    except ValueError:
+      curve = None
+  return {"route_epoch": epoch, "seq": seq, "revoked": revoked, **{k: bool(v) for k, v in flags.items()},
+          "navState": _nav_block(msg.get("nav_state"), NAV_STATE_FIELDS),
+          "roadAttributes": _nav_block(msg.get("road_attributes"), ROAD_ATTRIBUTE_FIELDS), "curveAhead": curve}
+
+
 def _wait_for_rx_or_gps(ws, bridge: ChGpsBridge, last_seq: int, timeout: float, fast_rx: bool) -> int:
   """Wake immediately when the phone sends CH CAN frames on `ws.sock`, otherwise wake on GPS or timeout."""
   if fast_rx and timeout > 0:
@@ -326,6 +404,8 @@ class XlinkCompanionGpsPusher:
     self.status = None
     self._peer = None
     self.lane_observation = None
+    self.nav_state = None  # (received_ns, parse_nav_state()) of the latest phone nav_state; lane messages never touch it
+    self._nav_order = None  # (route_epoch, seq) of the latest accepted nav_state
     self.sent = 0
     self.dropped_stale = 0
     self.connects = 0
@@ -343,6 +423,21 @@ class XlinkCompanionGpsPusher:
 
   def _code(self):
     return self.params.get("XlinkCompanionPairCode") if self.params is not None else None
+
+  def on_nav_state(self, msg: dict, received_ns: int) -> None:
+    """Keep the newest phone nav_state. A revocation clears it at once, whatever its seq; an older or repeated seq of
+    the same route_epoch is ignored."""
+    parsed = parse_nav_state(msg)
+    if parsed is None:
+      return
+    order = (parsed["route_epoch"], parsed["seq"])
+    newer = self._nav_order is None or order[0] != self._nav_order[0] or order[1] > self._nav_order[1]
+    if parsed["revoked"]:
+      self.nav_state = None
+    elif newer:
+      self.nav_state = (received_ns, parsed)
+    if newer:
+      self._nav_order = order
 
   def _session(self, ws, peer, stop, token, code):
     def send(message):
@@ -432,6 +527,8 @@ class XlinkCompanionGpsPusher:
             elif msg_type == "ch_can_reset" and self.on_ch_can is not None:
               src = msg.get("src") if isinstance(msg.get("src"), str) and msg.get("src") else "xlink-ble"
               self.on_ch_can(None, src)
+            elif msg_type == "nav_state":
+              self.on_nav_state(msg, self.bridge.clock_ns())
             elif msg_type == "lane_shadow" and type(msg.get("req")) is int and msg["req"] == lane_req:
               self.lane_observation = (lane_req, msg)
               available = "path" in msg
@@ -476,7 +573,7 @@ class XlinkCompanionGpsPusher:
             self.connects += 1
             self._session(ws, peer, stop, token, code)
           finally:
-            self.lane_observation = None
+            self.lane_observation = self.nav_state = self._nav_order = None
             ws.shutdown()
         except (OSError, ValueError, WebSocketError):
           self._status("Connection failed")

@@ -679,3 +679,36 @@ def test_nav_junction_held_until_nav_confirms_the_turn_is_over(distance_env, cas
   assert controller.junction is not None
   if case != "before":
     assert controller.v_target == pytest.approx(20 / 3.6)
+
+
+@pytest.mark.parametrize("scc_map,nav_lane_change", [(False, True), (False, False), (True, True)])
+def test_nav_lane_change_alone_runs_the_junction_slowdown_only(distance_env, scc_map, nav_lane_change):
+  # sp-npu: nav-junction. SmartCruiseControlMap off + NavLaneChange on: navStateSP junction turns slow to 13-20 km/h, phone
+  # and OSM curve speeds stay off (both off: disabled as before). The output keeps upstream's MIN_V floor.
+  controller, params, _ = distance_env
+  params.put_bool("SmartCruiseControlMap", scc_map, block=True)
+  params.put_bool("NavLaneChange", nav_lane_change, block=True)
+  controller.enabled = scc_map  # read at construction
+  write_snapshot(params, points=[{"latitude": 37.422, "longitude": -122.084, "distance_m": 40, "velocity": 3.}])  # a tight curve
+  write_osm(params, [(CAR[0] + OSM_NEAR, CAR[1], 3.)])
+  sm = NavSM(10, 100)
+  for _ in range(3):  # the second update reads the params, the third turns
+    controller.update(sm.tick(), True, False, 15., 0., 30.)
+  if scc_map:
+    assert controller.is_active and controller.v_target == 3.  # the curve still wins with SCC-map on
+  elif nav_lane_change:
+    assert controller.is_active and controller.v_target == pytest.approx(16 / 3.6)  # junction only, curves ignored
+  else:
+    assert controller.state == VisionState.disabled and not controller.is_active and controller.output_v_target == V_CRUISE_UNSET
+
+
+def test_nav_lane_change_alone_ignores_curves_without_a_junction(distance_env):
+  controller, params, _ = distance_env
+  params.put_bool("SmartCruiseControlMap", False, block=True)
+  params.put_bool("NavLaneChange", True, block=True)
+  controller.enabled = False
+  write_snapshot(params, points=[{"latitude": 37.422, "longitude": -122.084, "distance_m": 40, "velocity": 3.}])
+  write_osm(params, [(CAR[0] + OSM_NEAR, CAR[1], 3.)])
+  for _ in range(3):
+    controller.update(gps_feed(), True, False, 15., 0., 30.)
+  assert controller.state == VisionState.enabled and not controller.is_active and controller.v_target == 0

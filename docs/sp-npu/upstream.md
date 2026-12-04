@@ -126,7 +126,7 @@ schema 3, i18n 3, del-fork 2, params 1, pick 1 (176).
 | `openpilot/selfdrive/controls/lib/desire_helper.py` | M | +174/-10 | 21 | seam | CH lane-change geometry inline; `LANE_CHANGE_START_TIME` 0.5 to 1.0 for all brands |
 | `openpilot/selfdrive/controls/lib/longcontrol.py` | M | +8/-2 | 4 | inline | `stopping_policy` for longitudinal backends |
 | `openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py` | M | +70/-27 | 20 | tesla | backend tuning inline; ports of 39445 / 39440 |
-| `openpilot/selfdrive/controls/lib/longitudinal_planner.py` | M | +19/-13 | 14 | inline | ports of 39307 / 39445 / 39440; CH lead hand-off, accel cap |
+| `openpilot/selfdrive/controls/lib/longitudinal_planner.py` | M | +19/-13 | 14 | inline | ports of 39307 / 39445 / 39440; CH lead hand-off; `sp-npu: turn-accel-cap` hook (fork `turn_accel_cap.py`, Tesla only) |
 | `openpilot/selfdrive/controls/plannerd.py` | M | +16/-6 | 5 | seam | `create_longitudinal_planner`, traffic arbitrator (C0 seam) |
 | `openpilot/selfdrive/modeld/helpers.py` | M | +4/-4 | 2 | hook | Chestnut loading, selected-model readiness |
 | `openpilot/selfdrive/modeld/modeld.py` | M | +11/-6 | 7 | inline | Tesla `DesireHelper` wiring, CH vetoes on the stock model |

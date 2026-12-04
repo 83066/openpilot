@@ -7,7 +7,8 @@ from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, TurnAccelCap
+from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
+from openpilot.sunnypilot.selfdrive.controls.lib.turn_accel_cap import TurnAccelCap  # sp-npu: turn-accel-cap
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
@@ -42,7 +43,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.fcw = False
     self.dt = dt
     self.curve_speed = CurveSpeed(dt)
-    self.turn_accel_cap = TurnAccelCap(dt)
+    self.turn_accel_cap = TurnAccelCap(CP, dt)  # sp-npu: turn-accel-cap
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -75,7 +76,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
       self.a_cruise = self.output_a_target
       self.curve_speed.reset()
-      self.turn_accel_cap.reset()
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -122,7 +122,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                   (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
-    output_a_target = min(output_a_target, self.turn_accel_cap.update(sm))
+    output_a_target = min(output_a_target, self.turn_accel_cap.update(sm, reset_state))  # sp-npu: turn-accel-cap
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 

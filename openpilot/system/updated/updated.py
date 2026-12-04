@@ -71,6 +71,25 @@ def run(cmd: list[str], cwd: str | None = None) -> str:
   return subprocess.check_output(cmd, cwd=cwd, stderr=subprocess.STDOUT, encoding='utf8')
 
 
+def _format_git_fetch_progress(line: str) -> str | None:
+  match = re.search(r"Receiving objects:\s*(\d+)%.*?(?:\|\s*([\d.]+)\s*(bytes|KiB|MiB|GiB)/s)?", line)
+  if match is None:
+    return None
+
+  percent, speed, unit = match.groups()
+  if speed is None or unit is None:
+    return f"{percent}%"
+
+  speed_bytes = float(speed) * {"bytes": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}[unit]
+  if speed_bytes >= 1_000_000:
+    speed_text = f"{speed_bytes / 1_000_000:.1f} MB/s"
+  elif speed_bytes >= 1_000:
+    speed_text = f"{speed_bytes / 1_000:.0f} KB/s"
+  else:
+    speed_text = f"{speed_bytes:.0f} B/s"
+  return f"{speed_text} {percent}%"
+
+
 def set_consistent_flag(consistent: bool) -> None:
   os.sync()
   consistent_file = Path(os.path.join(FINALIZED, ".overlay_consistent"))
@@ -358,6 +377,7 @@ class Updater:
     cloudlog.info("attempting git fetch inside staging overlay")
 
     self.params.put("UpdaterState", "downloading...", block=True)
+    self.params.put("UpdaterDownloadProgress", "", block=True)
 
     # TODO: cleanly interrupt this and invalidate old update
     set_consistent_flag(False)
@@ -368,8 +388,34 @@ class Updater:
     run(["git", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], OVERLAY_MERGED)
 
     branch = self.target_branch
-    git_fetch_output = run(["git", "fetch", "origin", branch], OVERLAY_MERGED)
+    fetch_cmd = ["git", "fetch", "--progress", "origin", branch]
+    fetch_process = subprocess.Popen(fetch_cmd, cwd=OVERLAY_MERGED, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", bufsize=1)
+    assert fetch_process.stdout is not None
+    output_lines = []
+    line_chars = []
+
+    def handle_fetch_line(line: str) -> None:
+      output_lines.append(line)
+      if progress := _format_git_fetch_progress(line):
+        self.params.put("UpdaterDownloadProgress", progress, block=True)
+
+    while char := fetch_process.stdout.read(1):
+      if char in "\r\n":
+        if line_chars:
+          handle_fetch_line("".join(line_chars))
+          line_chars.clear()
+      else:
+        line_chars.append(char)
+    if line_chars:
+      handle_fetch_line("".join(line_chars))
+
+    return_code = fetch_process.wait()
+    git_fetch_output = "\n".join(output_lines)
+    if return_code != 0:
+      raise subprocess.CalledProcessError(return_code, fetch_cmd, output=git_fetch_output)
     cloudlog.info("git fetch success: %s", git_fetch_output)
+    self.params.put("UpdaterDownloadProgress", "", block=True)
 
     cloudlog.info("git reset in progress")
     # Check out without running the installed LFS client, the new checkout installs its own below
@@ -485,6 +531,7 @@ def main() -> None:
 
       try:
         params.put("UpdaterState", "idle", block=True)
+        params.put("UpdaterDownloadProgress", "", block=True)
         update_successful = (update_failed_count == 0)
         updater.set_params(update_successful, update_failed_count, exception)
       except Exception:

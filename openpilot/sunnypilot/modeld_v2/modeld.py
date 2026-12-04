@@ -347,7 +347,8 @@ def main(demo=False):
   pm = PubMaster(pub_socks)
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
                   "carControl", "controlsState", "lateralDelay", "carStateSP"],
-                 frequency=model.constants.MODEL_FREQ)  # loop runs per camera frame; default 100Hz fails freq_ok
+                 frequency=model.constants.MODEL_FREQ,  # loop runs per camera frame; default 100Hz fails freq_ok
+                 ignore_avg_freq=["carStateSP"])  # sp_fresh: alive / valid only, as gate_sm below (this loop's poll rate, not card's)
   # Post-inference view for DesireHelper / nav_decider; separate so sm.frame and sm.updated advance once per loop.
   # Polled once per loop, which phone-NPU waits can drag under 16 Hz: avg-freq would then fail all_checks and drop every
   # CH gate, so only alive / valid are checked.

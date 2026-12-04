@@ -311,7 +311,8 @@ def main(demo=False):
   pm = PubMaster(pub_socks)
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
                   "carControl", "controlsState", "lateralDelay", "carStateSP"],
-                 frequency=ModelConstants.MODEL_RUN_FREQ)
+                 frequency=ModelConstants.MODEL_RUN_FREQ,
+                 ignore_avg_freq=["carStateSP"])  # DesireHelper's CH gate: polled once per loop, so alive / valid only
 
   publish_state = PublishState()
   params = Params()

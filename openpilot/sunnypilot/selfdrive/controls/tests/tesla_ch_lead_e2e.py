@@ -9,7 +9,10 @@ Scenario 1 uses 12 m/s: from 20 m/s the 2-frame confirmation leaves 40 m, and a 
 Ways this can fail (each is covered by a scenario below):
   - the lead never reaches an MPC (a backend still reads sm['radarState']); it fuses with modelV2.leadsV3 (modelProb > 0) or trips FCW
   - a single-frame close-range pop-in (Dec 4 80 km/h shoulder/adjacent encroachment at 20 m) or a 2-frame close-range pop-in brakes
-  - two kinematically inconsistent glitch frames confirm each other, or a genuine distant highway target (95 m @ 90 km/h) fails to confirm early
+  - a single far frame (70 m @ 80 km/h) brakes; a 2-frame mid-range encroachment (62 -> 40 m @ 80 km/h, TTC 1.8 s) slams -3.5 m/s^2
+  - an aged frame passes the entry floor on its stale distance instead of its age-compensated distance now
+  - two kinematically inconsistent glitch frames confirm each other
+  - a distant highway stopped car at 90 / 100 / 120 km/h fails to confirm early in some 1 Hz frame phase
   - the MPC is fed a CH lead on top of a radar lead that already sees the car (radarState must stay untouched)
   - a blinker / gas / disengage does not yield; a stopped car creeps toward the target when 0x5D9 goes stale; gas does not start the 10 s cooldown
   - a pulling-away target is not released
@@ -178,6 +181,33 @@ def s2_close_range_popins(params, name, cls):
   check(f"[{name}] 2b 2-frame close pop-in (32 -> 20 m @ 80 km/h): no lead, no braking",
         not any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) > -0.3)
 
+  # A single far frame (70 m @ 80 km/h, TTC 3.2 s) that never repeats: one frame never confirms.
+  s = new_sim(params, cls, v0=22.2, gap=70.0)
+  s.frame = (s.clock, 70.0, -22.2)
+  s.run(1.0, frames=False, freeze=True)
+  s.frame = None
+  s.run(1.0, frames=False, freeze=True)
+  check(f"[{name}] 2c single far frame (70 m @ 80 km/h): no lead, no braking",
+        not any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) > -0.3)
+
+  # 2-frame mid-range encroachment (62 -> 40 m @ 80 km/h): kinematically consistent, but TTC 1.8 s would need a -3.5 m/s^2 slam.
+  s = new_sim(params, cls, v0=22.2, gap=62.0)
+  s.frame = (s.clock, 62.0, -22.2)
+  s.run(1.0, frames=False, freeze=True)
+  s.frame = (s.clock, 40.0, -22.2)
+  s.run(1.0, frames=False, freeze=True)
+  check(f"[{name}] 2d 2-frame mid-range encroachment (62 -> 40 m @ 80 km/h, TTC 1.8 s): no lead, no -3.5 slam",
+        not any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) > -0.3)
+
+  # Two 1.0 s old frames @ 80 km/h: raw 97 -> 75 m both pass the 3 s TTC floor (66.7 m), but frame 2 is 52.8 m now (TTC 2.4 s).
+  s = new_sim(params, cls, v0=22.2, gap=97.0)
+  s.frame = (s.clock + int(DT * 1e9) - 1_000_000_000, 97.0, -22.2)
+  s.run(1.0, frames=False, freeze=True)
+  s.frame = (s.clock + int(DT * 1e9) - 1_000_000_000, 75.0, -22.2)
+  s.run(1.0, frames=False, freeze=True)
+  check(f"[{name}] 2e aged frame (1.0 s old, raw 75 m, 52.8 m now @ 80 km/h): age-compensated floor rejects it, no lead",
+        not any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) > -0.3)
+
 
 def s3_kinematic_consistency_and_far_highway(params, name, cls):
   # Two frames 0.8 s apart jumping from 75 m to 38 m at -15 m/s (expected 63 m, error 25 m): must not confirm.
@@ -189,23 +219,18 @@ def s3_kinematic_consistency_and_far_highway(params, name, cls):
   check(f"[{name}] 3a kinematically inconsistent 2-frame jump (75 -> 38 m in 0.8 s): no lead, no braking",
         not any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) > -0.3)
 
-  # Genuine distant stopped car on highway (95 m @ 90 km/h): confirms on frame 2 (~70 m) and starts decelerating early.
-  s = new_sim(params, cls, v0=25.0, gap=95.0)
-  s.run(2.5)
-  check(f"[{name}] 3b distant highway stopped car (95 m @ 90 km/h): confirmed on 2nd frame and braking starts early",
-        any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) <= -1.0)
-
 
 def s4_radar_sees_it(params, name, cls):
   s = new_sim(params, cls, v0=20.0, gap=60.0)
   s.run(3.0, radar=(None, 0.0, 0.7))
   check(f"[{name}] 4 radar leadOne at the same distance: radarState passed to the MPC unchanged",
         all(r.mpc.one[0] and r.mpc.one[3] == float(np.float32(0.7)) and abs(r.mpc.one[1] - r.gap) < 1.0 and not r.mpc.two[0] for r in s.trace))
-  s = new_sim(params, cls, v0=20.0, gap=60.0)
-  s.run(3.0, radar=(100.0, 5.0, 0.0))
+  # Valid distant CH lead (90 -> 70 m @ 20 m/s, TTC 4.5 -> 3.5 s) with a radar lead well beyond CH dx + 12 m.
+  s = new_sim(params, cls, v0=20.0, gap=90.0)
+  s.run(3.0, radar=(130.0, 5.0, 0.0))
   last = s.trace[-1].mpc
   check(f"[{name}] 4b radar leadOne far behind the CH dRel: CH becomes leadOne, radar moves to leadTwo",
-        last.one[0] and last.one[3] == 0.0 and last.one[1] < 60.0 and last.two[0] and abs(last.two[1] - 100.0) < 1e-3)
+        last.one[0] and last.one[3] == 0.0 and last.one[1] < 90.0 and last.two[0] and abs(last.two[1] - 130.0) < 1e-3)
 
 
 def s5_blinker(params, name, cls):
@@ -279,12 +304,30 @@ def s9_param_off(params, name, cls):
         not any(r.inj or r.mpc.one[0] for r in on.trace) and [r.a_cmd for r in on.trace] == [r.a_cmd for r in base.trace])
 
 
+def s10_highway_phase_sweep(params, name, cls):
+  # Stopped car entering the entry window 1.5 s after start; the 1 Hz frame phase sweeps 0..1 s. Entry must confirm on the
+  # 2nd in-window frame (TTC >= 4 s at entry) and braking must start right away.
+  for kph in (90, 100, 120):
+    v0 = kph / 3.6
+    window = min(200.0, max(100.0, v0 * 7.0))
+    for offset in (0.0, 0.25, 0.5, 0.75, 0.95):
+      s = new_sim(params, cls, v0=v0, gap=window + v0 * 1.5)
+      s.next_frame_t = offset
+      s.run(4.0)
+      first = next((i for i, r in enumerate(s.trace) if r.inj), None)
+      ok = first is not None and s.trace[first].gap >= 4.0 * v0 - 1.0
+      ok = ok and min(r.a_cmd for r in s.trace[first:first + 20]) <= -1.0
+      detail = "never" if first is None else f"at {s.trace[first].gap:.0f} m (TTC {s.trace[first].gap / v0:.1f} s)"
+      check(f"[{name}] 10 stopped car @ {kph} km/h, frame phase {offset:.2f} s: early entry {detail}, braking starts", ok)
+
+
 def main():
   with OpenpilotPrefix():
     params = Params()
     for name, cls in BACKENDS:
       for scenario in (s1_stop_behind_unseen_stopped_car, s2_close_range_popins, s3_kinematic_consistency_and_far_highway,
-                       s4_radar_sees_it, s5_blinker, s6_stale_hold_and_gas, s7_target_pulls_away, s8_start_veto, s9_param_off):
+                       s4_radar_sees_it, s5_blinker, s6_stale_hold_and_gas, s7_target_pulls_away, s8_start_veto, s9_param_off,
+                       s10_highway_phase_sweep):
         try:
           scenario(params, name, cls)
         except Exception as e:  # a crash is a failure of that scenario, not of the whole run

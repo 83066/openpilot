@@ -8,14 +8,15 @@ DECIDES whether a CH lead is active and what its dRel / vLead are; it never brak
 that lead to every MPC as radarState.leadOne (modelProb 0: radar-only path, never fused with modelV2.leadsV3, no FCW), and the MPC does
 the following, stopping, jerk and release.
 
-Entry needs speed >= MIN_EGO_SPEED, a closing speed >= MIN_CLOSING, a distant hazard (within MAX_LEAD_DX, outside the close-range entry
-floor, TTC >= MIN_ENTRY_TTC_S) and two distinct kinematically consistent frames. Once active the lead is held through low speed, a
-matched lead speed and a full stop behind a stopped lead. The lead's speed is fixed when its frame is first seen; its distance is
-dead-reckoned from the frame toward now with the ego speed. Hold ends on: driver override / disengage, blinker, lane change,
-auto-overtake, tight curve, stale frame (ACTIVE_MAX_AGE_NS), vision or radar seeing the same or a closer car, target gone, target
-pulling away, or the target far away. A stopped lead while stopped or below MIN_EGO_SPEED is the exception: only the driver (gas,
-override, disengage) or the target itself (gone, pulling away, vision sees it) ends it; 0x5D9 loss, blinker, curve, lane change and
-overtake do not.
+Entry needs speed >= MIN_EGO_SPEED, a closing speed >= MIN_CLOSING, a distant hazard (within the speed-scaled entry window
+_entry_max_dx(), outside the close-range entry floor, TTC >= MIN_ENTRY_TTC_S; distance and TTC age-compensated to now) and two distinct
+kinematically consistent frames. Once active the lead is held through low speed, a matched lead speed and a full stop behind a stopped
+lead. The lead's speed is fixed when its frame is first seen; its distance is dead-reckoned from the frame toward now with the ego
+speed. Hold ends on: driver override / disengage, blinker, lane change, auto-overtake, tight curve, stale frame (ACTIVE_MAX_AGE_NS),
+vision or radar seeing the same or a closer car, target gone, target pulling away, or the target far away (beyond the entry window and
+1.2x the entry distance). A stopped lead while stopped or below MIN_EGO_SPEED is the exception: only the driver (gas, override,
+disengage) or the target itself (gone, pulling away, vision sees it) ends it; 0x5D9 loss, blinker, curve, lane change and overtake do
+not.
 """
 import math
 import time
@@ -32,16 +33,18 @@ PARAM_REFRESH_S = 1.0  # avoid 20 Hz Params disk reads
 MAX_AGE_NS = 1_200_000_000  # entry: 1 Hz 0x5D9 + ~185 ms BLE p95, no ghost tail after the target is gone
 ACTIVE_MAX_AGE_NS = 2_200_000_000  # hold: one missed 1 Hz frame must not drop the lead
 MIN_EGO_SPEED = 3.0  # m/s, entry only
-MAX_LEAD_DX = 100.0  # m, entry only: early highway confirmation for distant slow/stopped cars
+MAX_LEAD_DX = 100.0  # m, entry only: entry window floor at low speed
+MAX_LEAD_DX_HIGHWAY = 200.0  # m, entry only: entry window cap, inside 0x5D9's 255 m range
+ENTRY_MAX_HEADWAY_S = 7.0  # s, entry only: speed-scaled entry window, so a stopped car confirms early at 90-120 km/h in any 1 Hz phase
 MIN_ENTRY_DX = 20.0  # m, entry only: never start a new CH-only lead on a close-range pop-in
 MIN_ENTRY_HEADWAY_S = 1.2  # s, entry only: speed-scaled minimum entry distance (~27 m @ 80 km/h)
-MIN_ENTRY_TTC_S = 1.8  # s, entry only: CH assists early smooth decel, not last-second emergency slams
+MIN_ENTRY_TTC_S = 3.0  # s, entry only: CH assists early smooth decel, not last-second slams (80 km/h @ 40 m = 1.8 s never enters)
 MIN_CLOSING = 0.5  # m/s, entry only
 RECEDING_VX_REL = 0.5  # m/s: hold ends when the target pulls away faster than this
-FAR_DX_FACTOR = 1.2  # hold ends when dx > max(MAX_LEAD_DX, entry dx * this)
+FAR_DX_FACTOR = 1.2  # hold ends when dx > max(_entry_max_dx(), entry dx * this)
 STOP_LEAD_SPEED = 0.5  # m/s: a lead this slow is stopped (exactly 0)
 VISION_COVER_M = 12.0  # radar leadOne at or before 0x5D9 dx + this: vision already sees the car
-HAZARD_TTC_S = 6.0
+HAZARD_TTC_S = ENTRY_MAX_HEADWAY_S  # >= the entry window, so a stopped car inside the window is always a hazard
 HAZARD_DX_MIN, HAZARD_HEADWAY_S = 18.0, 1.8
 BYPASS_CLEARANCE_M = 2.0  # model plan lateral offset from lane center at lead_dx: full vehicle width clears a centered lead
 BYPASS_LANE_FRAC = 0.55   # also clear past the lane boundary on wider lanes
@@ -56,6 +59,10 @@ CRUISE_MARGIN_MS = 1.0  # ignore leads within this of the set speed
 AUTO_OVERTAKE_ACTIVE = (2, 3)  # OvertakeState.OVERTAKING_LEFT / RIGHT
 OVERRULED_COOLDOWN_NS = 10_000_000_000  # driver gas out of a full stop behind the target: no new entry for this long
 AGE_SKEW_NS = 50_000_000  # card sends carStateSP first: SubMaster may pair this cycle's gate with the previous carState
+
+
+def _entry_max_dx(v_ego: float) -> float:
+  return min(MAX_LEAD_DX_HIGHWAY, max(MAX_LEAD_DX, v_ego * ENTRY_MAX_HEADWAY_S))
 
 
 class TeslaChLead:
@@ -287,7 +294,11 @@ class TeslaChLead:
         return self._release("overruled")
       if v_ego < MIN_EGO_SPEED:
         return self._release("slow")
-      if lead_dx > MAX_LEAD_DX or vx_rel > -MIN_CLOSING or v_lead >= v_cruise - CRUISE_MARGIN_MS:
+      # Distance and TTC at now, not at the frame time: an aged frame must not pass the close-range floor on its stale distance.
+      closing = max(0.0, v_ego - v_lead)
+      dx_now = max(0.0, lead_dx - closing * (age_ns * 1e-9))
+      ttc_now = dx_now / max(closing, MIN_CLOSING)
+      if dx_now > _entry_max_dx(v_ego) or vx_rel > -MIN_CLOSING or v_lead >= v_cruise - CRUISE_MARGIN_MS:
         return self._release("no_lead")
 
     # Without a valid radarState the vision state is unknown: never start on a guess, but keep holding what already started.
@@ -299,11 +310,9 @@ class TeslaChLead:
       return self._release("no_radar")
 
     if not self.active:
-      closing = max(0.0, v_ego - v_lead)
-      ttc = lead_dx / max(closing, MIN_CLOSING)
-      if not (ttc <= HAZARD_TTC_S or lead_dx <= max(HAZARD_DX_MIN, v_ego * HAZARD_HEADWAY_S)):
+      if not (ttc_now <= HAZARD_TTC_S or dx_now <= max(HAZARD_DX_MIN, v_ego * HAZARD_HEADWAY_S)):
         return self._release("no_hazard")
-      if lead_dx < max(MIN_ENTRY_DX, v_ego * MIN_ENTRY_HEADWAY_S) or ttc < MIN_ENTRY_TTC_S:
+      if dx_now < max(MIN_ENTRY_DX, v_ego * MIN_ENTRY_HEADWAY_S) or ttc_now < MIN_ENTRY_TTC_S:
         return self._release("too_close")
       sample_ns = now_ns - age_ns
       if frame_id != self._hazard_id:
@@ -325,7 +334,7 @@ class TeslaChLead:
       # Pulling away: end it. Above entry speed and inside the hazard headway keep following (the MPC opens the gap itself):
       # releasing there would re-accelerate at the target and need a fresh 2-frame entry (sawtooth).
       return self._release("receding")
-    elif lead_dx > max(MAX_LEAD_DX, self._enter_dx * FAR_DX_FACTOR):
+    elif lead_dx > max(_entry_max_dx(v_ego), self._enter_dx * FAR_DX_FACTOR):
       return self._release("far")
 
     if new_frame:

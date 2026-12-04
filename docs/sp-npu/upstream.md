@@ -70,7 +70,7 @@ Event union in `openpilot/cereal/log.capnp`:
 
 ## Params
 
-`openpilot/common/params_keys.h`: the fork added 71 keys in 9 `-U0` hunks and deleted 3 upstream keys
+`openpilot/common/params_keys.h`: the fork added 72 keys in 9 `-U0` hunks and deleted 3 upstream keys
 (`AccelBoostSP`, `EnableCopyparty`, `LastGPSPositionLLK`). New keys go into one contiguous `// sp-npu keys` block
 (the first new key creates it), default off, never between upstream keys. Do not delete or retype upstream keys; leave
 unused ones in place. The Tesla flag inventory is in `tesla.md`.
@@ -137,7 +137,7 @@ schema 3, i18n 3, del-fork 2, params 1, pick 1 (173).
 | `openpilot/common/hardware/comma/hardware.h` | M | +6/-0 | 3 | inline | C3XL reports the TIZI device type |
 | `openpilot/common/hardware/comma/hardware.py` | M | +25/-2 | 5 | inline | C3 / C3XL hardware, Wi-Fi power save |
 | `openpilot/common/hardware/usb.py` | M | +12/-2 | 4 | inline | Chestnut runtime USB IDs (via merge `268fbdd10`) |
-| `openpilot/common/params_keys.h` | M | +77/-3 | 9 | params | 71 fork keys in 9 blocks; deletes 3 upstream keys (see Params) |
+| `openpilot/common/params_keys.h` | M | +78/-3 | 9 | params | 72 fork keys in 9 blocks; deletes 3 upstream keys (see Params) |
 | `openpilot/common/transformations/camera.py` | M | +23/-0 | 1 | inline | opt-in Chestnut road stream scaling |
 | `openpilot/selfdrive/assets/fonts/NotoSansCJKsc-Regular.otf` | M | binary | 0 | binary | CJK glyphs for fork UI strings |
 | `openpilot/selfdrive/assets/fonts/NotoSansCJKtc-Regular.otf` | M | binary | 0 | binary | CJK glyphs for fork UI strings |
@@ -186,15 +186,15 @@ schema 3, i18n 3, del-fork 2, params 1, pick 1 (173).
 | `openpilot/selfdrive/ui/sunnypilot/layouts/settings/software.py` | M | +14/-6 | 5 | inline | dev-sp branch compatibility |
 | `openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/lane_change_settings.py` | M | +3/-10 | 3 | inline | nav lane-change toggle; Tesla rechecks moved out |
 | `openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering_sub_layouts/mads_settings.py` | M | +9/-7 | 4 | inline | brake steering preference survives capability loss |
-| `openpilot/selfdrive/ui/sunnypilot/layouts/settings/vehicle/brands/tesla.py` | M | +153/-9 | 12 | seam | Tesla settings page: CH, overtake, traffic, speed limit (C0 seam) |
+| `openpilot/selfdrive/ui/sunnypilot/layouts/settings/vehicle/brands/tesla.py` | M | +159/-9 | 12 | seam | Tesla settings page: CH, overtake, traffic, speed limit (C0 seam) |
 | `openpilot/selfdrive/ui/sunnypilot/mici/layouts/settings.py` | M | +5/-0 | 2 | hook | mici Tesla settings entry |
 | `openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py` | M | +4/-0 | 4 | tesla | `TrafficControlRenderer` (compact) |
 | `openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py` | M | +11/-0 | 5 | seam | `TrafficControlRenderer`, CH lane card, model status line (`model_status.py`) (C0 seam) |
 | `openpilot/selfdrive/ui/sunnypilot/onroad/model_renderer.py` | M | +26/-0 | 4 | inline | CH 0x239 lane overlay styles |
 | `openpilot/selfdrive/ui/sunnypilot/ui_state.py` | M | +7/-7 | 7 | inline | model readiness, brightness, Tesla switches |
 | `openpilot/selfdrive/ui/translations/app.pot` | M | +125/-0 | 1 | i18n | fork strings |
-| `openpilot/selfdrive/ui/translations/app_zh-CHS.po` | M | +1072/-5 | 7 | i18n | fork strings (zh-CHS) |
-| `openpilot/selfdrive/ui/translations/app_zh-CHT.po` | M | +1072/-5 | 7 | i18n | fork strings (zh-CHT) |
+| `openpilot/selfdrive/ui/translations/app_zh-CHS.po` | M | +1078/-5 | 7 | i18n | fork strings (zh-CHS) |
+| `openpilot/selfdrive/ui/translations/app_zh-CHT.po` | M | +1078/-5 | 7 | i18n | fork strings (zh-CHT) |
 | `openpilot/selfdrive/ui/ui_state.py` | M | +17/-5 | 8 | seam | legacy experimental flag from the backend session (C0 seam) |
 | `openpilot/sunnypilot/SConscript` | M | +1/-2 | 1 | build | `legacy_mpc` build; locationd dropped (2112 pre-port) |
 | `openpilot/sunnypilot/common/transformations/SConscript` | D | +0/-4 | 1 | del-port | sunnypilot#2112 pre-port (`2f22fe43a`) |

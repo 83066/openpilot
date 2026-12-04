@@ -34,6 +34,22 @@ starts the existing SP lane-change state machine. Both navigation-triggered and
 driver-initiated lane changes use the same permissive CH gate: missing/stale data
 and states 0/2/3/4 do not block; only fresh explicit CH blocks stop initiation.
 
+## Navigation lane approach (`NavSideLaneChange`)
+
+Fallback for the AMap lane advice, which had no junction lane list ("link lanes only") 78% of the time in the
+2026-12-04 logs. Off by default; needs `NavLaneChange` and CH CAN lane presence (`lanesFresh`). Pure policy in
+`nav_side_lane.py`; the Tesla stalk arbiter owns the tap as `Owner.NAV_SIDE`.
+
+- Move: for a turn (Valhalla 10–15) or an exit / fork / slight turn (9, 16, 18–21, 23, 24) with a lane on its side,
+  at 20 km/h or more and `max(80 m, 3 s)` ≤ distance ≤ `clamp(25 s, 250 m, 800 m)`, request one lane change toward it.
+  Each move passes the route-advice gates (`advice_allowed`), so taps keep `SPACING_NS` and the CH `ROUTE_ADVICE` policy.
+- Exit: from the outermost lane (no lane on that side), signal an exit / fork / slight-turn maneuver once within
+  `max(80 m, 6 s)`, under the `JUNCTION_TURN` CH policy. Ordinary turns from the outermost lane stay with the
+  junction-turn tap.
+- A driver stalk, steering or opposite blinker during the tap pauses the approach until the next junction
+  (`junction_m`, or a distance 50 m longer without it). A nonzero route advice direction always wins.
+- Window constants are design choices, not rlog statistics (`shortcut:` in the module).
+
 ## CH availability gate
 
 `TeslaLanePermissionCheck` checks `0x247.DAS_laneChangeState`, little-endian

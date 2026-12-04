@@ -429,7 +429,7 @@ ESP32 实际转发的 ID / 频率 / 丢包、蓝牙延迟和车辆实际灯光�
 |---|---|---|---|---|---|
 | NONE / DRIVER | 无 / 物理拨杆 | - (IDLE) | - | - | 仅当灭灯取消（lane_change / obstacle_abort）时 |
 | CH | 0x24A 克隆（脉冲由 TeslaChTurnSignals 计时，起于 WAIT_LIT） | - | 起灯后 | 灯亮 | 完成变道取消 |
-| NAV_LC / NAV_TURN / ADVICE | 导航变道 / 路口转弯 / 路线建议 | 发 0x249 起始脉冲 | 脉冲结束、灯未亮 | 灯已亮（lease 续期、可 stop 取消） | lane_change / obstacle_abort / stop 取消 |
+| NAV_LC / NAV_TURN / ADVICE / NAV_SIDE | 导航变道 / 路口转弯 / 路线建议 / 导航提前变道 | 发 0x249 起始脉冲 | 脉冲结束、灯未亮 | 灯已亮（lease 续期、可 stop 取消） | lane_change / obstacle_abort / stop 取消 |
 | OVERTAKE | 自动超车 | 发 0x249 起始脉冲 | 同上 | 同上 | lane_change / obstacle_abort |
 
 转移：任一起始源 -> PULSE（清取消，抢占当前 owner）；脉冲结束 / 释放 -> WAIT_LIT 或 LIT；灯亮 -> LIT；灯灭 / 对侧亮 / 2 s 未亮 -> NONE（nav lease 或 stop 资格仍在时延后）；完成变道、障碍撤销、停车 -> CANCELLING，取消结束 -> 回到原 phase；物理拨杆 -> DRIVER。PULSE 期间到来的取消请求被丢弃（起始脉冲占用拨杆）。

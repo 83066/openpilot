@@ -79,6 +79,11 @@ class TeslaSettings(BrandSettings):
       param="BydRouteLaneSignals", title=lambda: tr("BYD Map Lane Recommendation Signals"),
       description=lambda: tr("Requires Nav Model Turn Signals, a matched map lane and fresh Tesla side clearance."),
     )
+    self.nav_side_lane_change = toggle_item_sp(
+      param="NavSideLaneChange", title=lambda: tr("Nav Lane Approach"),
+      description=lambda: tr("Before a route turn or exit, change one lane at a time toward its side; from the outermost lane, signal the exit once. " +
+                             "Requires Nav Model Turn Signals and CH CAN Frames. Driver input pauses it until the next junction."),
+    )
     self.can_toggles = {
       key: toggle_item_sp(title=lambda t=title: tr(t), description=lambda d=description: tr(d), param=key)
       for key, title, description in CAN_ROWS
@@ -115,7 +120,7 @@ class TeslaSettings(BrandSettings):
                        self.speed_enabled, self.step, self.policy, self.offset_type, self.offset_value, self.offset_max,
                        self.ch_long_safety],
       tr_noop("Lateral/CAN"): self._can_items(),
-      tr_noop("Navigation"): [self.byd_route_signals],
+      tr_noop("Navigation"): [self.byd_route_signals, self.nav_side_lane_change],
       tr_noop("Other"): [self.nav_lane_change, self.coop_steering_toggle, self.mads_screen_button, self.blindspot_ambient_toggle,
                 self.blindspot_ambient_day_brightness, self.blindspot_ambient_brightness, c.touch_longitudinal_switch, c.ap_hybrid,
                 c.dynamic_ap_longitudinal, c.dynamic_auto_stock, c.blinker_to_sp, c.curve_to_sp, c.speed_high, c.speed_low],
@@ -149,7 +154,8 @@ class TeslaSettings(BrandSettings):
     self.auto_overtake_min_speed.action_item.set_enabled(overtake_allowed and ui_state.params.get_bool("TeslaAutoOvertake"))
 
   def update_navigation(self):
-    self.byd_route_signals.action_item.set_enabled(ui_state.is_offroad() and ui_state.params.get_bool("NavLaneChange"))
+    for item in (self.byd_route_signals, self.nav_side_lane_change):
+      item.action_item.set_enabled(ui_state.is_offroad() and ui_state.params.get_bool("NavLaneChange"))
 
   def update_settings(self):
     # The brand landing page contains only links; each open section refreshes its own controls.

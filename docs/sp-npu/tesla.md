@@ -115,6 +115,7 @@ tests and flag land in one commit that `git revert` undoes.
 | `LaneChangeRecheck` | 1 | obstacle recheck during a lane change | tighten only |
 | `NavLaneChange` | 0 | navigation lane changes | |
 | `BydRouteLaneSignals` | 0 | route lane-advice turn signals | |
+| `NavSideLaneChange` | 0 | navigation lane approach and exit signal (`nav_side_lane.py`) | needs `NavLaneChange`, CH lanes |
 | `TeslaBlindspotAmbientEnabled` | 0 | blind-spot ambient light (`ambient_lighting.py`) | TX; brightness keys 30 / 100 |
 | `TeslaSpeedLimitEnabled` | 1 | Tesla speed-limit follow (card adapter) | default on: pre-rule exception |
 | `TeslaSpeedLimitStep`, `TeslaSpeedLimitPolicy`, `TeslaSpeedLimitOffsetType`, `TeslaSpeedLimitValueOffset`, `TeslaSpeedLimitOffsetMaxSpeed` | 1, 3, 0, 0, 0 | speed-limit options | |

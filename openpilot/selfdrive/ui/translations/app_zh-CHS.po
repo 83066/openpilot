@@ -1894,6 +1894,12 @@ msgstr "按高德推荐车道打灯"
 msgid "Requires Nav Model Turn Signals, a matched map lane and fresh Tesla side clearance."
 msgstr "需开启导航模型自动打灯，且地图车道匹配、Tesla 确认相邻车道可变道。"
 
+msgid "Nav Lane Approach"
+msgstr "导航提前变道"
+
+msgid "Before a route turn or exit, change one lane at a time toward its side; from the outermost lane, signal the exit once. Requires Nav Model Turn Signals and CH CAN Frames. Driver input pauses it until the next junction."
+msgstr "路线转弯或出口前，向该侧逐条变道；已在最外侧车道时，打一次出口灯。需开启导航模型自动打灯和 CH CAN 报文。驾驶员介入后暂停到下一个路口。"
+
 msgid "Route: Move left"
 msgstr "选道：向左并一条"
 

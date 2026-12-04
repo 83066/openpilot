@@ -208,9 +208,11 @@ class TeslaCardAdapter:
     config = self._pending_ch_config  # one atomic read; a newer snapshot is applied on the next call
     if config is None or config is self._applied_ch_config:
       return
-    nav_enabled, checks, near_side_raw, ch_enabled, turn_signal, overtake_min_speed_kph, advice_enabled, lane_turn_speed_limit, auto_overtake = config
+    (nav_enabled, checks, near_side_raw, ch_enabled, turn_signal, overtake_min_speed_kph, advice_enabled, lane_turn_speed_limit,
+     nav_side_enabled, auto_overtake) = config
     self.turn_signals.nav_enabled = nav_enabled
     self.turn_signals.route_advice_enabled = advice_enabled
+    self.turn_signals.nav_side_enabled = nav_side_enabled
     self.turn_signals.lane_turn_speed_limit = lane_turn_speed_limit
     self.turn_signals.auto_overtake.set_min_speed_kph(overtake_min_speed_kph)
     self.lane_gate.apply_config(checks, near_side_raw)
@@ -231,7 +233,8 @@ class TeslaCardAdapter:
       # auto_overtake stays last: callers read _applied_ch_config[-1]
       self._pending_ch_config = (params.get_bool("NavLaneChange"), checks, near_side_raw,
                                  params.get_bool("TeslaChCan"), turn_signal, min_speed_kph,
-                                 params.get_bool("BydRouteLaneSignals"), lane_turn_limit, params.get_bool("TeslaAutoOvertake"))
+                                 params.get_bool("BydRouteLaneSignals"), lane_turn_limit, params.get_bool("NavSideLaneChange"),
+                                 params.get_bool("TeslaAutoOvertake"))
       self.nav_param_ns = now_ns
     if self.enabled and not self._startup_configured:
       update_config = getattr(getattr(self.car_interface, "CS", None), "update_config", None)

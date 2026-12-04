@@ -4,6 +4,7 @@ TURN_* are the turns the blinker signals (nav_lane_change, ch_lane_gate). ROUTE_
 route needs at an upcoming junction (route_lane_policy), so they are wider and are not the same sets.
 """
 TURN_RIGHT, TURN_LEFT = (10, 11, 12), (13, 14, 15)  # right/sharp right/U-turn right, U-turn/sharp left/left
+EXIT_RIGHT, EXIT_LEFT = (9, 18, 20, 23), (16, 19, 21, 24)  # slight / ramp / exit / stay right, and the left ones (NavSideLaneChange)
 
 ROUTE_LEFT = frozenset((6, 13, 14, 15, 16, 19, 21, 24, 38))
 ROUTE_RIGHT = frozenset((5, 9, 10, 11, 12, 18, 20, 23, 37))

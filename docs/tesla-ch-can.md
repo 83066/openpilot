@@ -274,11 +274,11 @@ CH GPS: 等待报文
 - 距离与速度：前车速度在该帧第一次出现时固定（`vEgo + vxRel`，< 0.5 m/s 视为静止 0）；`dRel` 从帧时刻按自车速度推算到当前。
 - 输入与时间戳：`carStateSP.teslaLaneGate` 的 `chEnabled`、`carLogMux4Fresh`、`carLogMux4MonoTime`（`CLOCK_BOOTTIME`）、`leadTargetDx`、
   `leadTargetVxRel(Valid)`、`autoOvertakeState`；以 `sm.logMonoTime['carState']` 计算帧龄（进入 ≤ 1.2 s、保持 ≤ 2.2 s），实车与回放一致。
-- 进入：`vEgo ≥ 3 m/s`、接近速度 `≥ 0.5 m/s`、`0 < Dx ≤ 80 m`、前车速度比设定速度低 1 m/s 以上、危险判定（`ttc ≤ 6 s` 或
-  `Dx ≤ max(18 m, 1.8 s·vEgo)`）、2 s 内两帧不同样本确认（或 `Dx ≤ 30 m`、`ttc ≤ 3 s`、帧龄 ≤ 0.6 s 的单帧快通道）、`radarState` 有效且
-  未看到这辆车、模型规划没有从侧面绕开它。
+- 进入：`vEgo ≥ 3 m/s`、接近速度 `≥ 0.5 m/s`、`max(20 m, 1.2 s·vEgo) ≤ Dx ≤ 100 m`、前车速度比设定速度低 1 m/s 以上、危险判定（`ttc ≤ 6 s` 或
+  `Dx ≤ max(18 m, 1.8 s·vEgo)`）且 `ttc ≥ 1.8 s`、两帧不同 `0x5D9 mux 4`（间隔 `0.2–2.0 s` 且第 2 帧距离与帧间相对速度积分一致，容差 `max(8 m, 6·dt m)`）确认、
+  `radarState` 有效且未看到这辆车、模型规划没有从侧面绕开它。无单帧快通道：近距突现或邻车道轻微压线瞬态交给视觉大模型和原车 AEB，不触发 `0x5D9` 急刹。
 - 让行：油门、override、退出、转向灯、变道、自动超车、`|curvature| > 0.005`、帧过期、雷达/视觉看到同一辆或更近的车、目标消失、
-  目标远离（`vxRel > 0.5 m/s` 且低于 3 m/s 或在危险车距外；在车距内继续跟随，由 MPC 拉开距离，避免锯齿）、`Dx > max(80 m, 1.2·进入距离)`。
+  目标远离（`vxRel > 0.5 m/s` 且低于 3 m/s 或在危险车距外；在车距内继续跟随，由 MPC 拉开距离，避免锯齿）、`Dx > max(100 m, 1.2·进入距离)`。
 - 例外：跟停在静止 CH 前车后（已静止或低于 3 m/s）时，0x5D9 丢失、转向灯、弯道、变道和超车状态都不释放，只有驾驶员或目标本身结束；
   从这种停车中踩油门离开后 10 s 内不再进入。此时交通灯绿灯起步被 `FinalPlanArbitrator.start_veto`（= `TeslaChLead.start_veto`）否决。
 - 已知限制：DEC 模式选择和 E2E 前车提示仍读真实 `radarState`；停车距离按 MPC 的正常停车距离，不再有额外 8 m 余量；`0x5D9` 只有 1 Hz，

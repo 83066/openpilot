@@ -1,17 +1,21 @@
 """Tesla CH 0x5D9 lead for the MPC (TeslaChLongSafety param, opt-in; needs TeslaChCan).
 
-A backup for when the vision model / radar misses, or clearly overestimates the distance to, a slower or stopped in-lane vehicle that
-the 1 Hz 0x5D9 mux 4 report still sees. This module only DECIDES whether a CH lead is active and what its dRel / vLead are; it never
-brakes. LongitudinalPlannerSP.effective_radar_state() hands that lead to every MPC as radarState.leadOne (modelProb 0: radar-only
-path, never fused with modelV2.leadsV3, no FCW), and the MPC does the following, stopping, jerk and release.
+A comfort/safety assist for when the vision model / radar reacts late to, or misses, a farther slower or stopped in-lane vehicle that
+the 1 Hz 0x5D9 mux 4 report already sees. Close-range in-lane cars are handled by the vision model (and emergencies by stock AEB), so
+new CH-only entries are restricted to distant targets confirmed across two kinematically consistent 0x5D9 frames; single-frame or
+close-range pop-ins (such as an adjacent-lane vehicle slightly encroaching on the lane line) never trigger CH braking. This module only
+DECIDES whether a CH lead is active and what its dRel / vLead are; it never brakes. LongitudinalPlannerSP.effective_radar_state() hands
+that lead to every MPC as radarState.leadOne (modelProb 0: radar-only path, never fused with modelV2.leadsV3, no FCW), and the MPC does
+the following, stopping, jerk and release.
 
-Entry needs speed >= MIN_EGO_SPEED, a closing speed >= MIN_CLOSING, a hazard and a confirmation (two distinct frames, or one urgent
-fresh frame). Once active the lead is held through low speed, a matched lead speed and a full stop behind a stopped lead. The lead's
-speed is fixed when its frame is first seen; its distance is dead-reckoned from the frame toward now with the ego speed. Hold ends on:
-driver override / disengage, blinker, lane change, auto-overtake, tight curve, stale frame (ACTIVE_MAX_AGE_NS), vision or radar seeing
-the same or a closer car, target gone, target pulling away, or the target far away. A stopped lead while stopped or below
-MIN_EGO_SPEED is the exception: only the driver (gas, override, disengage) or the target itself (gone, pulling away, vision sees it)
-ends it; 0x5D9 loss, blinker, curve, lane change and overtake do not.
+Entry needs speed >= MIN_EGO_SPEED, a closing speed >= MIN_CLOSING, a distant hazard (within MAX_LEAD_DX, outside the close-range entry
+floor, TTC >= MIN_ENTRY_TTC_S) and two distinct kinematically consistent frames. Once active the lead is held through low speed, a
+matched lead speed and a full stop behind a stopped lead. The lead's speed is fixed when its frame is first seen; its distance is
+dead-reckoned from the frame toward now with the ego speed. Hold ends on: driver override / disengage, blinker, lane change,
+auto-overtake, tight curve, stale frame (ACTIVE_MAX_AGE_NS), vision or radar seeing the same or a closer car, target gone, target
+pulling away, or the target far away. A stopped lead while stopped or below MIN_EGO_SPEED is the exception: only the driver (gas,
+override, disengage) or the target itself (gone, pulling away, vision sees it) ends it; 0x5D9 loss, blinker, curve, lane change and
+overtake do not.
 """
 import math
 import time
@@ -28,7 +32,10 @@ PARAM_REFRESH_S = 1.0  # avoid 20 Hz Params disk reads
 MAX_AGE_NS = 1_200_000_000  # entry: 1 Hz 0x5D9 + ~185 ms BLE p95, no ghost tail after the target is gone
 ACTIVE_MAX_AGE_NS = 2_200_000_000  # hold: one missed 1 Hz frame must not drop the lead
 MIN_EGO_SPEED = 3.0  # m/s, entry only
-MAX_LEAD_DX = 80.0  # m, entry only
+MAX_LEAD_DX = 100.0  # m, entry only: early highway confirmation for distant slow/stopped cars
+MIN_ENTRY_DX = 20.0  # m, entry only: never start a new CH-only lead on a close-range pop-in
+MIN_ENTRY_HEADWAY_S = 1.2  # s, entry only: speed-scaled minimum entry distance (~27 m @ 80 km/h)
+MIN_ENTRY_TTC_S = 1.8  # s, entry only: CH assists early smooth decel, not last-second emergency slams
 MIN_CLOSING = 0.5  # m/s, entry only
 RECEDING_VX_REL = 0.5  # m/s: hold ends when the target pulls away faster than this
 FAR_DX_FACTOR = 1.2  # hold ends when dx > max(MAX_LEAD_DX, entry dx * this)
@@ -36,12 +43,13 @@ STOP_LEAD_SPEED = 0.5  # m/s: a lead this slow is stopped (exactly 0)
 VISION_COVER_M = 12.0  # radar leadOne at or before 0x5D9 dx + this: vision already sees the car
 HAZARD_TTC_S = 6.0
 HAZARD_DX_MIN, HAZARD_HEADWAY_S = 18.0, 1.8
-URGENT_DX, URGENT_TTC_S = 30.0, 3.0  # single-frame fast path
-URGENT_MAX_AGE_NS = 600_000_000  # an older frame never starts on a single report
 BYPASS_CLEARANCE_M = 2.0  # model plan lateral offset from lane center at lead_dx: full vehicle width clears a centered lead
 BYPASS_LANE_FRAC = 0.55   # also clear past the lane boundary on wider lanes
 BYPASS_X_MIN, BYPASS_X_MAX = 5.0, 30.0  # m
+CONFIRM_MIN_GAP_NS = 200_000_000  # burst/duplicate frames closer than this do not confirm
 CONFIRM_MAX_GAP_NS = 2_000_000_000  # two distinct hazard frames must be this close
+CONFIRM_DX_TOL_M = 8.0  # m: kinematic distance tolerance between confirmation frames
+CONFIRM_DX_RATE_TOL = 6.0  # m/s: extra tolerance per second of gap (covers hard lead braking)
 FALLBACK_MIN_GAP_NS = 800_000_000  # gate without carLogMux4MonoTime: a changed reading at least this late counts as a new frame
 MAX_CURVATURE = 0.005  # 1/m
 CRUISE_MARGIN_MS = 1.0  # ignore leads within this of the set speed
@@ -87,6 +95,8 @@ class TeslaChLead:
   def _reset_confirm(self) -> None:
     self._hazard_id = None
     self._hazard_ns = 0
+    self._hazard_dx = 0.0
+    self._hazard_vx_rel = 0.0
     self._confirmed = False
 
   def _release(self, reason: str, *, reset_confirm: bool = True) -> bool:
@@ -293,12 +303,21 @@ class TeslaChLead:
       ttc = lead_dx / max(closing, MIN_CLOSING)
       if not (ttc <= HAZARD_TTC_S or lead_dx <= max(HAZARD_DX_MIN, v_ego * HAZARD_HEADWAY_S)):
         return self._release("no_hazard")
+      if lead_dx < max(MIN_ENTRY_DX, v_ego * MIN_ENTRY_HEADWAY_S) or ttc < MIN_ENTRY_TTC_S:
+        return self._release("too_close")
       sample_ns = now_ns - age_ns
       if frame_id != self._hazard_id:
-        self._confirmed = self._hazard_id is not None and 0 < sample_ns - self._hazard_ns <= CONFIRM_MAX_GAP_NS
-        self._hazard_id, self._hazard_ns = frame_id, sample_ns
-      urgent = lead_dx <= URGENT_DX and ttc <= URGENT_TTC_S and 0 <= age_ns <= URGENT_MAX_AGE_NS
-      if not self._confirmed and not urgent:
+        dt_ns = sample_ns - self._hazard_ns if self._hazard_id is not None else 0
+        if self._hazard_id is None or dt_ns <= 0 or dt_ns > CONFIRM_MAX_GAP_NS:
+          self._confirmed = False
+          self._hazard_id, self._hazard_ns, self._hazard_dx, self._hazard_vx_rel = frame_id, sample_ns, lead_dx, vx_rel
+        elif dt_ns >= CONFIRM_MIN_GAP_NS:
+          dt_s = dt_ns * 1e-9
+          expected_dx = self._hazard_dx + 0.5 * (self._hazard_vx_rel + vx_rel) * dt_s
+          tol = max(CONFIRM_DX_TOL_M, CONFIRM_DX_RATE_TOL * dt_s)
+          self._confirmed = abs(lead_dx - expected_dx) <= tol
+          self._hazard_id, self._hazard_ns, self._hazard_dx, self._hazard_vx_rel = frame_id, sample_ns, lead_dx, vx_rel
+      if not self._confirmed:
         self.reason = "confirming"
         return False
       self.active, self._enter_dx, self._confirmed = True, lead_dx, True

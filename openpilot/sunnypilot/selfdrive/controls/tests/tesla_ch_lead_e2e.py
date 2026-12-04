@@ -8,7 +8,8 @@ Scenario 1 uses 12 m/s: from 20 m/s the 2-frame confirmation leaves 40 m, and a 
 
 Ways this can fail (each is covered by a scenario below):
   - the lead never reaches an MPC (a backend still reads sm['radarState']); it fuses with modelV2.leadsV3 (modelProb > 0) or trips FCW
-  - a stale / single non-urgent frame brakes; an urgent fresh frame does not
+  - a single-frame close-range pop-in (Dec 4 80 km/h shoulder/adjacent encroachment at 20 m) or a 2-frame close-range pop-in brakes
+  - two kinematically inconsistent glitch frames confirm each other, or a genuine distant highway target (95 m @ 90 km/h) fails to confirm early
   - the MPC is fed a CH lead on top of a radar lead that already sees the car (radarState must stay untouched)
   - a blinker / gas / disengage does not yield; a stopped car creeps toward the target when 0x5D9 goes stale; gas does not start the 10 s cooldown
   - a pulling-away target is not released
@@ -158,17 +159,41 @@ def s1_stop_behind_unseen_stopped_car(params, name, cls):
   check(f"{tag}: no hard braking beyond -3.5 m/s^2", min(r.a_cmd for r in s.trace) >= -3.5)
 
 
-def s2_old_urgent_frame(params, name, cls):
-  s = new_sim(params, cls, v0=20.0, gap=25.0)
-  s.run(0.4, frames=True, frame_age_s=0.7)
-  check(f"[{name}] 2 urgent frame older than 0.6 s: no lead, no braking", not any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) > -0.3)
+def s2_close_range_popins(params, name, cls):
+  # Exact Dec 4 incident: 79.7 km/h, single 0x5D9 frame at 20.06 m / -22.2 m/s, gone 0.55 s later.
+  s = new_sim(params, cls, v0=22.14, gap=20.06)
+  s.frame = (s.clock, 20.06, -22.2)
+  s.run(0.55, frames=False, freeze=True)
+  s.frame = None
+  s.run(0.3, frames=False, freeze=True)
+  check(f"[{name}] 2a Dec 4 single-frame close pop-in (20 m @ 80 km/h): no lead, no braking",
+        not any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) > -0.3)
+
+  # Even a 2-frame close-range encroaching adjacent-lane truck (32 m -> 20 m @ 80 km/h, TTC < 1.8 s) must not trigger CH-only braking.
+  s = new_sim(params, cls, v0=22.2, gap=32.2)
+  s.frame = (s.clock, 32.2, -22.2)
+  s.run(0.55, frames=False, freeze=True)
+  s.frame = (s.clock, 20.0, -22.2)
+  s.run(0.55, frames=False, freeze=True)
+  check(f"[{name}] 2b 2-frame close pop-in (32 -> 20 m @ 80 km/h): no lead, no braking",
+        not any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) > -0.3)
 
 
-def s3_fresh_urgent_frame(params, name, cls):
-  s = new_sim(params, cls, v0=20.0, gap=25.0)
-  s.run(1.0)
-  check(f"[{name}] 3 fresh urgent frame (25 m, TTC 1.25 s): lead injected and braking starts",
-        any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) <= -1.5)
+def s3_kinematic_consistency_and_far_highway(params, name, cls):
+  # Two frames 0.8 s apart jumping from 75 m to 38 m at -15 m/s (expected 63 m, error 25 m): must not confirm.
+  s = new_sim(params, cls, v0=15.0, gap=75.0)
+  s.frame = (s.clock, 75.0, -15.0)
+  s.run(0.8, frames=False, freeze=True)
+  s.frame = (s.clock, 38.0, -15.0)
+  s.run(0.5, frames=False, freeze=True)
+  check(f"[{name}] 3a kinematically inconsistent 2-frame jump (75 -> 38 m in 0.8 s): no lead, no braking",
+        not any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) > -0.3)
+
+  # Genuine distant stopped car on highway (95 m @ 90 km/h): confirms on frame 2 (~70 m) and starts decelerating early.
+  s = new_sim(params, cls, v0=25.0, gap=95.0)
+  s.run(2.5)
+  check(f"[{name}] 3b distant highway stopped car (95 m @ 90 km/h): confirmed on 2nd frame and braking starts early",
+        any(r.inj for r in s.trace) and min(r.a_cmd for r in s.trace) <= -1.0)
 
 
 def s4_radar_sees_it(params, name, cls):
@@ -206,13 +231,17 @@ def s6_stale_hold_and_gas(params, name, cls):
   s.run(0.2, gas=True, override=True, frames=False)
   s.run(1.0, frames=False)
   check(f"[{name}] 6b driver gas: lead released", not any(r.inj for r in s.trace[n + 2:n + 5]))
-  s.v, s.gap, s.a, s.v_lead = 10.0, 25.0, 0.0, (lambda t: 0.0)  # urgent scene right after the gas
+  s.run(6.0, frames=False, freeze=True)
+  s.v, s.gap, s.a, s.v_lead = 12.0, 55.0, 0.0, (lambda t: 0.0)  # valid distant 2-frame target still inside the 10 s cooldown
   s.frame, s.next_frame_t = None, s.t
   n = len(s.trace)
-  s.run(9.0, freeze=True)
+  s.run(2.5)
   check(f"[{name}] 6c no re-entry for 10 s after gas out of the full stop", not any(r.inj for r in s.trace[n:]))
+  s.run(1.5, frames=False, freeze=True)
+  s.v, s.gap, s.a, s.v_lead = 12.0, 55.0, 0.0, (lambda t: 0.0)
+  s.frame, s.next_frame_t = None, s.t
   n = len(s.trace)
-  s.run(3.0, freeze=True)
+  s.run(2.5)
   check(f"[{name}] 6d re-entry allowed after the cooldown", any(r.inj for r in s.trace[n:]))
 
 
@@ -254,8 +283,8 @@ def main():
   with OpenpilotPrefix():
     params = Params()
     for name, cls in BACKENDS:
-      for scenario in (s1_stop_behind_unseen_stopped_car, s2_old_urgent_frame, s3_fresh_urgent_frame, s4_radar_sees_it, s5_blinker,
-                       s6_stale_hold_and_gas, s7_target_pulls_away, s8_start_veto, s9_param_off):
+      for scenario in (s1_stop_behind_unseen_stopped_car, s2_close_range_popins, s3_kinematic_consistency_and_far_highway,
+                       s4_radar_sees_it, s5_blinker, s6_stale_hold_and_gas, s7_target_pulls_away, s8_start_veto, s9_param_off):
         try:
           scenario(params, name, cls)
         except Exception as e:  # a crash is a failure of that scenario, not of the whole run

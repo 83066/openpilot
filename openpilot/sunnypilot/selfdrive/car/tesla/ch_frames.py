@@ -222,8 +222,8 @@ class ChFrameIntake:
     if message.checksum and not valid_tesla_checksum(address, data):
       if message.counter:
         self.gate.rejected_frames += 1
-      elif stamp_ns >= self._stamps.get(key, 0):  # a corrupt road context also invalidates an older cached one
-        self._stamps.pop(key, None)
+      elif stamp_ns >= self._stamps.get(key, 0):  # a corrupt road context invalidates an older cached one and keeps the order floor
+        self._stamps[key] = stamp_ns
         gate.drop(key)
       return
     if message.counter:

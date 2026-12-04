@@ -876,6 +876,16 @@ class TestRoadContextOrder(TestCase):
     adapter.observe_can([(BASE + 200 * MS, [(0x238, corrupt, CH)])], now_ns=BASE + 200 * MS)  # a newer one still drops it
     self.assertIsNone(adapter.lane_gate.snapshot(BASE + 200 * MS).ordinaryRoad)
 
+  def test_corrupt_0x238_keeps_the_order_floor(self):
+    adapter = make_adapter()
+    corrupt = ORDINARY_ROAD[:7] + bytes(((ORDINARY_ROAD[7] + 1) & 0xFF,))
+    adapter.observe_can([(BASE + 100 * MS, [(0x238, ORDINARY_ROAD, CH)])], now_ns=BASE + 100 * MS)
+    adapter.observe_can([(BASE + 200 * MS, [(0x238, corrupt, CH)])], now_ns=BASE + 200 * MS)  # drops the road context
+    adapter.observe_can([(BASE + 150 * MS, [(0x238, ORDINARY_ROAD, CH)])], now_ns=BASE + 210 * MS)  # an older valid one arrives late
+    self.assertIsNone(adapter.lane_gate.snapshot(BASE + 210 * MS).ordinaryRoad)
+    adapter.observe_can([(BASE + 300 * MS, [(0x238, ORDINARY_ROAD, CH)])], now_ns=BASE + 300 * MS)  # a newer valid one is used
+    self.assertTrue(adapter.lane_gate.snapshot(BASE + 300 * MS).ordinaryRoad)
+
 
 class TestManualTurnNearSide(TestCase):
   def test_near_side_target_never_blocks_manual_turn(self):

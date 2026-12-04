@@ -46,14 +46,20 @@ class ChCompanionRelay:
       self._publish(ble_message(source, frame, received_ns))
 
 
+def lane_raw_key(raw: dict) -> dict:
+  """The companion lane report without its request id and ages: a steady report logs once."""
+  return {k: v for k, v in raw.items() if k != "req" and not k.endswith("_age_ms")}
+
+
 def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
-  sm = messaging.SubMaster(['deviceState', 'carState', 'carStateSP', 'modelV2'])
+  sm = messaging.SubMaster(['deviceState', 'carState', 'carStateSP', 'modelV2', 'navStateSP'])
   pm = messaging.PubMaster(["routeLaneAdvice"])
   tracker = LaneShadow()
   started = False
   output = Path(Paths.shm_path()) / "xlink_lane_shadow.json"
   previous = None
   written = 0
+  raw_key = None
   while True:
     sm.update(100)
     if sm.updated['deviceState'] or sm.updated['carState']:
@@ -77,15 +83,19 @@ def sample_loop(ch_gps: ChGpsBridge, pusher: XlinkCompanionGpsPusher) -> None:
       continue
     now = ch_gps.clock_ns()
     report = pusher.lane_observation
+    if report and isinstance(report[1], dict) and (key := lane_raw_key(report[1])) != raw_key:
+      cloudlog.info("BYD lane raw %s", report[1])  # replayable input of the shadow, once per change
+      raw_key = key
     car, state = sm["carState"], sm["carStateSP"]
     g = state.teslaLaneGate
     shadow_enabled = sm["deviceState"].started and g.chEnabled and car.canValid
     checked = model_updated and sm.all_checks(["deviceState", "carState", "carStateSP", "modelV2"])
     result = None
     if checked and shadow_enabled and report:
+      nav = sm["navStateSP"] if sm.valid.get("navStateSP") and sm.alive.get("navStateSP") else None
       result = tracker.observe(report, now, g, car, sm["modelV2"],
                                published_allows(Action.ROUTE_ADVICE, state, "Left", car.leftBlindspot),
-                               published_allows(Action.ROUTE_ADVICE, state, "Right", car.rightBlindspot))
+                               published_allows(Action.ROUTE_ADVICE, state, "Right", car.rightBlindspot), nav)
     if model_updated:
       msg = messaging.new_message("routeLaneAdvice", valid=result is not None)
       if result is not None:

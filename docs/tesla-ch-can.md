@@ -204,7 +204,7 @@ CarState 自己的 `leftBlindspot/rightBlindspot` 通过 `Verdict.with_blindspot
 `distance_m` 已扣除电话端延迟：`max(0, distanceToManeuverM - v_ego * ageMs / 1000)`，未知为 `None`；`reported_m` 为原值。
 `MANUAL_TURN` 的反向转弯否决、路线建议 / 导航转向灯的 80 m（`TURN_DISTANCE_M`）、路线车道策略区、UI 徽章都用补偿后的距离。
 `NavManeuver.junction_m = routeRemainingM - distanceToManeuverM`（路口之后剩余的路线长度）：同一路口在重新规划前保持不变，
-导航转向灯（`TurnSignal`）以 ±20 m 判断是否同一路口；任一距离无效时为 `None`，回退到推算距离。
+导航转向灯（`TurnSignal`）和路线建议锁存（`RouteAdviceLatch`）以 ±20 m 判断是否同一路口；任一距离无效时为 `None`，回退到推算距离。
 只读限速的消费者（`speed_limit_resolver`、UI 徽章的限速）不需要机动，保持自己较宽松的规则。
 `DistanceLatch` 也放在该模块（`route_lane_policy` 重新导出）。
 

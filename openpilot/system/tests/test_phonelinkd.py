@@ -27,7 +27,7 @@ def test_sample_loop_ingests_only_valid_car_state_gps(monkeypatch):
                         lambda *args, created=created, sm=sm, **kwargs: created.update(args=args, kwargs=kwargs) or sm)
     with pytest.raises(StopIteration):
       phonelinkd.sample_loop(bridge, SimpleNamespace())
-    assert created["args"] == (["deviceState", "carState", "carStateSP", "modelV2"],)
+    assert created["args"] == (["deviceState", "carState", "carStateSP", "modelV2", "navStateSP"],)
     assert created["kwargs"] == {}
     assert sm.update.call_args.args == (100,)
     if not valid:
@@ -152,6 +152,7 @@ def test_lane_shadow_steady_state_logs_once(monkeypatch, tmp_path):
 
   sm.update.side_effect = update
   sm.updated = {"modelV2": True, "deviceState": False, "carState": False, "carStateSP": False}
+  sm.valid = sm.alive = {"deviceState": True, "carState": True}
   sm.all_checks.return_value = True
   states = {"deviceState": SimpleNamespace(started=True), "carState": SimpleNamespace(canValid=True, leftBlindspot=False, rightBlindspot=False),
             "carStateSP": SimpleNamespace(teslaLaneGate=SimpleNamespace(chEnabled=True, blindSpotClearLeft=True, blindSpotClearRight=True,
@@ -167,7 +168,9 @@ def test_lane_shadow_steady_state_logs_once(monkeypatch, tmp_path):
   pusher = SimpleNamespace(lane_observation=(5, {"path": 3, "segment": 5, "link": 10}))
   with pytest.raises(StopIteration):
     phonelinkd.sample_loop(ChGpsBridge(lambda: 10_000_000_000), pusher)
-  assert len(logs) == 2 and all("link_lanes" in line and "uncertain_flags" in line for line in logs), logs
+  shadow_logs = [line for line in logs if line.startswith("BYD lane shadow")]
+  assert len(shadow_logs) == 2 and all("link_lanes" in line and "uncertain_flags" in line for line in shadow_logs), logs
+  assert [line for line in logs if line.startswith("BYD lane raw")] == ["BYD lane raw {'path': 3, 'segment': 5, 'link': 10}"], logs
   assert [m.routeLaneAdvice.direction for m in sent] == [0] * len(steps)
   data = json.loads((tmp_path / "xlink_lane_shadow.json").read_text())
   assert data["reason"] == "link lanes only" and data["uncertain_flags"] == ["blinker"]
@@ -226,6 +229,53 @@ def test_lane_shadow_holds_through_unchecked_model_frame(monkeypatch, tmp_path, 
   assert [(m.valid, m.routeLaneAdvice.direction) for m in sent] == [(True, 1), (False, 0), (True, 1)]
   assert tracker.observe.call_count == 2
   assert snapshots == [dict(result, stamp_ns=GPS_NOW_NS)] * 3 + [None]
+
+
+def test_lane_raw_logs_on_change_only_and_nav_reaches_the_shadow(monkeypatch, tmp_path):
+  # The raw companion report is the shadow's replayable input: one line per change, never for a new request id or age.
+  base = {"type": "lane_shadow", "path": 3, "group": -1, "front": [255, 2], "segment": 5, "link": 10}
+  reports = [dict(base, req=1, rec_age_ms=10, lane_age_ms=5), dict(base, req=2, rec_age_ms=1010, lane_age_ms=1005),
+             dict(base, req=3, rec_age_ms=2010, link=11), dict(base, req=4, rec_age_ms=10, link=11)]
+  navs = [True, False, True, True]
+  logs, seen = [], []
+  nav = SimpleNamespace(navState=SimpleNamespace(distanceToManeuverM=48))
+
+  class Shadow:
+    def observe(self, *args):
+      seen.append(args[-1])
+      return None
+
+  sm = Mock()
+  sm.step = -1
+  pusher = SimpleNamespace()
+
+  def update(_):
+    sm.step += 1
+    if sm.step == len(reports):
+      raise StopIteration
+    pusher.lane_observation = (GPS_NOW_NS, reports[sm.step])
+    sm.valid = {"deviceState": True, "carState": True, "navStateSP": navs[sm.step]}
+    sm.alive = {"deviceState": True, "carState": True, "navStateSP": True}
+
+  sm.update.side_effect = update
+  sm.updated = {"modelV2": True, "deviceState": False, "carState": False, "carStateSP": False}
+  sm.all_checks.return_value = True
+  states = {"deviceState": SimpleNamespace(started=True), "carState": SimpleNamespace(canValid=True, leftBlindspot=False, rightBlindspot=False),
+            "carStateSP": SimpleNamespace(teslaLaneGate=SimpleNamespace(chEnabled=True, blindSpotClearLeft=True, blindSpotClearRight=True,
+                                                                          nearSideTargetLeft=False, nearSideTargetRight=False,
+                         sideLevelLeft=Level.CONFIRMED, sideLevelRight=Level.CONFIRMED)),
+            "modelV2": None, "navStateSP": nav}
+  sm.__getitem__ = Mock(side_effect=states.__getitem__)
+  monkeypatch.setattr(phonelinkd.messaging, "SubMaster", lambda *args, **kwargs: sm)
+  monkeypatch.setattr(phonelinkd.messaging, "PubMaster", lambda *_: SimpleNamespace(send=lambda *_: None))
+  monkeypatch.setattr(phonelinkd, "LaneShadow", Shadow)
+  monkeypatch.setattr(phonelinkd.Paths, "shm_path", lambda: str(tmp_path))
+  monkeypatch.setattr(phonelinkd.cloudlog, "info", lambda fmt, *args: logs.append(fmt % args if args else fmt))
+  with pytest.raises(StopIteration):
+    phonelinkd.sample_loop(ChGpsBridge(lambda: GPS_NOW_NS), pusher)
+  raw = [line for line in logs if line.startswith("BYD lane raw")]
+  assert raw == [f"BYD lane raw {reports[0]}", f"BYD lane raw {reports[2]}"], raw
+  assert seen == [nav, None, nav, nav]  # an invalid navStateSP never reaches the shadow
 
 
 def test_ch_companion_relay_and_process_arbitration():

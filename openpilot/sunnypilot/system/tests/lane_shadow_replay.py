@@ -3,7 +3,9 @@
 Failure modes covered: an ordinary-road report with only a valid link lane count is dropped (phonelinkd unlinks the shadow
 and the AMap strip vanishes); a link-only report emits a lane-change direction, signal_qualified or goals from a lane list
 that belongs to another link; an invalid link lane count (0, 33, bool, missing) is accepted; the discrete diagnostics carry a
-continuous age, so a steady state no longer deduplicates in phonelinkd.
+continuous age, so a steady state no longer deduplicates in phonelinkd; a right-turn pocket's longer junction lane list several
+links ahead is dropped as "link lanes only" although the nav maneuver it belongs to is still ahead (3b / 3c); the pocket
+opening beside ego is not counted; the lane list outlives its maneuver.
 """
 
 from types import SimpleNamespace as S
@@ -81,6 +83,7 @@ def main():
   urban()
   sp_edges()
   link_only()
+  turn_pocket()
 
 
 def urban():
@@ -213,6 +216,50 @@ def link_only():
   packet["path"] = 0  # no active route
   assert sample() is None
   print("PASS ordinary road link lanes only: display strip, never advise, invalid counts rejected, discrete diagnostics")
+
+
+def turn_pocket():
+  # Ordinary road, right turn ahead. The junction lane list (4 lanes, goal 4 = the right-turn pocket) arrives three links
+  # early while the current link has 3 lanes. Ego drives the rightmost lane; the pocket opens on its right later.
+  ch = S(chEnabled=True, lanesFresh=True, virtualLaneViewRange=65, virtualLaneWidth=3.5, leftFork=3, rightFork=3,
+         leftLaneExists=True, rightLaneExists=False, virtualLaneC0=0.0, navDriverPaused=False)
+  car = S(leftBlinker=False, rightBlinker=False)
+  model = S(laneLineProbs=[0.1, 0.73, 0.74, 0.1], laneLines=[S(y=[y]) for y in (-5.25, -1.75, 1.75, 5.25)], roadEdges=[], roadEdgeStds=[],
+            meta=S(laneChangeState="off"))
+  state = S(maneuverType=10, distanceToManeuverM=150, routeRemainingM=2000, onRoute=True, ageMs=100)  # junction_m 1850
+  nav = S(phoneLocationOk=True, routeOk=True, hasNavState=True, rerouting=False, navState=state)
+  packet = {"path": 3, "group": -1, "rec_age_ms": 0, "front": [255, 255, 255, 2], "segment": 5, "link": 10, "rec_segment": 5,
+            "rec_link": 13, "link_lanes": 3}
+  ns = 10_000_000_000
+
+  def run(tracker, nav, samples=10):
+    nonlocal ns
+    for _ in range(samples):
+      ns += 100_000_000
+      state.distanceToManeuverM -= 1
+      state.routeRemainingM -= 1  # both shrink as ego drives: the junction_m stays
+      r = tracker.observe((ns, packet.copy()), ns, ch, car, model, True, True, nav)
+    return r
+
+  r = run(LaneShadow(), None)
+  assert (r["reason"], r["goals"], r["move"], r["signal_qualified"]) == ("link lanes only", [], 0, False), r  # the old rule
+  tracker = LaneShadow()
+  r = run(tracker, nav)
+  assert r["aligned"] and (r["count"], r["goals"], r["from_right"], r["move"], r["reason"]) == (3, [4], 1, 0, "already recommended"), r
+  packet["link"] = 11  # the next link: the counts and the bound lane list carry over
+  r = run(tracker, nav, 3)
+  assert r["aligned"] and (r["from_right"], r["move"]) == (1, 0), r
+  ch.rightLaneExists = True  # the pocket opens beside ego, no crossing
+  r = run(tracker, nav)
+  assert (r["from_right"], r["move"], r["reason"], r["signal_qualified"]) == (2, 1, "unanimous adjacent move", True), r
+  state.distanceToManeuverM, state.routeRemainingM = 300, 1850  # nav moved on to the next maneuver (junction_m 1550)
+  r = run(tracker, nav, 1)
+  assert (r["reason"], r["goals"], r["move"], r["signal_qualified"]) == ("link lanes only", [], 0, False), r
+  # Never anchored at an edge (both 0x239 lanes present from the start): no move, whatever the goal.
+  state.distanceToManeuverM, state.routeRemainingM = 150, 2000
+  r = run(LaneShadow(), nav)
+  assert (r["from_left"], r["from_right"], r["move"]) == (None, None, 0), r
+  print("PASS maneuver-bound turn pocket: lane list three links early, link change, pocket opening counted, released past it, unanchored")
 
 
 if __name__ == "__main__":

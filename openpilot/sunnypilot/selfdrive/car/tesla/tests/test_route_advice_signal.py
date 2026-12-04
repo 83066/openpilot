@@ -9,9 +9,11 @@ def obs(t, move=-1, crossing=0, segment=4, group=7, path=8):
            crossingMonoTime=t)
 
 
-def nav(distance):
-  return S(hasNavState=True, phoneLocationOk=True, routeOk=True, rerouting=False,
-           navState=S(onRoute=True, navigationFed=False, distanceToManeuverM=distance))
+def nav(distance, remaining=None):
+  state = S(onRoute=True, navigationFed=False, distanceToManeuverM=distance)
+  if remaining is not None:
+    state.routeRemainingM = remaining
+  return S(hasNavState=True, phoneLocationOk=True, routeOk=True, rerouting=False, navState=state)
 
 
 def drive(latch, t, seconds, speed, distance, advice_fn):
@@ -138,3 +140,53 @@ def test_unknown_distance_lock_is_not_seeded_from_a_new_route():
   latch.cancel()
   drive(latch, t + 1_000_000_000, 20.0, 15.0, 40, lambda now: obs(now, path=9, segment=0))
   assert latch.paused is not None
+
+
+def paused_at_junction_900():
+  """Paused on path 8 at a maneuver 100 m ahead with 1000 m of route left: junction_m 900."""
+  latch = RouteAdviceLatch()
+  t = 10_000_000_000
+  for dt in (0, 1_000_000_000):
+    latch.advance(t + dt, 15.0, nav(100, 1000), obs(t + dt))
+    latch.observe(obs(t + dt), t + dt)
+  latch.cancel()
+  assert latch.paused is not None and latch.locked_junction == 900
+  return latch, t + 1_000_000_000
+
+
+def test_next_junction_on_the_route_releases_the_veto_at_once():
+  # Back-to-back maneuvers: nav moved on to the next junction (junction_m 850) on the same path and segment. Dead reckoning
+  # still puts the paused junction ahead, yet the route identity proves passage.
+  latch, t = paused_at_junction_900()
+  t += 100_000_000
+  latch.advance(t, 15.0, nav(40, 890), obs(t))
+  assert latch.paused is None and latch.locked_junction is None
+  assert not latch.observe(obs(t), t)
+  assert latch.observe(obs(t + 1_000_000_000), t + 1_000_000_000) == -1
+
+
+def test_same_junction_keeps_the_veto_past_dead_reckoning():
+  # Dead reckoning overshoots (15 m/s for 10 s = 150 m of the 100 m) and the segment advanced, but nav still reports the
+  # paused junction (junction_m 905, within 20 m): the veto holds.
+  latch, t = paused_at_junction_900()
+  for _ in range(100):
+    t += 100_000_000
+    latch.advance(t, 15.0, nav(40, 945), obs(t, segment=5))
+  assert latch.remaining < -30 and latch.paused is not None
+  t += 100_000_000
+  latch.advance(t, 15.0, nav(40), obs(t, segment=5))  # the same sample without routeRemainingM: the old rule releases
+  assert latch.paused is None
+
+
+def test_reroute_junction_falls_back_to_dead_reckoning():
+  # A reroute (path 9) with a longer route: junction_m 1300 is no later junction of path 8, so the old rule decides.
+  latch, t = paused_at_junction_900()
+  route = lambda now: obs(now, path=9, segment=0)  # noqa: E731
+  for _ in range(50):  # 75 m of the 100 m
+    t += 100_000_000
+    latch.advance(t, 15.0, nav(400, 1700), route(t))
+  assert latch.paused is not None
+  for _ in range(50):  # 150 m: past the paused junction
+    t += 100_000_000
+    latch.advance(t, 15.0, nav(400, 1700), route(t))
+  assert latch.paused is None

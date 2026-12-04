@@ -68,3 +68,57 @@ def test_tesla_anchor_tracks_as_tracked():
   assert t.update(scene(left=False, right=True))["source"] == "tesla"  # leftmost lane
   tracked = t.update(scene(left=None, right=None, crossed=1))
   assert tracked["lanes"] == [2] and tracked["source"] == "tracked"
+
+
+def test_dual_edge_counts_right_turn_pocket():
+  # The current link has 3 lanes; the junction lane list has 4 with the right-turn pocket (goal 4). Ego drives the rightmost lane.
+  t = LaneTracker()
+  pocket = {"group": -1, "count": 3, "goals": [4], "front_count": 4}
+  r = t.update(scene(**pocket, right=False))
+  assert (r["from_right"], r["move"], r["reason"]) == (1, 0, "already recommended"), r  # the pocket opens beside ego
+  r = t.update(scene(**pocket, opened=(0, 1)))  # it opened on the right without a crossing
+  assert (r["from_right"], r["move"], r["reason"], r["source"]) == (2, 1, "unanimous adjacent move", "tesla"), r
+  r = t.update(scene(**pocket, crossed=1))  # into the pocket
+  assert (r["from_right"], r["move"]) == (1, 0), r
+
+
+def test_dual_edge_counts_left_end_and_interior_goals():
+  t = LaneTracker()
+  left_pocket = {"group": -1, "count": 3, "goals": [1], "front_count": 4}
+  assert t.update(scene(**left_pocket, left=False))["move"] == 0
+  r = t.update(scene(**left_pocket, opened=(1, 0)))  # a left-turn pocket opened to the left of the leftmost lane
+  assert (r["from_left"], r["move"]) == (2, -1), r
+  # Goals at neither end need both counts agreeing with the junction's lane count.
+  t = LaneTracker()
+  interior = {"group": -1, "count": 3, "goals": [2, 3], "front_count": 4}
+  r = t.update(scene(**interior, right=False))
+  assert (r["from_right"], r["from_left"], r["move"], r["reason"]) == (1, None, 0, "insufficient lane evidence"), r
+  t = LaneTracker()
+  t.update(scene(**interior, left=False))
+  for _ in range(2):
+    t.update(scene(**interior, crossed=1))
+  r = t.update(scene(**interior, crossed=1, right=False))  # 4 from the left and 1 from the right: four junction lanes
+  assert (r["from_left"], r["from_right"], r["move"]) == (4, 1, -1), r
+  # Both edges missing on a 4-lane link contradicts the lane count: no edge-count decision.
+  r = LaneTracker().update(scene(count=4, goals=[2, 3], left=False, right=False))
+  assert (r["from_left"], r["from_right"], r["move"]) == (1, 1, 0), r
+
+
+def test_dual_edge_counts_survive_link_changes_but_not_a_new_path():
+  t = LaneTracker()
+  pocket = {"group": -1, "count": 3, "goals": [4], "front_count": 4, "segment": 5}
+  t.update(scene(**pocket, link=10, right=False))
+  r = t.update(scene(**pocket, link=11, left=None, right=None))  # next link, edges not yet stable
+  assert r["from_right"] == 1, r
+  r = t.update(scene(**{**pocket, "count": 4}, link=12, opened=(0, 1)))  # the pocket's own link: four lanes
+  assert (r["from_right"], r["move"]) == (2, 1), r
+  assert t.update(scene(**{**pocket, "path": 8}, link=12))["from_right"] is None
+
+
+def test_unanchored_counts_never_move():
+  r = LaneTracker().update(scene(group=-1, count=3, goals=[4], front_count=4))
+  assert (r["from_left"], r["from_right"], r["move"], r["reason"]) == (None, None, 0, "insufficient lane evidence"), r
+  t = LaneTracker()
+  t.update(scene(group=-1, count=3, goals=[4], front_count=4, right=False))
+  r = t.update(scene(group=-1, count=3, goals=[4], front_count=4, uncertain=True, opened=(0, 1)))  # lost while uncertain
+  assert (r["from_right"], r["move"]) == (None, 0), r

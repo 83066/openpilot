@@ -544,6 +544,18 @@ class TestTurnSignalPriority(TestCase):
     for k in range(21, 40):
       self.assertEqual(self.junction_tick(k, speed=0., left=True, bits=1), [])
 
+  def test_corrupt_0x311_pauses_stop_cancel(self):
+    self.stopped_nav_lamp()
+    corrupt = bytearray(warning(1))
+    corrupt[0] ^= 0xFF  # fails its checksum: the lamp state can't be verified
+    sent = []
+    for k in range(20, 70):
+      if self.junction_tick(k, speed=0., left=True, bits=1):
+        sent.append(k)
+      if k == 20:
+        self.adapter.observe_can([(BASE + k * 100_000_000 + 50_000_000, [(0x311, bytes(corrupt), 0)])])
+    self.assertEqual(sent, [20, 30, 31, 40, 41])  # this burst stops at once; the same 3-burst budget resumes on a valid 0x311
+
   def test_stop_leaves_manual_and_hazards_alone(self):
     for bits, left, right in ((1, True, False), (4, False, True), (5, True, True)):
       self.setUp()

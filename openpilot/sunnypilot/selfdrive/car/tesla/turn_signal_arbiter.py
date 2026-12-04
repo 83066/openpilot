@@ -262,9 +262,11 @@ class TurnSignalArbiter:
           self.nav_turn_signal.driver_paused = True
       self._cancel_overtake()
       self._release_nav()
-      self._clear_cancel()
       if physical:
+        self._clear_cancel()
         self._driver_takes()  # the driver's stalk owns the lamp now
+      else:
+        L.cancel_burst = False  # unverifiable frame: stop this burst; _update_cancel resumes only on a fresh valid 0x249 / 0x311
     elif (address, source) == (0x311, 0):
       if self.overtake_turn and self._status_conflict(self.overtake_turn):
         self._cancel_overtake()

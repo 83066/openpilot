@@ -26,6 +26,11 @@ from openpilot.sunnypilot.selfdrive.traffic_control.tests.test_radar_state impor
 
 
 NOW_NS = 1_000_000_000
+LEAD_SOURCES = (
+  log.LongitudinalPlan.LongitudinalPlanSource.lead0,
+  log.LongitudinalPlan.LongitudinalPlanSource.lead1,
+  log.LongitudinalPlan.LongitudinalPlanSource.lead2,
+)
 
 
 def test_go_constants_and_first_cycle_numerics_are_frozen():
@@ -1521,7 +1526,10 @@ def test_active_green_start_continues_across_moving_release_threshold():
   assert not crossing.shouldStop
 
 
-def test_moving_green_without_active_start_is_transparent_at_threshold():
+@pytest.mark.parametrize("lead_source", [None, *LEAD_SOURCES])
+def test_moving_green_without_active_start_rolls_only_without_a_base_plan_lead(lead_source):
+  # Formerly transparent at the threshold and completed on speed alone, which let a still-braking e2e
+  # plan stop the car and latch alreadyStarted (0000003b--ee18795a08/9 12:02:54.723).
   arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.2))
   hold = fake_sm(
     phase=TrafficControlPhase.hold, light_state=1, target=True,
@@ -1533,7 +1541,146 @@ def test_moving_green_without_active_start_is_transparent_at_threshold():
     event_id=228, session_id=227, distance=0.0,
     v_ego=MOVING_GREEN_SPEED + 0.001,
   )
-  plan = base_plan(a_target=-0.132, should_stop=True)
+  source = log.LongitudinalPlan.LongitudinalPlanSource.e2e if lead_source is None else lead_source
+  plan = base_plan(a_target=-0.132, should_stop=True, has_lead=lead_source is not None, source=source)
+  original = plan_output(plan)
+
+  arbitrator.apply(plan, green, NOW_NS + 50_000_000)
+
+  assert arbitrator.diagnostics.start_requested
+  assert arbitrator._completed_start_session_id != 227
+  if lead_source is None:
+    assert arbitrator.diagnostics.start_applied
+    assert arbitrator.diagnostics.action == TrafficPlanAction.start
+    assert plan.aTarget == pytest.approx(0.25)
+    assert not plan.shouldStop
+  else:
+    assert plan_output(plan) == original
+    assert not arbitrator.diagnostics.start_applied
+    assert arbitrator.diagnostics.start_block_reason == TrafficStartBlockReason.physicalLead
+    assert arbitrator.diagnostics.action == TrafficPlanAction.none
+
+
+def _route3b9_braking_arbitrator():
+  # 0000003b--ee18795a08/9 12:02:50-56: session 4 braked for RED at about 2 m/s (Model Y actuator delay 0.15 s).
+  arbitrator = FinalPlanArbitrator(ns(longitudinalActuatorDelay=0.15))
+  red = fake_sm(
+    phase=TrafficControlPhase.braking, light_state=1, target=True,
+    allowed=True, event_id=4, session_id=4, distance=6.0, v_ego=1.952,
+  )
+  red["carState"].aEgo = -0.8
+  arbitrator.apply(base_plan(a_target=-0.827), red, NOW_NS)
+  assert arbitrator.diagnostics.action == TrafficPlanAction.stop
+  green = fake_sm(
+    phase=TrafficControlPhase.release, light_state=2, allowed=True, start=True,
+    event_id=5, session_id=4, distance=0.0, v_ego=1.952,
+  )
+  return arbitrator, green
+
+
+def test_route3b9_green_while_braking_rolls_smoothly_instead_of_latching_already_started():
+  # GREEN at 12:02:52.497 with vEgo 1.952 m/s while e2e still braked -0.827 -> -0.491 and raised
+  # shouldStop 0 -> 1. The moving-green branch completed session 4 on speed alone; e2e then stopped the
+  # car (0.275 -> 0.0 m/s) and alreadyStarted held it at the green light (aTarget -1.571).
+  arbitrator, green = _route3b9_braking_arbitrator()
+  last = arbitrator.diagnostics.final_a_target
+  assert last <= -0.827
+  v_ego = 1.952
+  cycle = 0
+  while v_ego < START_MAX_SPEED:
+    cycle += 1
+    assert cycle <= 60
+    now_ns = NOW_NS + cycle * 50_000_000
+    green["carState"].vEgo = v_ego
+    green["trafficRadarState"].publishMonoTime = now_ns
+    plan = base_plan(
+      a_target=float(np.interp(cycle, [1, 10], [-0.827, -0.491])), should_stop=cycle >= 3,
+      source=log.LongitudinalPlan.LongitudinalPlanSource.e2e,
+    )
+    arbitrator.apply(plan, green, now_ns)
+
+    assert arbitrator.diagnostics.start_block_reason == TrafficStartBlockReason.none
+    assert arbitrator.diagnostics.start_applied
+    assert not plan.shouldStop
+    # The first cycle carries the actuator-delay lookahead of the ramp; later cycles rise at START_JERK_LIMIT.
+    step = START_JERK_LIMIT * ((0.15 + 0.05) if cycle == 1 else 0.05)
+    assert 0.0 <= plan.aTarget - last <= step + 1e-6
+    last = plan.aTarget
+    v_ego += plan.aTarget * 0.05
+    assert v_ego > MOVING_GREEN_SPEED
+
+  green["carState"].vEgo = v_ego
+  done_ns = NOW_NS + (cycle + 1) * 50_000_000
+  green["trafficRadarState"].publishMonoTime = done_ns
+  arbitrator.apply(base_plan(a_target=0.3), green, done_ns)
+  assert not arbitrator.diagnostics.start_applied
+  assert arbitrator._completed_start_session_id == 4
+
+
+def test_route3b9_moving_green_never_completes_the_session_while_the_base_plan_still_stops():
+  arbitrator, green = _route3b9_braking_arbitrator()
+  green["radarState"].leadOne = ns(present=True, dRel=6.0)
+  lead_plan = base_plan(
+    a_target=-0.491, should_stop=True, has_lead=True,
+    source=log.LongitudinalPlan.LongitudinalPlanSource.lead0,
+  )
+  original = plan_output(lead_plan)
+  green["trafficRadarState"].publishMonoTime = NOW_NS + 50_000_000
+  arbitrator.apply(lead_plan, green, NOW_NS + 50_000_000)
+  assert plan_output(lead_plan) == original
+  assert arbitrator._completed_start_session_id != 4
+
+  # e2e brought the car to a stop at the green light and the lead has left: the standstill GO still starts.
+  green["radarState"].leadOne = ns(present=False, dRel=0.0)
+  for cycle, v_ego in enumerate((0.275, 0.0), start=2):
+    green["carState"].vEgo = v_ego
+    now_ns = NOW_NS + cycle * 500_000_000
+    green["trafficRadarState"].publishMonoTime = now_ns
+    plan = base_plan(a_target=-1.571, should_stop=True, source=log.LongitudinalPlan.LongitudinalPlanSource.e2e)
+    arbitrator.apply(plan, green, now_ns)
+    assert arbitrator.diagnostics.start_block_reason != TrafficStartBlockReason.alreadyStarted
+    assert arbitrator.diagnostics.start_applied
+    assert not plan.shouldStop
+
+
+def _rolling_block_lead_source(sm, arbitrator):
+  return base_plan(a_target=-0.6, should_stop=True, has_lead=True,
+                   source=log.LongitudinalPlan.LongitudinalPlanSource.lead1)
+
+
+def _rolling_block_physical_lead(sm, arbitrator):
+  sm["radarState"].leadOne = ns(present=True, dRel=START_NEAR_LEAD_DISTANCE - 4.0)
+  return None
+
+
+def _rolling_block_start_veto(sm, arbitrator):
+  arbitrator.start_veto = lambda: True
+  return None
+
+
+def _rolling_block_force_decel(sm, arbitrator):
+  sm["controlsState"].forceDecel = True
+  return None
+
+
+def _rolling_block_max_speed(sm, arbitrator):
+  sm["carState"].vEgo = START_MAX_SPEED
+  return None
+
+
+@pytest.mark.parametrize(("block", "reason"), [
+  (_rolling_block_lead_source, TrafficStartBlockReason.physicalLead),
+  (_rolling_block_physical_lead, TrafficStartBlockReason.physicalLead),
+  (_rolling_block_start_veto, TrafficStartBlockReason.physicalLead),
+  (_rolling_block_force_decel, TrafficStartBlockReason.unsafeBasePlan),
+  (_rolling_block_max_speed, TrafficStartBlockReason.none),
+])
+def test_rolling_green_start_keeps_every_start_safety_gate(block, reason):
+  arbitrator, green = _route3b9_braking_arbitrator()
+  green["trafficRadarState"].publishMonoTime = NOW_NS + 50_000_000
+  plan = block(green, arbitrator) or base_plan(
+    a_target=-0.6, should_stop=True, source=log.LongitudinalPlan.LongitudinalPlanSource.e2e,
+  )
   original = plan_output(plan)
 
   arbitrator.apply(plan, green, NOW_NS + 50_000_000)
@@ -1541,7 +1688,22 @@ def test_moving_green_without_active_start_is_transparent_at_threshold():
   assert plan_output(plan) == original
   assert arbitrator.diagnostics.start_requested
   assert not arbitrator.diagnostics.start_applied
+  assert arbitrator.diagnostics.start_block_reason == reason
   assert arbitrator.diagnostics.action == TrafficPlanAction.none
+  assert arbitrator._completed_start_session_id != 4
+
+
+def test_moving_green_completes_the_session_only_after_the_base_plan_resumes_for_half_a_second():
+  arbitrator, green = _route3b9_braking_arbitrator()
+  green["carState"].vEgo = START_MAX_SPEED + 1.0
+  for cycle in range(1, 12):
+    now_ns = NOW_NS + cycle * 50_000_000
+    green["trafficRadarState"].publishMonoTime = now_ns
+    plan = base_plan(a_target=0.3)
+    original = plan_output(plan)
+    arbitrator.apply(plan, green, now_ns)
+    assert plan_output(plan) == original
+    assert (arbitrator._completed_start_session_id == 4) == (cycle >= 11)
 
 
 def test_active_green_start_stops_immediately_for_near_lead_after_threshold():

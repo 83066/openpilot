@@ -31,6 +31,10 @@ START_LEAD_CLEAR_NS = 400_000_000
 START_LEAD_MAX_GAP_NS = 150_000_000
 QUEUE_STOP_LINE_GUARD = 5.0
 MOVING_GREEN_SPEED = 0.3
+# A moving GREEN completes its session only once the base plan itself has resumed (aTarget >= 0 and no shouldStop) for
+# this long. 0000003b--ee18795a08/9 12:02:52.497: GREEN at 1.95 m/s while e2e still braked -0.83 -> -0.49 with
+# shouldStop 0 -> 1; completing on speed alone latched alreadyStarted and held the car at the green light.
+BASE_RESUME_CONFIRM_NS = 500_000_000
 TERMINAL_MAX_SPEED = 1.5
 TERMINAL_LOOKAHEAD_S = 0.05
 PLANNER_TRAFFIC_STALE_NS = 350_000_000
@@ -144,7 +148,11 @@ class FinalPlanArbitrator:
     self._owned_stop_session_id = 0
     self._active_start_session_id = 0
     self._completed_start_session_id = 0
+    self._rolling_start_session_id = 0
     self._start_started_ns = 0
+    self._base_resumed_session_id = 0
+    self._base_resumed_since_ns = 0
+    self._base_resumed_last_ns = 0
     self._reset_lead_gate()
     self._was_stopping = False
     self._hold_latched = False
@@ -154,6 +162,7 @@ class FinalPlanArbitrator:
     self._rejected_yellow = False
     self._red_reassess_session_id = 0
     self._traffic_service_gap = False
+    self._last_published_a_target: float | None = None
     self.diagnostics = TrafficPlanDiagnostics()
 
   def _reset_lead_gate(self) -> None:
@@ -172,7 +181,11 @@ class FinalPlanArbitrator:
     self._owned_stop_session_id = 0
     self._active_start_session_id = 0
     self._completed_start_session_id = 0
+    self._rolling_start_session_id = 0
     self._start_started_ns = 0
+    self._base_resumed_session_id = 0
+    self._base_resumed_since_ns = 0
+    self._base_resumed_last_ns = 0
     self._reset_lead_gate()
     self._was_stopping = False
     self._hold_latched = False
@@ -181,6 +194,7 @@ class FinalPlanArbitrator:
     self._rejected_stop_session_id = 0
     self._rejected_yellow = False
     self._red_reassess_session_id = 0
+    self._last_published_a_target = None
     self._profile.reset()
 
   @staticmethod
@@ -215,6 +229,8 @@ class FinalPlanArbitrator:
     )
 
   def _finalize_diagnostics(self, before, plan) -> None:
+    published = float(plan.aTarget)
+    self._last_published_a_target = published if math.isfinite(published) else None
     self.diagnostics.final_a_target = float(plan.aTarget)
     self.diagnostics.should_stop = bool(plan.shouldStop)
     if self.diagnostics.action == TrafficPlanAction.none:
@@ -619,9 +635,52 @@ class FinalPlanArbitrator:
   def _finish_start(self, session_id: int) -> None:
     self._completed_start_session_id = session_id
     self._active_start_session_id = 0
+    self._rolling_start_session_id = 0
     self._start_started_ns = 0
 
-  def _apply_start(self, plan, sm, traffic, now_ns: int) -> bool:
+  def _base_resumed(self, plan, base_a_target: float, session_id: int, now_ns: int) -> bool:
+    if base_a_target < 0.0 or bool(plan.shouldStop):
+      self._base_resumed_since_ns = 0
+      return False
+    if (self._base_resumed_since_ns == 0 or self._base_resumed_session_id != session_id
+        or now_ns - self._base_resumed_last_ns > START_LEAD_MAX_GAP_NS):
+      self._base_resumed_session_id = session_id
+      self._base_resumed_since_ns = now_ns
+    self._base_resumed_last_ns = now_ns
+    return now_ns - self._base_resumed_since_ns >= BASE_RESUME_CONFIRM_NS
+
+  def _apply_moving_green(self, plan, sm, traffic, now_ns: int, base_a_target: float, rolling_start: bool) -> None:
+    """GREEN observed while moving and not continuing a standstill GO.
+
+    A base plan that still brakes or holds a stop (e2e lag after the light changed) gets a bounded rolling start,
+    never over a base plan following a lead. The session completes only when that start finishes or the base plan
+    itself has resumed, so the car can never be left held at a green light by alreadyStarted.
+    """
+    session_id = int(traffic.stopSessionId)
+    self.diagnostics.start_requested = True
+    self._hold_latched = False
+    self._hold_latched_should_stop = False
+    self._was_stopping = False
+    self._armed_stop_session_id = 0
+    base_lead = self._base_plan_lead_source(plan) is not None
+    base_braking = base_a_target < 0.0 or bool(plan.shouldStop)
+    v_ego = float(sm["carState"].vEgo)
+    if not base_lead and (rolling_start or (base_braking and v_ego < START_MAX_SPEED)):
+      if not rolling_start or self._profile.previous_accel is None:
+        # Ramp from what was last published, not from 0 m/s^2: the car is still braking.
+        seed = self._last_published_a_target
+        self._profile.previous_accel = float(np.clip(min(base_a_target, 0.0) if seed is None else seed,
+                                                     -MAX_TRAFFIC_STOP_BRAKE, START_MAX_ACCEL))
+      if self._apply_start(plan, sm, traffic, now_ns, rolling=True):
+        return
+    else:
+      if base_lead or self._go_lead_blocked(plan, sm, session_id, now_ns):
+        self.diagnostics.start_block_reason = TrafficStartBlockReason.physicalLead
+      if not rolling_start and self._base_resumed(plan, base_a_target, session_id, now_ns):
+        self._finish_start(session_id)
+    self._profile.reset()
+
+  def _apply_start(self, plan, sm, traffic, now_ns: int, *, rolling: bool = False) -> bool:
     self.diagnostics.start_requested = True
     session_id = int(traffic.stopSessionId)
     block_reason = self._start_block_reason(plan, sm, traffic, now_ns)
@@ -641,6 +700,7 @@ class FinalPlanArbitrator:
       return False
     if self._active_start_session_id == 0:
       self._active_start_session_id = session_id
+      self._rolling_start_session_id = session_id if rolling else 0
       self._start_started_ns = now_ns
     elif self._active_start_session_id != session_id:
       return False
@@ -658,7 +718,9 @@ class FinalPlanArbitrator:
       preserve_positive_accel=True,
     )
     start_a_target = float(np.interp(self._actuator_delay + 0.05, times, start_accels))
-    final_a_target = float(np.clip(max(base_a_target, start_a_target), 0.0, START_MAX_ACCEL))
+    # A rolling start ramps up out of the current braking at START_JERK_LIMIT instead of stepping to >= 0.
+    floor = min(0.0, start_a_target) if self._rolling_start_session_id == session_id else 0.0
+    final_a_target = float(np.clip(max(base_a_target, start_a_target), floor, START_MAX_ACCEL))
 
     plan.speeds = start_speeds.tolist()
     plan.accels = start_accels.tolist()
@@ -802,6 +864,7 @@ class FinalPlanArbitrator:
         self._finish_start(self._active_start_session_id)
       self._was_stopping = False
       self._armed_stop_session_id = 0
+      self._last_published_a_target = None
       self._profile.reset()
       self.diagnostics.final_a_target = float(plan.aTarget)
       self.diagnostics.should_stop = bool(plan.shouldStop)
@@ -888,18 +951,11 @@ class FinalPlanArbitrator:
       continuing_start = bool(
         start_session_id > 0 and self._active_start_session_id == start_session_id
       )
+      rolling_start = bool(continuing_start and self._rolling_start_session_id == start_session_id)
       # The moving threshold separates a newly observed rolling green from a
       # standstill GO; an active same-session GO retains its 2.5 m/s / 3 s bounds.
-      if float(sm["carState"].vEgo) > MOVING_GREEN_SPEED and not continuing_start:
-        self.diagnostics.start_requested = True
-        if self._go_lead_blocked(plan, sm, start_session_id, now_ns):
-          self.diagnostics.start_block_reason = TrafficStartBlockReason.physicalLead
-        self._finish_start(start_session_id)
-        self._hold_latched = False
-        self._hold_latched_should_stop = False
-        self._was_stopping = False
-        self._armed_stop_session_id = 0
-        self._profile.reset()
+      if float(sm["carState"].vEgo) > MOVING_GREEN_SPEED and (rolling_start or not continuing_start):
+        self._apply_moving_green(plan, sm, traffic, now_ns, base_a_target, rolling_start)
       elif not self._apply_start(plan, sm, traffic, now_ns):
         self._profile.reset()
         self._was_stopping = False

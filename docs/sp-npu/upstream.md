@@ -202,7 +202,7 @@ schema 3, i18n 3, del-fork 2, params 1, pick 1 (176).
 | `openpilot/sunnypilot/selfdrive/controls/lib/accel_boost.py` | D | +0/-67 | 1 | del-port | removed by the 2124 hand-port (`08e47ce69`) |
 | `openpilot/sunnypilot/selfdrive/controls/lib/auto_lane_change.py` | M | +13/-2 | 7 | inline | CH BLE blinkers use the selected lane-change mode |
 | `openpilot/sunnypilot/selfdrive/controls/lib/lane_turn_desire.py` | M | +24/-3 | 4 | inline | same-side CH obstruction defers desires; no reissue after cancel |
-| `openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py` | M | +53/-6 | 13 | inline | CH lead hand-off, accel personality, traffic control |
+| `openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py` | M | +31/-6 | 13 | inline | `sp-npu: tesla-ch-lead` hand-off (body in fork `tesla_ch_lead.py`), accel personality, traffic control |
 | `openpilot/sunnypilot/selfdrive/controls/lib/relc.py` | M | +3/-2 | 2 | hook | maneuver test switches |
 | `openpilot/sunnypilot/selfdrive/controls/lib/smart_cruise_control/map_controller.py` | M | +286/-121 | 21 | tesla | phone nav curve / junction speeds via `nav_maneuver` |
 | `openpilot/sunnypilot/selfdrive/controls/lib/smart_cruise_control/smart_cruise_control.py` | M | +12/-2 | 3 | inline | phone / OSM target velocities, braking limit |

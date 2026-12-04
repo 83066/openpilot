@@ -9,10 +9,9 @@ from openpilot.cereal import messaging, custom
 from opendbc.car import structs
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
-from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
-from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_lead import TeslaChLead, VISION_COVER_M
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_ch_lead import TeslaChLead  # sp-npu: tesla-ch-lead
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
@@ -31,7 +30,6 @@ class LongitudinalPlannerSP:
     self.tesla_resolver = SpeedLimitResolver("Tesla") if CP.brand == "tesla" else None
     self.sla = SpeedLimitAssist(CP, CP_SP)
     self.tesla_ch_lead = TeslaChLead() if CP.brand == "tesla" else None
-    self._ch_radar_msg = None
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
     self.source = LongitudinalPlanSource.cruise
     self.e2e_alerts_helper = E2EAlertsHelper()
@@ -73,30 +71,10 @@ class LongitudinalPlannerSP:
     return self.output_v_target, self.output_a_target
 
   def effective_radar_state(self, sm: messaging.SubMaster):
-    """radarState with the active CH 0x5D9 lead as leadOne, computed once per cycle; sm['radarState'] itself when nothing changes.
-
-    modelProb 0 keeps the lead on the MPC's radar-only path (never fused with modelV2.leadsV3) and out of FCW (needs modelProb > 0.9).
-    A radar leadOne that is closer than (or within VISION_COVER_M of) the CH lead is already the right lead: nothing changes.
-    """
-    radar = sm['radarState']
-    ch = self.tesla_ch_lead
-    if ch is None:
-      return radar
-    v_cruise = min(sm['carState'].vCruise, V_CRUISE_MAX) * CV.KPH_TO_MS
-    ch.update(sm, sm['carControl'].enabled, sm['carControl'].cruiseControl.override, v_cruise)
-    if not ch.active or (radar.leadOne.present and radar.leadOne.dRel <= ch.d_rel + VISION_COVER_M):
-      return radar
-    msg = messaging.new_message('radarState')
-    msg.radarState = radar  # real capnp copy; every other field (errors, leadTwo, ...) stays as the radar sent it
-    if radar.leadOne.present and (not radar.leadTwo.present or radar.leadOne.dRel < radar.leadTwo.dRel):
-      msg.radarState.leadTwo = radar.leadOne
-    rs = msg.radarState
-    lead = rs.init('leadOne')
-    lead.present, lead.dRel, lead.yRel, lead.vLead, lead.vLeadK = True, ch.d_rel, 0.0, ch.v_lead, ch.v_lead
-    lead.vRel, lead.aLeadK, lead.aLeadTau = ch.v_lead - float(sm['carState'].vEgo), 0.0, _LEAD_ACCEL_TAU
-    lead.modelProb, lead.radar = 0.0, False
-    self._ch_radar_msg = msg  # keep the builder's message alive
-    return rs
+    """radarState every MPC uses this cycle: sm['radarState'], or the Tesla CH lead as leadOne (TeslaChLead.effective_radar_state)."""
+    if self.tesla_ch_lead is None:  # sp-npu: tesla-ch-lead
+      return sm['radarState']
+    return self.tesla_ch_lead.effective_radar_state(sm, min(sm['carState'].vCruise, V_CRUISE_MAX) * CV.KPH_TO_MS)
 
   def lead_radar_state(self, sm: messaging.SubMaster):
     """For publish(): the cycle's effective radarState (sm's own when publish runs without a planner update)."""

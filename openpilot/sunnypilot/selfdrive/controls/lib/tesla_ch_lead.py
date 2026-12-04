@@ -4,7 +4,7 @@ A comfort/safety assist for when the vision model / radar reacts late to, or mis
 the 1 Hz 0x5D9 mux 4 report already sees. Close-range in-lane cars are handled by the vision model (and emergencies by stock AEB), so
 new CH-only entries are restricted to distant targets confirmed across two kinematically consistent 0x5D9 frames; single-frame or
 close-range pop-ins (such as an adjacent-lane vehicle slightly encroaching on the lane line) never trigger CH braking. This module only
-DECIDES whether a CH lead is active and what its dRel / vLead are; it never brakes. LongitudinalPlannerSP.effective_radar_state() hands
+DECIDES whether a CH lead is active and what its dRel / vLead are; it never brakes. effective_radar_state() (LongitudinalPlannerSP) hands
 that lead to every MPC as radarState.leadOne (modelProb 0: radar-only path, never fused with modelV2.leadsV3, no FCW), and the MPC does
 the following, stopping, jerk and release.
 
@@ -26,7 +26,8 @@ import time
 
 import numpy as np
 
-from openpilot.cereal import log
+from openpilot.cereal import log, messaging
+from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.sunnypilot.common.clock import boottime_ns
 
@@ -103,6 +104,7 @@ class TeslaChLead:
     self._fb_key = None
     self._fb_seq = 0
     self._fb_ns = 0
+    self._radar_msg = None
 
   def refresh_params(self, force: bool = False) -> None:
     now = time.monotonic()
@@ -360,6 +362,28 @@ class TeslaChLead:
     self.reason = "active"
     self._publish_lead(v_ego, now_ns)
     return True
+
+  def effective_radar_state(self, sm, v_cruise: float):
+    """radarState with the active CH 0x5D9 lead as leadOne, computed once per cycle; sm['radarState'] itself when nothing changes.
+
+    modelProb 0 keeps the lead on the MPC's radar-only path (never fused with modelV2.leadsV3) and out of FCW (needs modelProb > 0.9).
+    A radar leadOne that is closer than (or within VISION_COVER_M of) the CH lead is already the right lead: nothing changes.
+    """
+    radar = sm['radarState']
+    self.update(sm, sm['carControl'].enabled, sm['carControl'].cruiseControl.override, v_cruise)
+    if not self.active or (radar.leadOne.present and radar.leadOne.dRel <= self.d_rel + VISION_COVER_M):
+      return radar
+    msg = messaging.new_message('radarState')
+    msg.radarState = radar  # real capnp copy; every other field (errors, leadTwo, ...) stays as the radar sent it
+    if radar.leadOne.present and (not radar.leadTwo.present or radar.leadOne.dRel < radar.leadTwo.dRel):
+      msg.radarState.leadTwo = radar.leadOne
+    rs = msg.radarState
+    lead = rs.init('leadOne')
+    lead.present, lead.dRel, lead.yRel, lead.vLead, lead.vLeadK = True, self.d_rel, 0.0, self.v_lead, self.v_lead
+    lead.vRel, lead.aLeadK, lead.aLeadTau = self.v_lead - float(sm['carState'].vEgo), 0.0, _LEAD_ACCEL_TAU
+    lead.modelProb, lead.radar = 0.0, False
+    self._radar_msg = msg  # keep the builder's message alive
+    return rs
 
   def _keep_or_release(self, cs, long_enabled: bool, long_override: bool, v_ego: float, now_ns: int, reason: str) -> bool:
     if self._stopped_hold_kept(cs, long_enabled, long_override):

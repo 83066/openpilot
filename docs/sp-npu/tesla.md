@@ -110,7 +110,7 @@ tests and flag land in one commit that `git revert` undoes.
 | `TeslaAutoOvertake` | 0 | CH auto overtake | needs `TeslaChTurnSignal` |
 | `TeslaAutoOvertakeMinSpeedKph` | 20 | minimum overtake speed | |
 | `TeslaLanePermissionCheck`, `TeslaLaneRequestCheck`, `TeslaLaneSideCheck`, `TeslaLaneFrontCheck`, `TeslaLaneTtcCheck` | 1 | CH lane-change vetoes | tighten only |
-| `TeslaLaneNearSideCheck` | 1 | `0x5D9` near-side target veto | tighten only; `docs/tesla-ch-can.md` still says off |
+| `TeslaLaneNearSideCheck` | 1 | `0x5D9` near-side target veto | tighten only |
 | `TeslaLaneNearSideDistance` | 3 | near-side range (m) | |
 | `LaneChangeRecheck` | 1 | obstacle recheck during a lane change | tighten only |
 | `NavLaneChange` | 0 | navigation lane changes | |

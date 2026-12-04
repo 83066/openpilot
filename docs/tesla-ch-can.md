@@ -117,7 +117,7 @@ GPS HUD 从蓝牙 CH 的 8 字节 `0x309` 读取经纬度和水平精度，从 `
   卡线程在下一次 CAN / 控制 / 发布入口应用参数快照，不与 params 线程竞争。只有本次驾驶的 `CarParamsSP` 带 `CH_TURN_SIGNAL` 时才真正启用。
 - `TeslaChLongSafety`（0x5D9 纵向辅助安全（试用），默认关，依赖 `TeslaChCan`，位于 Tesla 车辆 → 纵向）：见「0x5D9 纵向辅助安全」：把 0x5D9 前车作为 MPC 前车。
 - `XlinkCompanionToken`（字符串，默认空）：xlink 伴随服务的可选 token，见「CH GPS 转发到 xlink」。环境变量 `XLINK_COMPANION_TOKEN` 优先。
-- 高级控制中的 `TeslaLaneNearSideCheck`（0x5D9 车头侧方目标检查）默认关闭，依赖 `TeslaChCan`。
+- 高级控制中的 `TeslaLaneNearSideCheck`（0x5D9 车头侧方目标检查）默认开启（只收紧变道），依赖 `TeslaChCan`。
   `TeslaLaneNearSideDistance` 是纵向距离阈值，可按 1 米步进在 1–8 米间设置，默认 3 米。
 
 ## Panda

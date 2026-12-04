@@ -22,7 +22,6 @@ no longer matches also fails: delete it, so a converged file cannot regress.
 | `openpilot/selfdrive/selfdrived/selfdrived.py` | runtime and alerts | `TeslaControlRuntime` (absorbs `lane_change_alert`) | 23 |
 | `openpilot/selfdrive/controls/controlsd.py` | longitudinal control | `create_long_control` | 2 |
 | `openpilot/selfdrive/controls/plannerd.py` | longitudinal plan | `create_longitudinal_planner` (absorbs the traffic arbitrator) | 5 |
-| `openpilot/selfdrive/controls/lib/desire_helper.py` | lane change and desire | a fork module for the inline lane geometry | 21 |
 | `openpilot/system/manager/process_config.py` | processes | one `procs +=` hook | 14 |
 | `openpilot/selfdrive/ui/ui_state.py` | UI state | a fork UI state module | 8 |
 | `openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py` | onroad HUD | `TrafficControlRenderer`, `ch_lane_overlay` | 9 |
@@ -43,12 +42,13 @@ no longer matches also fails: delete it, so a converged file cannot regress.
 | `openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py` | `traffic_control` (UI) | the onroad HUD seam |
 
 Convergence order (one module per commit, zero output diff proven by `process_replay` or the rlog set): capnp slot
-plan, `desire_helper.py`, `selfdrived.py` and `card.py`, `long_mpc.py` and `map_controller.py`, then the rest.
+plan (done), `desire_helper.py` (done: back at the sync base, logic in fork `desire_helper_sp.py`), `selfdrived.py`
+and `card.py`, `long_mpc.py` and `map_controller.py`, then the rest.
 
 The design count of 22 came from a file-level grep. Four of those files, sunnypilot's `mads/helpers.py`,
 `steering_sub_layouts/mads_settings.py`, `sunnylink/capabilities.py` and `system/params_migration.py`, match only on
 their own `opendbc.sunnypilot.car.tesla.values` import, an unchanged upstream line. The audit reads fork-added lines
-only, so they need no row: 18 files carry fork-added Tesla/fork references.
+only, so they need no row: 17 files carry fork-added Tesla/fork references.
 
 ## C1 single sources of truth
 

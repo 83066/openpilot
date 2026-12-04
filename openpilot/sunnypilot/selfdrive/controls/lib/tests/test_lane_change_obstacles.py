@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 from openpilot.cereal import messaging
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
+from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import DesireHelperSP as DesireHelper, LaneChangeState
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import AUTO_LANE_FRESH_NS, CHECK_BITS, describe_lane_gate, disabled_check_keys
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
@@ -82,7 +82,7 @@ class TestObstaclePath(OpenpilotTestCase):
   def test_recheck_point_of_no_return(self):
     """A real CH obstacle aborts laneChangeStarting only before LANE_CHANGE_RECHECK_TIME_MAX; past it the change finishes."""
     from openpilot.common.realtime import DT_MDL
-    from openpilot.selfdrive.controls.lib.desire_helper import LANE_CHANGE_RECHECK_TIME_MAX, LANE_CHANGE_START_TIME
+    from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import LANE_CHANGE_RECHECK_TIME_MAX, LANE_CHANGE_START_TIME
     assert (LANE_CHANGE_RECHECK_TIME_MAX, LANE_CHANGE_START_TIME) == (1.8, 1.0)  # no lane geometry passed: 1.8 s cap
     adapter = ch_adapter(lane_frame(30), auto_frame(0))  # 0x247 30: right side blocked (physical)
     state = messaging.new_message('carStateSP').carStateSP

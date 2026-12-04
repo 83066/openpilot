@@ -112,8 +112,8 @@ Classes:
 - `i18n`: take upstream, regenerate, re-add the fork strings. Never three-way merge `.po` files.
 - `build`, `ci`, `binary`, `test`: as named. `binary` takes one side whole and rebuilds.
 
-Counts: inline 61, hook 29, del-port 20, test 11, build 9, seam 9, tesla 9, port 6, ci 4, submodule 4, binary 4,
-schema 3, i18n 3, del-fork 2, params 1, pick 1 (176).
+Counts: inline 61, hook 29, del-port 20, test 11, build 9, seam 8, tesla 9, port 6, ci 4, submodule 4, binary 4,
+schema 3, i18n 3, del-fork 2, params 1, pick 1 (175).
 
 | Path | St | +/- | Hunks | Class | Why |
 |---|---|---|---|---|---|
@@ -145,13 +145,12 @@ schema 3, i18n 3, del-fork 2, params 1, pick 1 (176).
 | `openpilot/selfdrive/car/card.py` | M | +50/-11 | 20 | seam | `TeslaCardAdapter`, backend registry (C0 seam) |
 | `openpilot/selfdrive/controls/controlsd.py` | M | +2/-2 | 2 | seam | `create_long_control` factory (C0 seam) |
 | `openpilot/selfdrive/controls/lib/accel_boost.py` | D | +0/-38 | 1 | del-fork | AccelBoost shell removed (`d044ab842`) |
-| `openpilot/selfdrive/controls/lib/desire_helper.py` | M | +174/-10 | 21 | seam | CH lane-change geometry inline; `LANE_CHANGE_START_TIME` 0.5 to 1.0 for all brands |
 | `openpilot/selfdrive/controls/lib/longcontrol.py` | M | +8/-2 | 4 | inline | `stopping_policy` for longitudinal backends |
 | `openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py` | M | +70/-27 | 20 | tesla | backend tuning inline; ports of 39445 / 39440 |
 | `openpilot/selfdrive/controls/lib/longitudinal_planner.py` | M | +19/-13 | 14 | inline | ports of 39307 / 39445 / 39440; CH lead hand-off; `sp-npu: turn-accel-cap` hook (fork `turn_accel_cap.py`, Tesla only) |
 | `openpilot/selfdrive/controls/plannerd.py` | M | +16/-6 | 5 | seam | `create_longitudinal_planner`, traffic arbitrator (C0 seam) |
 | `openpilot/selfdrive/modeld/helpers.py` | M | +4/-4 | 2 | hook | Chestnut loading, selected-model readiness |
-| `openpilot/selfdrive/modeld/modeld.py` | M | +11/-6 | 7 | inline | Tesla `DesireHelper` wiring, CH vetoes on the stock model |
+| `openpilot/selfdrive/modeld/modeld.py` | M | +11/-6 | 7 | inline | `DesireHelperSP` import (`sp-npu: lane-change`), CH vetoes on the stock model |
 | `openpilot/selfdrive/pandad/SConscript` | M | +2/-2 | 1 | build | libusb + SPI for the F4 / DOS panda |
 | `openpilot/selfdrive/pandad/panda.cc` | M | +30/-3 | 5 | inline | dynamic TX whitelist commands (0xe9 / 0xea) |
 | `openpilot/selfdrive/pandad/panda.h` | M | +33/-1 | 3 | inline | dynamic TX whitelist commands |

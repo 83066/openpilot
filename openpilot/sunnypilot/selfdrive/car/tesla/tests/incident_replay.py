@@ -18,7 +18,7 @@ from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 from openpilot.cereal import log, messaging
 from openpilot.common.params import Params
 from openpilot.common.prefix import OpenpilotPrefix
-from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState, update_desire_helper
+from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import DesireHelperSP as DesireHelper, LaneChangeState, update_desire_helper
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import CH_BLE_SOURCE, CH_WIRED_PRIORITY_NS, TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_can_bled import ble_message
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import CH_BUS1_REMAP, Level, ch_geometry_usable, side_verdict

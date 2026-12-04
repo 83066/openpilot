@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 from openpilot.cereal import messaging
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState
+from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import DesireHelperSP as DesireHelper, LaneChangeState
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
 from openpilot.sunnypilot.selfdrive.car.tesla.ch_lane_gate import Level, describe_lane_gate, disabled_check_keys, side_verdict
@@ -99,7 +99,7 @@ class TestLanePermission(OpenpilotTestCase):
       assert dh.desire == 0
 
   def test_modeld_desire_helper_wiring(self):
-    from openpilot.selfdrive.controls.lib.desire_helper import LANE_CHANGE_SPEED_MIN, update_desire_helper
+    from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import LANE_CHANGE_SPEED_MIN, update_desire_helper
 
     class SM(dict):
       fresh = True
@@ -156,7 +156,7 @@ class TestLanePermission(OpenpilotTestCase):
       assert dh2.update.call_args.args[3] is True
 
   def test_critical_blindspot_wiring_from_native_level(self):
-    from openpilot.selfdrive.controls.lib.desire_helper import update_desire_helper
+    from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import update_desire_helper
 
     class SM(dict):
       fresh = True

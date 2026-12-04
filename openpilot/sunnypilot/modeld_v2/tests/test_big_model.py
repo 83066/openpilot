@@ -469,7 +469,7 @@ def _ch_state(lane=10, request=0, auto=0):
 
 
 def _started_lane_change(right=True):
-  from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+  from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import DesireHelperSP as DesireHelper
   from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
   dh = DesireHelper()
   dh.alc.update_params = lambda: None
@@ -515,7 +515,7 @@ def test_ch_obstacle_only_affects_lane_change_state(monkeypatch, right, recheck,
 
 def test_committed_lane_change_survives_turn_band_dip():
   """Slowing into the junction-turn speed band after the 1.0 s cutoff must not reject the phone model or abort the lane change."""
-  from openpilot.selfdrive.controls.lib.desire_helper import LANE_CHANGE_TIME_MAX
+  from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import LANE_CHANGE_TIME_MAX
   right_obstacle = _ch_state(lane=30)
   assert right_obstacle.laneChangeRightObstacle and right_obstacle.laneTurnRightBlocked
   dh, cs = _started_lane_change(right=True)

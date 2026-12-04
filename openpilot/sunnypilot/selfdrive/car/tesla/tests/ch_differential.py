@@ -79,7 +79,7 @@ class DesireSM(dict):
 
 def build_stack(cfg, sm):
   """(adapter, desire_helper) configured through the params path: NavLaneChange, TeslaChCan, BydRouteLaneSignals, TeslaAutoOvertake, LaneTurnDesire."""
-  from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+  from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import DesireHelperSP as DesireHelper
   from openpilot.sunnypilot.selfdrive.car.tesla.card_adapter import TeslaCardAdapter
   car_interface = SimpleNamespace(CS=None, CP_SP=SimpleNamespace(flags=int(TeslaFlagsSP.CH_TURN_SIGNAL)))
   adapter = TeslaCardAdapter("tesla", car_interface, sm)
@@ -127,7 +127,7 @@ def overtake_fields(adapter):
 
 
 def desire_fields(dh, sm, state, lane_change_prob, left_edge, right_edge, suppress):
-  from openpilot.selfdrive.controls.lib.desire_helper import update_desire_helper
+  from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import update_desire_helper
   update_desire_helper(dh, sm, "tesla", lane_change_prob, left_edge, right_edge, suppress_lane_turn=suppress)
   return {"state": int(dh.lane_change_state), "direction": int(dh.lane_change_direction), "desire": int(dh.desire),
           "turn": int(dh.lane_turn_direction), "timer": round(dh.lane_change_timer, 6)}

@@ -189,12 +189,12 @@ schema 3, i18n 3, del-fork 2, params 1, pick 1 (173).
 | `openpilot/selfdrive/ui/sunnypilot/layouts/settings/vehicle/brands/tesla.py` | M | +153/-9 | 12 | seam | Tesla settings page: CH, overtake, traffic, speed limit (C0 seam) |
 | `openpilot/selfdrive/ui/sunnypilot/mici/layouts/settings.py` | M | +5/-0 | 2 | hook | mici Tesla settings entry |
 | `openpilot/selfdrive/ui/sunnypilot/mici/onroad/hud_renderer.py` | M | +4/-0 | 4 | tesla | `TrafficControlRenderer` (compact) |
-| `openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py` | M | +45/-0 | 9 | seam | `TrafficControlRenderer`, CH lane card, NPU HUD (C0 seam) |
+| `openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py` | M | +11/-0 | 5 | seam | `TrafficControlRenderer`, CH lane card, model status line (`model_status.py`) (C0 seam) |
 | `openpilot/selfdrive/ui/sunnypilot/onroad/model_renderer.py` | M | +26/-0 | 4 | inline | CH 0x239 lane overlay styles |
 | `openpilot/selfdrive/ui/sunnypilot/ui_state.py` | M | +7/-7 | 7 | inline | model readiness, brightness, Tesla switches |
 | `openpilot/selfdrive/ui/translations/app.pot` | M | +125/-0 | 1 | i18n | fork strings |
-| `openpilot/selfdrive/ui/translations/app_zh-CHS.po` | M | +1065/-5 | 7 | i18n | fork strings (zh-CHS) |
-| `openpilot/selfdrive/ui/translations/app_zh-CHT.po` | M | +1065/-5 | 7 | i18n | fork strings (zh-CHT) |
+| `openpilot/selfdrive/ui/translations/app_zh-CHS.po` | M | +1069/-5 | 7 | i18n | fork strings (zh-CHS) |
+| `openpilot/selfdrive/ui/translations/app_zh-CHT.po` | M | +1069/-5 | 7 | i18n | fork strings (zh-CHT) |
 | `openpilot/selfdrive/ui/ui_state.py` | M | +17/-5 | 8 | seam | legacy experimental flag from the backend session (C0 seam) |
 | `openpilot/sunnypilot/SConscript` | M | +1/-2 | 1 | build | `legacy_mpc` build; locationd dropped (2112 pre-port) |
 | `openpilot/sunnypilot/common/transformations/SConscript` | D | +0/-4 | 1 | del-port | sunnypilot#2112 pre-port (`2f22fe43a`) |

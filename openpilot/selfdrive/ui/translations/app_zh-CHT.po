@@ -1584,6 +1584,10 @@ msgstr "自動 (2 Mbps ×2)"
 msgid "Phone NPU Status"
 msgstr "手機 NPU 狀態"
 
+#: openpilot/selfdrive/ui/sunnypilot/onroad/model_status.py
+msgid "Phone NPU"
+msgstr "手機 NPU"
+
 #: openpilot/selfdrive/ui/sunnypilot/layouts/settings/phone_npu.py
 msgid "Phone NPU Host"
 msgstr "手機 NPU 位址"

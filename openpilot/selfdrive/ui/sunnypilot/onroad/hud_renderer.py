@@ -4,7 +4,6 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-import time
 import pyray as rl
 
 from openpilot.common.constants import CV
@@ -18,6 +17,7 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.turn_signal import TurnSignalContr
 from openpilot.selfdrive.ui.sunnypilot.onroad.traffic_control import TrafficControlRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.lane_change_status import draw_lane_change_status
 from openpilot.selfdrive.ui.sunnypilot.onroad.ch_lane_overlay import ChLaneOverlayRenderer
+from openpilot.selfdrive.ui.sunnypilot.onroad.model_status import draw_model_status  # sp-npu: model-status
 from openpilot.selfdrive.ui.sunnypilot.onroad.circular_alerts import CircularAlertsRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.speed_renderer import SpeedRenderer
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
@@ -27,20 +27,6 @@ from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 SLA_ACTIVE_COLOR = rl.Color(0x91, 0x9b, 0x95, 0xff)
-# Hold the NPU icon green briefly across short Wi-Fi / timeout jitter while SourceBlender transitions,
-# then drop to grey if phone frames stay absent.
-NPU_ICON_HOLD_S = 1.0
-
-
-def npu_icon_active(model_ok: bool, phone_frame: bool, now: float,
-                    last_phone_t: float | None, hold_s: float = NPU_ICON_HOLD_S) -> tuple[bool, float | None]:
-  if not model_ok:
-    return False, None
-  if phone_frame:
-    return True, now
-  if last_phone_t is not None and 0.0 <= now - last_phone_t <= hold_s:
-    return True, last_phone_t
-  return False, None
 
 
 class HudRendererSP(HudRenderer):
@@ -57,9 +43,6 @@ class HudRendererSP(HudRenderer):
     self.speed_renderer = SpeedRenderer()
     self.ch_lane_overlay = ChLaneOverlayRenderer()
     self._torque_bar = TorqueBar(scale=3.0, always=True)
-    self._npu_icon = gui_app.texture('icons_mici/NPU.png', 144, 106)
-    self._npu_icon_started_frame: int = -1
-    self._npu_last_phone_t: float | None = None
 
     self.pcm_cruise_speed: bool = True
     self.show_icbm_status: bool = False
@@ -170,22 +153,5 @@ class HudRendererSP(HudRenderer):
     self.traffic_control_renderer.render(rect)
     draw_lane_change_status(rect)
     self.ch_lane_overlay.render(rect)
+    draw_model_status(rect)  # sp-npu: model-status
     self.rocket_fuel.render(rect, ui_state.sm)
-    self._draw_npu_icon(rect)
-
-  def _draw_npu_icon(self, rect: rl.Rectangle) -> None:
-    # Phone NPU source: green = phone active (with short hysteresis across transient timeouts),
-    # grey = local model. Hidden with chestnut.
-    if not ui_state.started or ui_state.chestnut_present:
-      self._npu_last_phone_t = None
-      return
-    if self._npu_icon_started_frame != ui_state.started_frame:
-      self._npu_icon_started_frame = ui_state.started_frame
-      self._npu_last_phone_t = None
-    sm = ui_state.sm
-    model_ok = (sm.alive['modelV2'] and sm.valid['modelV2'] and
-                sm.recv_frame['modelV2'] >= ui_state.started_frame)
-    phone_frame = model_ok and sm['modelV2'].big
-    phone, self._npu_last_phone_t = npu_icon_active(model_ok, phone_frame, time.monotonic(), self._npu_last_phone_t)
-    position = rl.Vector2(rect.x + 30, rect.y + rect.height - self._npu_icon.height - 60 - get_bottom_dev_ui_offset())
-    rl.draw_texture_ex(self._npu_icon, position, 0.0, 1.0, COLORS.ENGAGED if phone else COLORS.GREY)

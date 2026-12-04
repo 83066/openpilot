@@ -24,7 +24,7 @@ no longer matches also fails: delete it, so a converged file cannot regress.
 | `openpilot/selfdrive/controls/plannerd.py` | longitudinal plan | `create_longitudinal_planner` (absorbs the traffic arbitrator) | 5 |
 | `openpilot/system/manager/process_config.py` | processes | one `procs +=` hook | 14 |
 | `openpilot/selfdrive/ui/ui_state.py` | UI state | a fork UI state module | 8 |
-| `openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py` | onroad HUD | `TrafficControlRenderer`, `ch_lane_overlay` | 9 |
+| `openpilot/selfdrive/ui/sunnypilot/onroad/hud_renderer.py` | onroad HUD | `TrafficControlRenderer`, `ch_lane_overlay` | 5 |
 | `openpilot/selfdrive/ui/sunnypilot/layouts/settings/vehicle/brands/tesla.py` | Tesla settings page | `tesla_settings.py` | 12 |
 
 ### Legacy importers: converge, then delete the row

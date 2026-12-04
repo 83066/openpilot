@@ -21,13 +21,6 @@ YIELD = (0.15, 0.32)
 X_IDXS = np.array(ModelConstants.X_IDXS)
 
 
-def ch_obstacle_avoid(gate) -> bool:
-  """Tesla CH reports an active side-obstacle offset (visual-debug offset side, or a planner offset >= 0.15 m); gate may be None."""
-  return bool(gate is not None and gate.chEnabled and
-              ((gate.visualDebugFresh and gate.offsetSide != 0) or
-               (gate.status2Fresh and abs(gate.ppOffsetDesiredM) >= 0.15)))
-
-
 class Blendful:
   def __init__(self):
     self.lane_width = FirstOrderFilter(LANE_WIDTH_DEFAULT, 10.0, DT_MDL, initialized=False)

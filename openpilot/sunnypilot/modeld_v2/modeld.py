@@ -9,7 +9,6 @@ See the LICENSE.md file in the root directory for more details.
 from collections.abc import Callable
 from functools import partial
 import gc
-import math
 import os
 os.environ['GMMU'] = '0'
 from tinygrad.device import Device
@@ -41,7 +40,8 @@ from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
-from openpilot.sunnypilot.modeld_v2.blendful import Blendful, ch_obstacle_avoid
+from openpilot.sunnypilot.modeld_v2.blendful import Blendful
+from openpilot.sunnypilot.modeld_v2.brand_hooks import model_brand_hooks  # sp-npu: brand-hooks
 from openpilot.sunnypilot.modeld_v2.big_model import (SourceBlender, BigReplyLatch, FrameDelayEstimator, get_phone_action_from_model,
                                                       ms_since_eof, nanos_since_boot, select_frame)
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
@@ -390,9 +390,8 @@ def main(demo=False):
   # TODO Move smooth seconds to action function
   long_delay = CP.longitudinalActuatorDelay + model.LONG_SMOOTH_SECONDS
   prev_action = log.ModelDataV2.Action()
-  # Phone action clip: 350 deg steering-wheel angle keeps low-speed turns inside the Model Y 360 deg EPAS limit.
-  phone_max_curvature = (math.radians(350.0 / CP.steerRatio) / CP.wheelbase
-                         if CP.brand == 'tesla' and CP.wheelbase > 0 and CP.steerRatio > 0 else None)
+  hooks = model_brand_hooks(CP)
+  phone_max_curvature = hooks.phone_max_curvature
   phone_nav_flags = 0  # navigation flags of the last adopted phone frame, held for PHONE_NAV_HOLD_NS
   phone_nav_eof = 0  # timestamp_eof of the last adopted phone frame
 
@@ -401,7 +400,7 @@ def main(demo=False):
   nav_enabled = False
   nav_param_ns = 0
   meta_constants = load_meta_constants()
-  RELC = RoadEdgeLaneChangeController(minimum_speed=0.) if CP.brand == "tesla" else RoadEdgeLaneChangeController()
+  RELC = RoadEdgeLaneChangeController(minimum_speed=hooks.relc_minimum_speed)
   blendful = Blendful()
   blendful_enabled = False
 
@@ -526,11 +525,8 @@ def main(demo=False):
 
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
-      cs = sm['carState']
-      sp_fresh = CP.brand == 'tesla' and sm.all_checks(['carStateSP'])
-      sp_state = sm['carStateSP']
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
-      ch_obstacle_avoid_active = ch_obstacle_avoid(sp_state.teslaLaneGate if sp_fresh else None)
+      ch_obstacle_avoid_active = hooks.obstacle_avoid(sm)
       # Blendful (SP #2073) is stateful: one update per frame, on the source that drives the action (phone once w >= 0.5).
       def blendful_for(output):
         local = output is model_output
@@ -570,11 +566,8 @@ def main(demo=False):
       # select_frame() can wait up to 50 ms for the phone reply: gate DesireHelper and nav_decider on the newest 100 Hz state.
       gate_sm.update(0)
       cs = gate_sm['carState']
-      sp_fresh = CP.brand == 'tesla' and gate_sm.all_checks(['carStateSP'])
-      sp_state = gate_sm['carStateSP']
-      # Phone nav model already steers a nav-owned turn signal; a LaneTurnDesire on top would double the turn. Driver blinkers unaffected.
       # The held flags keep one 50 ms phone timeout from flickering the suppression off mid-turn.
-      suppress_lane_turn = (nav_flags & 12) == 12 and sp_fresh and sp_state.teslaLaneGate.navOwned
+      suppress_lane_turn = hooks.suppress_lane_turn(gate_sm, nav_flags)
       update_desire_helper(DH, gate_sm, CP.brand, lane_change_prob, left_edge, right_edge,
                            modelv2_send.modelV2 if modelv2_send.valid else None, suppress_lane_turn=suppress_lane_turn)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state

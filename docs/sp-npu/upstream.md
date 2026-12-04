@@ -150,7 +150,7 @@ schema 3, i18n 3, del-fork 2, params 1, pick 1 (175).
 | `openpilot/selfdrive/controls/lib/longitudinal_planner.py` | M | +19/-13 | 14 | inline | ports of 39307 / 39445 / 39440; CH lead hand-off; `sp-npu: turn-accel-cap` hook (fork `turn_accel_cap.py`, Tesla only) |
 | `openpilot/selfdrive/controls/plannerd.py` | M | +16/-6 | 5 | seam | `create_longitudinal_planner`, traffic arbitrator (C0 seam) |
 | `openpilot/selfdrive/modeld/helpers.py` | M | +4/-4 | 2 | hook | Chestnut loading, selected-model readiness |
-| `openpilot/selfdrive/modeld/modeld.py` | M | +11/-6 | 7 | inline | `DesireHelperSP` import (`sp-npu: lane-change`), CH vetoes on the stock model |
+| `openpilot/selfdrive/modeld/modeld.py` | M | +12/-6 | 7 | inline | `DesireHelperSP` and `model_brand_hooks` imports (`sp-npu:` marked), carStateSP for the CH gate; `AM_PERF_LEVEL=high` removed (hardware exception: UT3G eGPUs drop off the bus at the top clock, `c865dfb21`) |
 | `openpilot/selfdrive/pandad/SConscript` | M | +2/-2 | 1 | build | libusb + SPI for the F4 / DOS panda |
 | `openpilot/selfdrive/pandad/panda.cc` | M | +30/-3 | 5 | inline | dynamic TX whitelist commands (0xe9 / 0xea) |
 | `openpilot/selfdrive/pandad/panda.h` | M | +33/-1 | 3 | inline | dynamic TX whitelist commands |
@@ -208,13 +208,13 @@ schema 3, i18n 3, del-fork 2, params 1, pick 1 (175).
 | `openpilot/sunnypilot/mapd/live_map_data/base_map_data.py` | M | +3/-3 | 3 | port | sunnypilot#2112 GPS fuser pre-port (`2f22fe43a`) |
 | `openpilot/sunnypilot/mapd/live_map_data/osm_map_data.py` | M | +4/-6 | 4 | port | sunnypilot#2112 pre-port |
 | `openpilot/sunnypilot/mapd/tests/test_osm_map_data.py` | M | +12/-16 | 11 | port | sunnypilot#2112 pre-port |
-| `openpilot/sunnypilot/modeld_v2/blendful.py` | M | +28/-9 | 9 | inline | Blendful avoidance; CH gates kept out of phone model selection |
+| `openpilot/sunnypilot/modeld_v2/blendful.py` | M | +21/-9 | 8 | inline | Blendful avoidance (`YIELD`, obstacle yield); Tesla `ch_obstacle_avoid` moved to `car/tesla/model_hooks.py` |
 | `openpilot/sunnypilot/modeld_v2/compile_warp.py` | M | +12/-4 | 4 | inline | pinned artifacts; pick 2100 (`a839b07d8`) |
 | `openpilot/sunnypilot/modeld_v2/fill_model_msg.py` | M | +7/-3 | 4 | inline | precomputed path polynomial fit (perf) |
 | `openpilot/sunnypilot/modeld_v2/frame_fusion.py` | M | +9/-6 | 5 | inline | pinned artifacts; pick 2100 |
 | `openpilot/sunnypilot/modeld_v2/helpers.py` | M | +18/-1 | 4 | inline | pinned artifacts; pick 2100 |
 | `openpilot/sunnypilot/modeld_v2/model_adapters.py` | M | +19/-5 | 8 | inline | Chestnut loading, selected-model readiness |
-| `openpilot/sunnypilot/modeld_v2/modeld.py` | M | +111/-14 | 21 | inline | phone NPU model over xlink, CH gates, SubMaster checks |
+| `openpilot/sunnypilot/modeld_v2/modeld.py` | M | +103/-13 | 19 | inline | phone NPU model over xlink, SubMaster checks; brand behavior through `model_brand_hooks` (no `CP.brand` checks) |
 | `openpilot/sunnypilot/modeld_v2/models/driving_warp_1344x760_tinygrad.pkl` | M | +2/-2 | 1 | binary | rebuilt warp kernels |
 | `openpilot/sunnypilot/modeld_v2/models/driving_warp_1928x1208_tinygrad.pkl` | M | +2/-2 | 1 | binary | rebuilt warp kernels |
 | `openpilot/sunnypilot/modeld_v2/tests/test_blendful.py` | M | +25/-0 | 1 | test | Blendful avoidance |

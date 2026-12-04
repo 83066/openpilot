@@ -414,6 +414,7 @@ def test_modeld_c3_wiring_source():
   assert "if frame.deadline_ms > 0:" in src
   assert "frame_delay_estimator.update(ms_since_eof(meta_main.timestamp_eof))" in src
   assert "get_phone_action_from_model(output, prev_action, lat_t, long_t, v_ego, blendful_for(output), phone_max_curvature)" in src
+  assert "phone_max_curvature = hooks.phone_max_curvature" in src and "CP.brand ==" not in src  # brand logic lives in brand_hooks
   assert "sp.bigActionT = list(action_t)" in src
   assert "camera_to_model_ms = ms_since_eof(meta_main.timestamp_eof)" in src
   assert "sp.bigSource = frame.source" in src and "sp.bigDeadlineMs = frame.deadline_ms" in src

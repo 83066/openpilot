@@ -35,6 +35,7 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.sunnypilot.selfdrive.controls.lib.desire_helper_sp import DesireHelperSP as DesireHelper, update_desire_helper  # sp-npu: lane-change
+from openpilot.sunnypilot.modeld_v2.brand_hooks import model_brand_hooks  # sp-npu: brand-hooks
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
@@ -343,7 +344,7 @@ def main(demo=False):
   prev_action = log.ModelDataV2.Action()
 
   DH = DesireHelper()
-  RELC = RoadEdgeLaneChangeController(minimum_speed=0.) if CP.brand == "tesla" else RoadEdgeLaneChangeController()
+  RELC = RoadEdgeLaneChangeController(minimum_speed=model_brand_hooks(CP).relc_minimum_speed)
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame

@@ -2,8 +2,9 @@
 
 A slow 0x5D9 mux 4 lead plus a clear 0x239 passing lane, confirmed over a closing-speed-scaled dwell (0.6-1.5 s), requests
 one turn-stalk pulse, then a 10 s cooldown. TurnSignalArbiter owns the 0x249 pulse; this class only decides when and which
-way. Comparable target clearances rank eligible sides, with left as the tie-break. Driver input, a blinker, a lane change in
-progress, a navigation request or a fresh 0x24A intent stops it immediately.
+way. Only the left side is eligible unless right_allowed; comparable target clearances rank eligible sides, with left as
+the tie-break. Driver input, a blinker, a lane change in progress, a navigation request or a fresh 0x24A intent stops it
+immediately.
 
 It never starts below the configurable TeslaAutoOvertakeMinSpeedKph (default 20 km/h), near a stop-type traffic control
 (Tesla 0x2B9 traffic-control distance, latched and dead-reckoned through brief dropouts), while the model or radar shows the
@@ -163,7 +164,10 @@ class _SideTargetTracker:
 
 
 class TeslaAutoOvertake:
-  def __init__(self):
+  def __init__(self, right_allowed: bool = False):
+    # Left only by default: Chinese traffic rules pass on the left, and the right lanes are the slow lanes. The 2026-12-04
+    # log set (26 routes) had 18 of 39 overtakes start to the right, which the driver reported as moving into the slow lane.
+    self.right_allowed = right_allowed
     self.enabled = False
     self.last_overtake_ns: int | None = None
     self.last_direction = 0
@@ -319,6 +323,8 @@ class TeslaAutoOvertake:
     for direction, side, exists, usage, fork, blindspot, side_dx in (
         (LEFT, "Left", gate.leftLaneExists, gate.leftLineUsage, gate.leftFork, cs.leftBlindspot, gate.leftLaneTargetDx),
         (RIGHT, "Right", gate.rightLaneExists, gate.rightLineUsage, gate.rightFork, cs.rightBlindspot, gate.rightLaneTargetDx)):
+      if direction == RIGHT and not self.right_allowed:
+        continue
       if route_lane_allowed is not None and not route_lane_allowed(direction):
         continue
       if not exists or usage not in LINE_USABLE or fork == FORK_SELECTED:

@@ -40,7 +40,7 @@ if ! command -v scons &>/dev/null && [ -f /usr/local/venv/bin/scons ]; then
   export PATH="/usr/local/venv/bin:$PATH"
 fi
 
-BUILD_BRANCH="XL-tl-new-20.6-tici"
+BUILD_BRANCH="XL-tl-test-20.8-tici"
 
 
 # set git identity

@@ -72,22 +72,29 @@ def run(cmd: list[str], cwd: str | None = None) -> str:
 
 
 def _format_git_fetch_progress(line: str) -> str | None:
-  match = re.search(r"Receiving objects:\s*(\d+)%.*?(?:\|\s*([\d.]+)\s*(bytes|KiB|MiB|GiB)/s)?", line)
-  if match is None:
+  percent_match = re.search(r"Receiving objects:\s*(\d+)%", line)
+  if percent_match is None:
     return None
 
-  percent, speed, unit = match.groups()
-  if speed is None or unit is None:
+  percent = percent_match.group(1)
+  speed_match = re.search(r"\|\s*([\d.]+)\s*(bytes|B|kB|MB|GB|KiB|MiB|GiB)/s\b", line)
+  if speed_match is None:
     return f"{percent}%"
 
-  speed_bytes = float(speed) * {"bytes": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}[unit]
+  speed, unit = speed_match.groups()
+  unit_multipliers = {
+    "bytes": 1, "B": 1,
+    "kB": 1_000, "MB": 1_000_000, "GB": 1_000_000_000,
+    "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3,
+  }
+  speed_bytes = float(speed) * unit_multipliers[unit]
   if speed_bytes >= 1_000_000:
     speed_text = f"{speed_bytes / 1_000_000:.1f} MB/s"
   elif speed_bytes >= 1_000:
     speed_text = f"{speed_bytes / 1_000:.0f} KB/s"
   else:
     speed_text = f"{speed_bytes:.0f} B/s"
-  return f"{speed_text} {percent}%"
+  return f"{percent}% · {speed_text}"
 
 
 def set_consistent_flag(consistent: bool) -> None:

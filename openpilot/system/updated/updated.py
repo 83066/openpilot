@@ -71,6 +71,19 @@ def run(cmd: list[str], cwd: str | None = None) -> str:
   return subprocess.check_output(cmd, cwd=cwd, stderr=subprocess.STDOUT, encoding='utf8')
 
 
+def format_download_speed(progress_line: str) -> str | None:
+  match = re.search(r"(?P<speed>\d+(?:\.\d+)?)\s*(?P<unit>[KMG]i?B)/s", progress_line, re.IGNORECASE)
+  if match is None:
+    return None
+
+  units = {"kb": 1024, "kib": 1024, "mb": 1024**2, "mib": 1024**2, "gb": 1024**3, "gib": 1024**3}
+  bytes_per_second = float(match.group("speed")) * units[match.group("unit").lower()]
+  kilobytes_per_second = bytes_per_second / 1024
+  if kilobytes_per_second >= 1024:
+    return f"{kilobytes_per_second / 1024:.1f}MB/s"
+  return f"{max(round(kilobytes_per_second), 1)}KB/s"
+
+
 def set_consistent_flag(consistent: bool) -> None:
   os.sync()
   consistent_file = Path(os.path.join(FINALIZED, ".overlay_consistent"))
@@ -357,6 +370,7 @@ class Updater:
   def fetch_update(self) -> None:
     cloudlog.info("attempting git fetch inside staging overlay")
 
+    self.params.put("UpdaterDownloadSpeed", "", block=True)
     self.params.put("UpdaterState", "downloading...", block=True)
 
     # TODO: cleanly interrupt this and invalidate old update
@@ -368,7 +382,31 @@ class Updater:
     run(["git", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], OVERLAY_MERGED)
 
     branch = self.target_branch
-    git_fetch_output = run(["git", "fetch", "origin", branch], OVERLAY_MERGED)
+    git_fetch_cmd = ["git", "fetch", "--progress", "origin", branch]
+    fetch_process = subprocess.Popen(git_fetch_cmd, cwd=OVERLAY_MERGED, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, bufsize=1)
+    fetch_output = []
+    progress_line = ""
+    last_speed = None
+    while char := fetch_process.stdout.read(1):
+      if char in "\r\n":
+        fetch_output.append(progress_line)
+        speed = format_download_speed(progress_line)
+        if speed is not None and speed != last_speed:
+          self.params.put("UpdaterDownloadSpeed", speed)
+          last_speed = speed
+        progress_line = ""
+      else:
+        progress_line += char
+    if progress_line:
+      fetch_output.append(progress_line)
+      speed = format_download_speed(progress_line)
+      if speed is not None and speed != last_speed:
+        self.params.put("UpdaterDownloadSpeed", speed)
+    fetch_returncode = fetch_process.wait()
+    git_fetch_output = "\n".join(fetch_output)
+    if fetch_returncode:
+      raise subprocess.CalledProcessError(fetch_returncode, git_fetch_cmd, output=git_fetch_output)
     cloudlog.info("git fetch success: %s", git_fetch_output)
 
     cloudlog.info("git reset in progress")
@@ -396,6 +434,7 @@ class Updater:
       handle_agnos_update()
 
     # Create the finalized, ready-to-swap update
+    self.params.put("UpdaterDownloadSpeed", "", block=True)
     self.params.put("UpdaterState", "finalizing update...", block=True)
     finalize_update()
     cloudlog.info("finalize success!")
@@ -484,6 +523,7 @@ def main() -> None:
         OVERLAY_INIT.unlink(missing_ok=True)
 
       try:
+        params.put("UpdaterDownloadSpeed", "", block=True)
         params.put("UpdaterState", "idle", block=True)
         update_successful = (update_failed_count == 0)
         updater.set_params(update_successful, update_failed_count, exception)

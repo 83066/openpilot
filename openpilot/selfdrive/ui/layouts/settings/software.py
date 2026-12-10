@@ -112,6 +112,10 @@ class SoftwareLayout(Widget):
       self._download_btn.action_item.set_enabled(False)
       # Use the mapping, with a fallback to the original state string
       display_text = STATE_TO_DISPLAY_TEXT.get(updater_state, updater_state)
+      if updater_state == "downloading...":
+        download_speed = ui_state.params.get("UpdaterDownloadSpeed") or ""
+        if download_speed:
+          display_text = f"{display_text}  {download_speed}"
       self._download_btn.action_item.set_value(display_text)
     else:
       if failed_count > 0:

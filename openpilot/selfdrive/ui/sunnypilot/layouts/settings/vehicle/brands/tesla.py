@@ -49,8 +49,14 @@ class TeslaSettings(BrandSettings):
       "",
       param="TeslaAutoSpeedLimit",
     )
+    self.eap_coexist_toggle = toggle_item_sp(
+      tr("OP + Stock EAP/Autopark Coexistence"),
+      "",
+      param="TeslaEapCoexist",
+    )
     self.items = [self.coop_steering_toggle, self.mads_screen_button, self.traffic_control_toggle,
-                  self.traffic_stop_reference, self.traffic_control_max_speed, self.auto_speed_limit_toggle]
+                  self.traffic_stop_reference, self.traffic_control_max_speed, self.auto_speed_limit_toggle,
+                  self.eap_coexist_toggle]
 
   def update_settings(self):
     coop_steering_desc = (
@@ -94,3 +100,12 @@ class TeslaSettings(BrandSettings):
     self.auto_speed_limit_toggle.set_description(auto_speed_limit_desc)
     self.auto_speed_limit_toggle.set_visible(has_vehicle_bus and ui_state.has_longitudinal_control)
     self.auto_speed_limit_toggle.action_item.set_enabled(ui_state.is_offroad())
+
+    eap_coexist_desc = (
+      f"{tr('Allows openpilot and stock Tesla EAP/Autopark/Summon to coexist via atomic bus ownership.')}<br>" +
+      f"{tr('Single-pull (or single right scroll press on stalkless models) engages openpilot; double-pull/press engages stock EAP.')}"
+    )
+    if not ui_state.is_offroad():
+      eap_coexist_desc = f"<b>{enable_offroad_msg}</b><br><br>{eap_coexist_desc}"
+    self.eap_coexist_toggle.set_description(eap_coexist_desc)
+    self.eap_coexist_toggle.action_item.set_enabled(ui_state.is_offroad())

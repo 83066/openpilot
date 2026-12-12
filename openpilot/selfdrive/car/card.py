@@ -24,6 +24,8 @@ from openpilot.selfdrive.car.helpers import convert_to_capnp
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
+from openpilot.sunnypilot.selfdrive.car.tesla_auto_speed_limit import TeslaAutoSpeedLimit
+from opendbc.sunnypilot.car.tesla.values import TeslaSafetyFlagsSP
 from openpilot.sunnypilot.selfdrive.traffic_control.tesla_observer import (
   TeslaTrafficControlObserver, publish_tesla_traffic_control,
 )
@@ -127,6 +129,8 @@ class Car:
       self.RI = RI
 
     self.traffic_control_observer = TeslaTrafficControlObserver() if self.CP.brand == "tesla" else None
+    self.tesla_auto_speed_limit = TeslaAutoSpeedLimit(self.params) if (self.CP.brand == "tesla" and self.CP.openpilotLongitudinalControl and
+                                                                       bool(self.CP_SP.safetyParam & TeslaSafetyFlagsSP.AUTO_SPEED_LIMIT)) else None
 
     self.CP.alternativeExperience = 0
     # mads
@@ -194,6 +198,8 @@ class Car:
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
+    if self.tesla_auto_speed_limit is not None:
+      self.tesla_auto_speed_limit.observe(can_list)
 
     if self.traffic_control_observer is not None:
       self.traffic_control_observer.update(can_list, time.monotonic_ns())
@@ -287,6 +293,8 @@ class Car:
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
+      if self.tesla_auto_speed_limit is not None:
+        can_sends.extend(self.tesla_auto_speed_limit.update(CS, CC, self.sm))
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
@@ -312,6 +320,8 @@ class Car:
 
       # sunnypilot
       self.v_cruise_helper.read_custom_set_speed_params()
+      if self.tesla_auto_speed_limit is not None:
+        self.tesla_auto_speed_limit.update_params()
 
       time.sleep(0.1)
 

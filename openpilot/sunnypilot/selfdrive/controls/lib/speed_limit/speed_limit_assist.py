@@ -120,7 +120,7 @@ class SpeedLimitAssist:
   def _resolve_pcm_long_required_max(self) -> float:
     speed_conv = CV.MS_TO_KPH if self.is_metric else CV.MS_TO_MPH
     limit_floor_conv = math.floor(self._speed_limit_final_last * speed_conv)
-    return resolve_pcm_long_required_max(self.is_metric, limit_floor_conv, self._has_speed_limit)
+    return resolve_pcm_long_required_max(self.is_metric, limit_floor_conv, self._has_speed_limit, brand=self.CP.brand)
 
   @property
   def v_cruise_cluster_below_confirm_speed_threshold(self) -> bool:

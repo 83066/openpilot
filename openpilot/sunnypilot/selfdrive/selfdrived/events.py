@@ -55,7 +55,7 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
   if CP.openpilotLongitudinalControl and CP.pcmCruise:
     # PCM long
     limit_floor_conv = math.floor(speed_limit_final_last * speed_conv)
-    pcm_long_required_max = resolve_pcm_long_required_max(metric, limit_floor_conv, has_speed_limit)
+    pcm_long_required_max = resolve_pcm_long_required_max(metric, limit_floor_conv, has_speed_limit, brand=CP.brand)
     pcm_long_required_max_set_speed_conv = round(pcm_long_required_max * speed_conv)
     speed_unit = "km/h" if metric else "mph"
 

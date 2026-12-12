@@ -8,8 +8,13 @@ LIMIT_ADAPT_ACC = -1.  # m/s^2 Ideal acceleration for the adapting (braking) pha
 LIMIT_MAX_MAP_DATA_AGE = 10.  # s Maximum time to hold to map data, then consider it invalid inside limits controllers.
 
 # Speed Limit Assist constants
-# Mapping of (threshold speed in unit system, max PCM set speed in m/s) ordered by ascending thresholds.
 PCM_LONG_REQUIRED_MAX_SET_SPEED = {
+  True: (33.3333, 36.1111),  # m/s, (120, 130) km/h
+  False: (31.2928, 35.7632),  # m/s, (70, 80) mph
+}
+
+# Tesla: mapping of (threshold speed in unit system, max PCM set speed in m/s) ordered by ascending thresholds.
+TESLA_PCM_LONG_REQUIRED_MAX_SET_SPEED = {
   True: (
     (20, 5.5555556),   # <= 20 km/h
     (30, 8.3333333),   # <= 30 km/h
@@ -50,8 +55,12 @@ CONFIRM_SPEED_THRESHOLD = {
 }
 
 
-def resolve_pcm_long_required_max(metric: bool, limit_conv: int, has_speed_limit: bool) -> float:
-  segments = PCM_LONG_REQUIRED_MAX_SET_SPEED[metric]
+def resolve_pcm_long_required_max(metric: bool, limit_conv: int, has_speed_limit: bool, *, brand: str = "") -> float:
+  if brand != "tesla":
+    cst_low, cst_high = PCM_LONG_REQUIRED_MAX_SET_SPEED[metric]
+    return cst_low if has_speed_limit and limit_conv < CONFIRM_SPEED_THRESHOLD[metric] else cst_high
+
+  segments = TESLA_PCM_LONG_REQUIRED_MAX_SET_SPEED[metric]
 
   if not has_speed_limit:
     return segments[-1][1]

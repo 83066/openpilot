@@ -21,7 +21,8 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import PCM_LONG_REQUIRED_MAX_SET_SPEED, resolve_pcm_long_required_max
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import PCM_LONG_REQUIRED_MAX_SET_SPEED, TESLA_PCM_LONG_REQUIRED_MAX_SET_SPEED, \
+  resolve_pcm_long_required_max
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist, \
   PRE_ACTIVE_GUARD_PERIOD, ACTIVE_STATES, CRUISE_BUTTON_CONFIRM_HOLD
@@ -56,9 +57,8 @@ class TestSpeedLimitAssist(OpenpilotTestCase):
     CI = self._setup_platform(self.car_name)
     self.sla = SpeedLimitAssist(CI.CP, CI.CP_SP)
     self.sla.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.sla.pcm_op_long] / DT_MDL)
-    self.pcm_long_segments = PCM_LONG_REQUIRED_MAX_SET_SPEED[self.sla.is_metric]
-    self.pcm_long_min_set_speed = self.pcm_long_segments[0][1]
-    self.pcm_long_max_set_speed = self.pcm_long_segments[-1][1]
+    self.pcm_long_min_set_speed = resolve_pcm_long_required_max(self.sla.is_metric, 0, True, brand=self.sla.CP.brand)
+    self.pcm_long_max_set_speed = resolve_pcm_long_required_max(self.sla.is_metric, 0, False, brand=self.sla.CP.brand)
     self.speed_conv = CV.MS_TO_KPH if self.sla.is_metric else CV.MS_TO_MPH
 
   def teardown_method(self):
@@ -96,7 +96,7 @@ class TestSpeedLimitAssist(OpenpilotTestCase):
 
   def get_expected_pcm_target(self, speed_limit):
     limit_conv = round(speed_limit * self.speed_conv)
-    return resolve_pcm_long_required_max(self.sla.is_metric, limit_conv, True)
+    return resolve_pcm_long_required_max(self.sla.is_metric, limit_conv, True, brand=self.sla.CP.brand)
 
   def test_initial_state(self):
     assert self.sla.state == SpeedLimitAssistState.disabled
@@ -168,13 +168,33 @@ class TestSpeedLimitAssist(OpenpilotTestCase):
     assert not self.sla.apply_confirm_speed_threshold
 
   def test_resolve_pcm_metric_threshold_boundary(self):
-    boundary_value = resolve_pcm_long_required_max(True, 50, True)
-    above_boundary_value = resolve_pcm_long_required_max(True, 51, True)
+    boundary_value = resolve_pcm_long_required_max(True, 50, True, brand="tesla")
+    above_boundary_value = resolve_pcm_long_required_max(True, 51, True, brand="tesla")
 
     self.assertAlmostEqual(boundary_value, 13.8888889)
     self.assertAlmostEqual(above_boundary_value, 16.6666667)
 
+  def test_resolve_pcm_tesla_segments(self):
+    for metric in (True, False):
+      segments = TESLA_PCM_LONG_REQUIRED_MAX_SET_SPEED[metric]
+      self.assertAlmostEqual(resolve_pcm_long_required_max(metric, 0, False, brand="tesla"), segments[-1][1])
+      self.assertAlmostEqual(resolve_pcm_long_required_max(metric, segments[-1][0] + 10, True, brand="tesla"), segments[-1][1])
+      for threshold, value in segments:
+        self.assertAlmostEqual(resolve_pcm_long_required_max(metric, threshold, True, brand="tesla"), value)
+
+  @parameterized.expand([("toyota",), ("hyundai",), ("",)], names=["brand"])
+  def test_resolve_pcm_non_tesla_upstream(self, brand):
+    # upstream two-step: 120/130 km/h (70/80 mph) around confirm speed threshold (80 km/h, 50 mph)
+    for metric, threshold, expected_low, expected_high in (
+      (True, 80, 120.0 / 3.6, 130.0 / 3.6),
+      (False, 50, 70.0 * 0.44704, 80.0 * 0.44704),
+    ):
+      self.assertAlmostEqual(resolve_pcm_long_required_max(metric, threshold - 1, True, brand=brand), expected_low, places=3)
+      self.assertAlmostEqual(resolve_pcm_long_required_max(metric, threshold, True, brand=brand), expected_high, places=3)
+      self.assertAlmostEqual(resolve_pcm_long_required_max(metric, threshold - 1, False, brand=brand), expected_high, places=3)
+
   def test_pcm_long_metric_rounds_down_for_lookup(self):
+    self.sla.CP.brand = "tesla"  # the discrete set speed table is Tesla only
     self.params.put_bool("IsMetric", True)
     self.sla.is_metric = True
     self.speed_conv = CV.MS_TO_KPH

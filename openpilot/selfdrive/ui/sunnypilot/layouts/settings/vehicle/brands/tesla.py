@@ -44,8 +44,13 @@ class TeslaSettings(BrandSettings):
       label_callback=lambda value: f"{value} km/h",
       description=tr("Do not establish a new traffic-light control event above this speed."),
     )
+    self.auto_speed_limit_toggle = toggle_item_sp(
+      tr("Automatic Speed Limit (Experimental)"),
+      "",
+      param="TeslaAutoSpeedLimit",
+    )
     self.items = [self.coop_steering_toggle, self.mads_screen_button, self.traffic_control_toggle,
-                  self.traffic_stop_reference, self.traffic_control_max_speed]
+                  self.traffic_stop_reference, self.traffic_control_max_speed, self.auto_speed_limit_toggle]
 
   def update_settings(self):
     coop_steering_desc = (
@@ -78,3 +83,14 @@ class TeslaSettings(BrandSettings):
       mads_screen_button_desc = f"<b>{mads_screen_button_disabled_msg}</b><br><br>{mads_screen_button_desc}"
     self.mads_screen_button.set_description(mads_screen_button_desc)
     self.mads_screen_button.action_item.set_enabled(ui_state.is_offroad())
+
+    auto_speed_limit_desc = (
+      f"{tr('Syncs the Tesla cruise set speed to the resolved speed limit (with offset) using the right scroll wheel.')} " +
+      f"{tr('Works independently of Speed Limit mode, and stays inactive while Speed Limit Assist is selected.')}<br><br>" +
+      f"{tr('Scrolling the wheel yourself pauses it. Scroll in the opposite direction within 1.5 s, or re-engage, to resume.')}"
+    )
+    if not ui_state.is_offroad():
+      auto_speed_limit_desc = f"<b>{enable_offroad_msg}</b><br><br>{auto_speed_limit_desc}"
+    self.auto_speed_limit_toggle.set_description(auto_speed_limit_desc)
+    self.auto_speed_limit_toggle.set_visible(has_vehicle_bus and ui_state.has_longitudinal_control)
+    self.auto_speed_limit_toggle.action_item.set_enabled(ui_state.is_offroad())

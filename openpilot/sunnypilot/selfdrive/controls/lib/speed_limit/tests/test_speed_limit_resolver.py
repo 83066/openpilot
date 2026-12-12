@@ -13,7 +13,8 @@ from openpilot.cereal import custom
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE
 
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver, ALL_SOURCES
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy
+from openpilot.common.constants import CV
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import OffsetType, Policy
 from openpilot.common.test import OpenpilotTestCase
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
@@ -145,3 +146,23 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
     resolver._get_from_map_data(sm_mock)
     assert resolver.limit_solutions[SpeedLimitSource.map] == 0.
     assert resolver.distance_solutions[SpeedLimitSource.map] == 0.
+
+  @parameterized.expand([
+    # (offset type, offset value, max speed, is metric, speed limit (unit), expected offset (unit))
+    (OffsetType.fixed, 10, 0, True, 100, 10),      # no cap
+    (OffsetType.fixed, 10, 105, True, 100, 5),     # capped to max speed
+    (OffsetType.fixed, 10, 120, True, 100, 10),    # cap above limit + offset
+    (OffsetType.fixed, 10, 90, True, 100, 0),      # limit above cap: no offset, never below the limit
+    (OffsetType.fixed, -10, 50, True, 100, -10),   # negative offsets are not capped
+    (OffsetType.percentage, 10, 75, False, 70, 5),  # 10% of 70 mph capped to 75 mph
+    (OffsetType.off, 10, 50, True, 100, 0),
+  ], names=["offset_type", "offset_value", "max_speed", "is_metric", "speed_limit", "expected"])
+  def test_offset_max_speed(self, resolver_class, offset_type, offset_value, max_speed, is_metric, speed_limit, expected):
+    conv = CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS
+    resolver = resolver_class()
+    resolver.offset_type = offset_type
+    resolver.offset_value = offset_value
+    resolver.offset_max_speed = max_speed
+    resolver.is_metric = is_metric
+    resolver.speed_limit = speed_limit * conv
+    assert abs(resolver._get_speed_limit_offset() - expected * conv) < 1e-6

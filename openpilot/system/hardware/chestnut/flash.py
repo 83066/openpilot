@@ -114,8 +114,9 @@ def open_device(path):
   return os.open(f"/dev/bus/usb/{bus:03d}/{dev:03d}", os.O_RDWR)
 
 
-def link_up() -> bool:
-  # asm enumerates on USB-C alone, gpu is only usable once pcie link is up
+def set_pcie_power(enabled: bool) -> bool:
+  # F3 is the volatile PCIe rail control: writing 0 powers the eGPU down
+  # without touching persistent state, so the next boot still enumerates.
   try:
     path, _, _ = find_chestnut(runtime=True)
     if path is None:
@@ -124,14 +125,62 @@ def link_up() -> bool:
   except (OSError, RuntimeError):
     return False
   try:
-    fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0x40, 0xF3, 1, 0, 0, 2000, None))
-    buf = (ctypes.c_ubyte * 1)()
-    fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0xC0, 0xE4, 0xB450, 0, 1, 1000, ctypes.cast(buf, ctypes.c_void_p)))
-    return buf[0] == 0x78  # LTSSM L0
+    fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0x40, 0xF3, 1 if enabled else 0, 0, 0, 2000, None))
+    for _ in range(1 if enabled else 4):
+      buf = (ctypes.c_ubyte * 1)()
+      count = fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0xC0, 0xE4, 0xB450, 0, 1, 1000, ctypes.cast(buf, ctypes.c_void_p)))
+      if count != 1:
+        return False
+      if enabled:
+        return buf[0] == 0x78  # LTSSM L0
+      if buf[0] != 0x78:
+        return True  # link left L0, rail voltage is not measured
+      time.sleep(0.5)
+    return False
   except OSError:
     return False
   finally:
     os.close(fd)
+
+
+def link_up() -> bool:
+  return set_pcie_power(True)
+
+
+def soft_reset_to_usb3(timeout: float = 6.0) -> bool:
+  """Reset an ASM2464PD stuck in USB2 fallback (speed < 5000 Mbps) back into USB3 SuperSpeed."""
+  try:
+    path, _, _ = find_chestnut(runtime=True)
+    if path is None:
+      return False
+    speed = int(Path(path, "speed").read_text().strip())
+    if speed >= 5000:
+      return True
+    fd = open_device(path)
+  except (OSError, ValueError, RuntimeError):
+    return False
+  try:
+    fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0x40, 0xE5, 0xCC30, 0x01, 0, 1000, None))
+    fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0x40, 0xE5, 0x91C0, 0x00, 0, 1000, None))
+    try:
+      fcntl.ioctl(fd, USBDEVFS_CONTROL, Ctrl(0x40, 0xE5, 0xCC31, 0x01, 0, 1000, None))
+    except OSError:
+      pass
+  except OSError:
+    return False
+  finally:
+    os.close(fd)
+
+  deadline = time.monotonic() + timeout
+  while time.monotonic() < deadline:
+    time.sleep(0.25)
+    try:
+      p, _, _ = find_chestnut(runtime=True)
+      if p is not None and int(Path(p, "speed").read_text().strip()) >= 5000:
+        return True
+    except (OSError, ValueError, RuntimeError):
+      pass
+  return False
 
 
 def claim_interface(path, setup=False):

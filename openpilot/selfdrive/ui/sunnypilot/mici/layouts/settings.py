@@ -13,6 +13,8 @@ from openpilot.selfdrive.ui.sunnypilot.mici.layouts.sunnylink import SunnylinkLa
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.models import ModelsLayoutMici
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.tesla import TeslaSettingsMici
+from openpilot.selfdrive.ui.sunnypilot.mici.layouts.tesla_custom import TeslaCustomLayoutMici
+from openpilot.selfdrive.ui.sunnypilot.mici.layouts.p4_preheat import P4PreheatLayoutMici
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
 
@@ -70,6 +72,14 @@ class SettingsLayoutSP(OP.SettingsLayout):
     vehicle_panel = TeslaSettingsMici()
     vehicle_btn = SettingsBigButton("Tesla / Longitudinal", "", gui_app.texture("../../sunnypilot/selfdrive/assets/offroad/icon_models.png", 64, 64))
     vehicle_btn.set_click_callback(lambda: gui_app.push_widget(vehicle_panel))
+    tesla_custom_panel = TeslaCustomLayoutMici()
+    tesla_custom_btn = SettingsBigButton("特斯拉定制", "", gui_app.texture("icons_mici/settings/device/lkas.png", ICON_SIZE, ICON_SIZE))
+    tesla_custom_btn.set_click_callback(lambda: gui_app.push_widget(tesla_custom_panel))
+    p4_preheat_panel = P4PreheatLayoutMici()
+    p4_preheat_btn = SettingsBigButton("电池预热", "", gui_app.texture("icons_mici/settings/device/lkas.png", ICON_SIZE, ICON_SIZE))
+    p4_preheat_btn.set_click_callback(lambda: gui_app.push_widget(p4_preheat_panel))
+    items.insert(1, p4_preheat_btn)
+    items.insert(1, tesla_custom_btn)
     items.insert(1, vehicle_btn)
     items.insert(1, models_btn)
     items.insert(5, sunnylink_btn)

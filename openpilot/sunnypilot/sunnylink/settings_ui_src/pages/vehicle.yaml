@@ -56,6 +56,12 @@ sections:
     title: Cooperative Steering (Beta)
     enablement:
     - $ref: '#/macros/offroad'
+  - key: TeslaEapCoexist
+    widget: toggle
+    title: Tesla EAP / Autopark Coexist
+    description: Allow openpilot (single pull) and stock Tesla EAP / Autopark / Summon (double pull) to coexist seamlessly.
+    enablement:
+    - $ref: '#/macros/offroad'
   - key: TeslaMadsScreenButton
     widget: multiple_button
     title: MADS Screen Activation

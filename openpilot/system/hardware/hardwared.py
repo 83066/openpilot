@@ -28,6 +28,7 @@ from openpilot.sunnypilot.system.statsd import statlog
 from openpilot.sunnypilot.system.hardware.tesla_park_offroad import TeslaParkOffroad
 from openpilot.system.hardware.power_monitoring import PowerMonitoring
 from openpilot.system.hardware.fan_controller import FanController
+from openpilot.system.hardware.chestnut.ejector import ChestnutRecovery
 from openpilot.system.hardware.chestnut.monitoring import chestnut_state_thread
 from openpilot.system.hardware.chestnut.status import ChestnutStatus
 from openpilot.common.version import terms_version, training_version, get_build_metadata, terms_version_sp
@@ -300,6 +301,7 @@ def hardware_thread(end_event, hw_queue) -> None:
 
   fan_controller = FanController(int(1./DT_HW))
   chestnut = Chestnut()
+  chestnut_recovery = ChestnutRecovery(params)
   chestnut_status = ChestnutStatus()
   branch = get_short_branch()
 
@@ -370,6 +372,7 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     set_usb_state(msg.deviceState, last_hw_state.usb_state)
     chestnut.update(started_ts is None, last_hw_state.usb_state)
+    chestnut_recovery.update(started_ts is None, last_hw_state.usb_state, ejector_busy=chestnut.flashing)
     chestnut_state = sm["chestnutState"]
     chestnut_valid = sm.alive["chestnutState"] and sm.valid["chestnutState"]
     chestnut_status.update(started_ts is None or not onroad_conditions["ignition"], branch, last_hw_state.usb_state, chestnut.failed,

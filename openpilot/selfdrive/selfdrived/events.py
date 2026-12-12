@@ -217,6 +217,11 @@ def lane_change_blocked_alert(CP: car.CarParams, CS: car.CarState, sm: messaging
 def invalid_lkas_setting_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   text = "Toggle stock LKAS on or off to engage"
   if CP.brand == "tesla":
+    coexist_active = os.path.exists("/data/tesla_coexist") or any(
+      (sc.safetyParam & 8192) != 0 for sc in CP.safetyConfigs
+    )
+    if coexist_active:
+      return NormalPermanentAlert("Stock Autopilot / Autopark Active", "openpilot will resume after stock disengages")
     text = "Switch to Traffic-Aware Cruise Control to engage"
   elif CP.brand == "mazda":
     text = "Enable your car's LKAS to engage"
@@ -295,6 +300,8 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   EventName.invalidLkasSetting: {
     ET.PERMANENT: invalid_lkas_setting_alert,
     ET.NO_ENTRY: NoEntryAlert("Invalid LKAS setting"),
+    # COEXIST: immediately disengage openpilot when stock EAP / Autopark takes steering
+    ET.IMMEDIATE_DISABLE: ImmediateDisableAlert("Invalid LKAS setting"),
   },
 
   EventName.cruiseMismatch: {

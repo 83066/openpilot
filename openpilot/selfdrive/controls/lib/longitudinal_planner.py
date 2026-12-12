@@ -17,6 +17,11 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+from openpilot.selfdrive.controls.lib.tesla_drive_assist import (
+  CutinPreDecelController,
+  HybridLatOnlyController,
+  LeadPullawayLaunchController,
+)
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -53,6 +58,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
     self.j_desired_trajectory = np.zeros(CONTROL_N)
+    self.lead_pullaway = LeadPullawayLaunchController()
+    self.cutin_pre_decel = CutinPreDecelController()
+    self.hybrid_lat_only = HybridLatOnlyController()
 
   def update(self, sm):
     LongitudinalPlannerSP.update(self, sm)
@@ -117,14 +125,68 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt, self.scc.cruise_decel_limit(A_CRUISE_MIN))
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
+    engaged = not long_control_off
+    _lead_one = self.lead_radar_state(sm).leadOne
+    lead_launch_active, a_lead_launch = self.lead_pullaway.update(
+      v_ego=v_ego,
+      engaged=engaged,
+      gas_pressed=sm['carState'].gasPressed,
+      lead_present=_lead_one.present,
+      d_rel=_lead_one.dRel,
+      v_rel=_lead_one.vRel,
+      v_lead=_lead_one.vLead,
+      e2e_a=output_a_target_e2e,
+      dt=self.dt,
+      op_active=bool(sm['selfdriveState'].active or sm['selfdriveState'].enabled),
+    )
+    if lead_launch_active:
+      output_a_target_e2e = max(output_a_target_e2e, a_lead_launch)
+      output_should_stop_e2e = False
+
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
                   (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
-    output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
-    output_a_target = min(output_a_target, self.turn_accel_cap.update(sm, reset_state))  # sp-npu: turn-accel-cap
-    self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    _l0_prob = float(sm['modelV2'].leadsV3[0].prob) if len(sm['modelV2'].leadsV3) > 0 else 0.0
+    _cutin_on, _a_cutin = self.cutin_pre_decel.update(
+      v_ego, engaged, sm['carState'].gasPressed, _lead_one.present, _lead_one.dRel, _lead_one.vRel, self.dt,
+      e2e_a=float(sm['modelV2'].action.desiredAcceleration),
+      lead_prob=_l0_prob,
+      stock_fcw=bool(sm['carState'].stockFcw),
+    )
+    if _cutin_on:
+      candidates.append((_a_cutin, LongitudinalPlanSource.cruise, False))
+    _corner_on, _a_corner = self.lead_pullaway.p4_radar.corner_guard_accel(v_ego, engaged, sm['carState'].gasPressed)
+    if _corner_on:
+      candidates.append((_a_corner, LongitudinalPlanSource.cruise, False))
+    _center_aeb_on, _a_center_aeb = self.lead_pullaway.p4_radar.center_aeb_accel(v_ego, engaged, sm['carState'].gasPressed)
+    if _center_aeb_on:
+      candidates.append((_a_center_aeb, LongitudinalPlanSource.cruise, False))
+
+    _hybrid_on, _a_hybrid, _stop_hybrid = self.hybrid_lat_only.update(v_ego, sm['carState'].aEgo, engaged, sm['carState'].gasPressed, self.dt)
+    if _hybrid_on:
+      if output_a_target_mpc < _a_hybrid:
+        output_a_target = output_a_target_mpc
+      else:
+        output_a_target = _a_hybrid
+        self.mpc.source = LongitudinalPlanSource.cruise
+      self.output_should_stop = output_should_stop_mpc or _stop_hybrid
+    else:
+      output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
+      output_a_target = min(output_a_target, self.turn_accel_cap.update(sm, reset_state))  # sp-npu: turn-accel-cap
+      self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    if lead_launch_active:
+      self.output_should_stop = should_stop(v_ego, output_a_target)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    self.lead_pullaway.p4_radar.update_hard_brake(
+      engaged=engaged,
+      v_ego=v_ego,
+      a_target=float(self.output_a_target),
+      a_ego=float(sm['carState'].aEgo),
+      lead_present=_lead_one.present,
+      d_rel=_lead_one.dRel,
+      v_rel=_lead_one.vRel,
+    )
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 

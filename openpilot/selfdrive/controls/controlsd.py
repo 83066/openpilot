@@ -23,6 +23,7 @@ from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+from openpilot.selfdrive.controls.lib.tesla_drive_assist import SideAvoidanceOffsetController
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -55,6 +56,7 @@ class Controls(ControlsExt):
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
+    self.side_avoid = SideAvoidanceOffsetController()
 
     self.LoC = create_long_control(self.CP, self.CP_SP)
     self.VM = VehicleModel(self.CP)
@@ -140,9 +142,12 @@ class Controls(ControlsExt):
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
     if self.sm.valid['lateralManeuverPlan']:
+      self.side_avoid.reset()
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
+      radar_state = self.sm['radarState'] if 'radarState' in self.sm.data and self.sm.all_checks(['radarState']) else None
+      new_desired_curvature = self.side_avoid.update(CS, model_v2, CC.latActive, new_desired_curvature, radar_state=radar_state)
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
     lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
 

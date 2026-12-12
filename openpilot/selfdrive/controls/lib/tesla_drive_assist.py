@@ -1,0 +1,1076 @@
+"""Tesla Model Y custom driving assist controllers (hot-reloadable, zero-regression).
+
+Includes:
+1. AutoPersonalityController: speed-based following personality with hysteresis
+   (City <55 kph -> aggressive, Medium 60..85 kph -> standard, Highway >=90 kph -> relaxed)
+2. TeslaSpeedLimitAssist: smooth downward cruise cap using Tesla fused visual/map speedLimit
+   with configurable offset (0=off, 1=+0, 2=+5 kph, 3=+10%)
+3. CutinPreDecelController: early gentle pre-deceleration on sudden close cut-in leads
+   (uses radarState.leadOne sudden appearance / dRel jump; never overrides MPC emergency braking)
+4. AutoLaneChangeSmoothController: speed-based lane-change smoothing
+   (City <65 kph -> crisp, Highway >=75 kph -> smooth; never switches mid-maneuver)
+"""
+import json
+import os
+import socket
+import time
+
+from openpilot.cereal import log
+from openpilot.common.constants import CV
+from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.controls.lib.tesla_custom_config import (
+  LEAD_LAUNCH_PROFILES,
+  get_auto_lc_smooth_enabled,
+  get_auto_personality_enabled,
+  get_cem_enabled,
+  get_cutin_assist_enabled,
+  get_side_avoid_enabled,
+  load_config,
+)
+
+LongitudinalPersonality = log.LongitudinalPersonality
+
+# 1. Auto Personality speed thresholds (kph, with hysteresis to prevent chatter)
+# Matched to 00000094 manual headway (1.5-2.3s city -> standard; >=80 kph -> relaxed; aggressive only when follow_level==2)
+PERS_CITY_EXIT_KPH = 58.0
+PERS_CITY_ENTER_KPH = 52.0
+PERS_HWY_ENTER_KPH = 80.0
+PERS_HWY_EXIT_KPH = 72.0
+
+# 2. Tesla Visual Speed Limit Assist (SLA)
+SLA_MIN_VALID_KPH = 30.0
+SLA_MAX_VALID_KPH = 130.0
+SLA_DROP_DEBOUNCE_S = 0.5
+SLA_DECEL_RAMP_MS2 = 1.2  # smooth downward ramp rate on v_cruise cap
+
+# 4. Cut-in Pre-Decel parameters
+CUTIN_MIN_V_EGO = 3.0       # m/s (~11 kph)
+CUTIN_MIN_D_REL = 4.0       # m
+CUTIN_MAX_D_REL = 32.0      # m
+CUTIN_MAX_V_REL = -1.2      # m/s (closing speed)
+CUTIN_D_JUMP_M = 5.0        # m sudden drop in dRel between frames
+CUTIN_WINDOW_S = 1.5        # max pre-decel window before MPC fully takes over
+CUTIN_A_MIN = -1.2          # m/s^2 gentle cap (never harsh)
+CUTIN_A_MAX = -0.5          # m/s^2
+CUTIN_JERK = 1.5            # m/s^3
+
+# 5. Auto Lane-Change Smoothing thresholds (kph, with hysteresis)
+LCS_HWY_ENTER_KPH = 75.0
+LCS_HWY_EXIT_KPH = 65.0
+
+
+class AutoPersonalityController:
+  def __init__(self):
+    self._enabled = get_auto_personality_enabled()
+    self._follow_level = load_config().get("follow_level", 1)
+    self._cfg_cnt = 0
+    self._tier = 1  # 0=aggressive, 1=standard, 2=relaxed
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 20 == 0:
+      self._enabled = get_auto_personality_enabled()
+      self._follow_level = load_config().get("follow_level", 1)
+    self._cfg_cnt += 1
+
+  def update(self, v_ego: float, user_personality):
+    self._refresh_config()
+    if not self._enabled:
+      return user_personality
+
+    v_kph = v_ego * CV.MS_TO_KPH
+    if self._tier == 0:
+      if v_kph >= PERS_HWY_ENTER_KPH:
+        self._tier = 2
+      elif v_kph >= PERS_CITY_EXIT_KPH:
+        self._tier = 1
+    elif self._tier == 1:
+      if v_kph < PERS_CITY_ENTER_KPH:
+        self._tier = 0
+      elif v_kph >= PERS_HWY_ENTER_KPH:
+        self._tier = 2
+    else:  # tier == 2
+      if v_kph < PERS_CITY_ENTER_KPH:
+        self._tier = 0
+      elif v_kph < PERS_HWY_EXIT_KPH:
+        self._tier = 1
+
+    if self._tier == 2:
+      return LongitudinalPersonality.relaxed
+    # Only drop to tight aggressive (<1.2s) in 拥堵防塞 (follow_level == 2);
+    # in 城区丝滑 (follow_level <= 1), keep comfortable ~1.5s standard headway in city!
+    if self._tier == 0 and self._follow_level >= 2:
+      return LongitudinalPersonality.aggressive
+    return LongitudinalPersonality.standard
+
+
+class TeslaSpeedLimitAssist:
+  """Smoothly caps v_cruise downward using Tesla fused visual/map speedLimit."""
+
+  def __init__(self):
+    self._mode = load_config().get("sla_mode", 0)  # 0=off, 1=+0, 2=+5, 3=+10%
+    self._cfg_cnt = 0
+    self._confirmed_lim_kph = 0.0
+    self._pending_lim_kph = 0.0
+    self._pending_timer = 0.0
+    self._v_cap = None  # ramped speed cap in m/s
+    self._prev_v_cruise = None
+    self._override_lim_kph = 0.0
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 20 == 0:
+      self._mode = load_config().get("sla_mode", 0)
+    self._cfg_cnt += 1
+
+  def reset(self):
+    self._v_cap = None
+    self._pending_timer = 0.0
+    self._prev_v_cruise = None
+    self._override_lim_kph = 0.0
+
+  @staticmethod
+  def apply_offset_kph(lim_kph: float, mode: int) -> float:
+    if mode == 1:
+      return lim_kph
+    if mode == 2:
+      return lim_kph + 5.0
+    if mode == 3:
+      return lim_kph * 1.10
+    return lim_kph
+
+  def update(self, v_ego: float, v_cruise: float, lim_ms: float, enabled: bool, gas_pressed: bool,
+             dt: float = DT_MDL, v_cruise_driver: float | None = None) -> float:
+    self._refresh_config()
+    if self._mode == 0 or not enabled or gas_pressed:
+      self.reset()
+      return v_cruise
+
+    lim_kph = float(lim_ms) * CV.MS_TO_KPH
+    if not (SLA_MIN_VALID_KPH <= lim_kph <= SLA_MAX_VALID_KPH):
+      self.reset()
+      return v_cruise
+
+    # Use the raw driver set speed (before curve speed reduction) to detect manual scroll-up
+    # so exiting a curve and restoring cruise speed never falsely overrides the road speed limit.
+    driver_v_cruise = v_cruise if v_cruise_driver is None else v_cruise_driver
+    if self._prev_v_cruise is not None and driver_v_cruise > self._prev_v_cruise + 0.1:
+      self._override_lim_kph = self._confirmed_lim_kph
+    self._prev_v_cruise = driver_v_cruise
+
+    # Immediate upward update, debounced downward update (avoids exit-ramp sign false reads)
+    if self._confirmed_lim_kph <= 0.0 or lim_kph >= self._confirmed_lim_kph:
+      if abs(lim_kph - self._confirmed_lim_kph) >= 1.0:
+        self._override_lim_kph = 0.0
+      self._confirmed_lim_kph = lim_kph
+      self._pending_lim_kph = lim_kph
+      self._pending_timer = 0.0
+    else:
+      if abs(lim_kph - self._pending_lim_kph) < 1.0:
+        self._pending_timer += dt
+        if self._pending_timer >= SLA_DROP_DEBOUNCE_S:
+          self._confirmed_lim_kph = lim_kph
+          self._override_lim_kph = 0.0
+          self._pending_timer = 0.0
+      else:
+        self._pending_lim_kph = lim_kph
+        self._pending_timer = 0.0
+
+    if self._override_lim_kph > 0.0 and abs(self._confirmed_lim_kph - self._override_lim_kph) < 1.0:
+      self._v_cap = v_cruise
+      return v_cruise
+
+    target_ms = self.apply_offset_kph(self._confirmed_lim_kph, self._mode) * CV.KPH_TO_MS
+    if target_ms >= v_cruise:
+      self._v_cap = v_cruise
+      return v_cruise
+
+    # Smooth downward ramp from current speed/cap toward target_ms
+    if self._v_cap is None:
+      self._v_cap = max(v_ego, target_ms)
+    self._v_cap = max(target_ms, self._v_cap - SLA_DECEL_RAMP_MS2 * dt)
+    return min(v_cruise, self._v_cap)
+
+
+# Dual-signal brief lead-dropout pre-coast + Tesla HW3 FCW assist
+DROPOUT_RECENT_LOCK_S = 2.5       # remember an approaching lead lock for 2.5 s
+DROPOUT_MAX_D_REL = 55.0          # m
+DROPOUT_MAX_V_REL = -2.0          # m/s approaching speed
+DROPOUT_MIN_PROB = 0.15           # residual leadsV3[0].prob required (prevents empty-road false triggers)
+DROPOUT_MAX_E2E_A = -0.15         # E2E model must also be asking to decelerate
+DROPOUT_HOLD_S = 1.5              # max pre-coast window while target re-locks
+DROPOUT_A_CMD = -1.0              # gentle pre-coast (m/s^2)
+DROPOUT_JERK = 1.8                # m/s^3
+FCW_HOLD_S = 0.8                  # hold gentle-firm pre-brake for 0.8 s on Tesla HW3 FCW
+FCW_A_CMD = -2.4                  # m/s^2
+FCW_JERK = 3.0                    # m/s^3
+FCW_MIN_V_EGO = 2.0               # m/s (~7.2 km/h)
+
+
+class CutinPreDecelController:
+  """Gentle early pre-deceleration on sudden close cut-in leads, brief approaching-lead dropouts
+  corroborated by E2E deceleration, and Tesla HW3 forward collision warnings (stockFcw)."""
+
+  def __init__(self):
+    self._enabled = get_cutin_assist_enabled()
+    self._cfg_cnt = 0
+    self._prev_status = False
+    self._prev_d_rel = 150.0
+    self._active_timer = 0.0
+    self._recent_approach_timer = 0.0
+    self._dropout_timer = 0.0
+    self._fcw_timer = 0.0
+    self._a_cmd = 0.0
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 20 == 0:
+      self._enabled = get_cutin_assist_enabled()
+    self._cfg_cnt += 1
+
+  def reset(self):
+    self._active_timer = 0.0
+    self._dropout_timer = 0.0
+    self._fcw_timer = 0.0
+    self._a_cmd = 0.0
+
+  def update(
+    self,
+    v_ego: float,
+    enabled: bool,
+    gas_pressed: bool,
+    lead_status: bool,
+    d_rel: float,
+    v_rel: float,
+    dt: float = DT_MDL,
+    *,
+    e2e_a: float = 0.0,
+    lead_prob: float = 0.0,
+    stock_fcw: bool = False,
+  ) -> tuple[bool, float]:
+    self._refresh_config()
+    if not enabled or gas_pressed:
+      self._prev_status = bool(lead_status)
+      self._prev_d_rel = float(d_rel) if lead_status else 150.0
+      self._recent_approach_timer = 0.0
+      self.reset()
+      return False, 0.0
+
+    # 1. Tesla HW3 FCW (pedestrian / vehicle forward collision warning) -> always active when engaged
+    if stock_fcw and v_ego >= FCW_MIN_V_EGO:
+      self._fcw_timer = FCW_HOLD_S
+    elif self._fcw_timer > 0.0:
+      self._fcw_timer = max(0.0, self._fcw_timer - dt)
+
+    if self._fcw_timer > 0.0 and v_ego >= FCW_MIN_V_EGO:
+      self._prev_status = bool(lead_status)
+      self._prev_d_rel = float(d_rel) if lead_status else 150.0
+      max_step = FCW_JERK * dt
+      self._a_cmd = max(FCW_A_CMD, self._a_cmd - max_step)
+      return True, self._a_cmd
+
+    if not self._enabled or v_ego < CUTIN_MIN_V_EGO:
+      self._prev_status = bool(lead_status)
+      self._prev_d_rel = float(d_rel) if lead_status else 150.0
+      self._recent_approach_timer = 0.0
+      self.reset()
+      return False, 0.0
+
+    # Track recent approaching lead lock for brief-dropout protection
+    if lead_status and 0.5 < d_rel < DROPOUT_MAX_D_REL and v_rel <= DROPOUT_MAX_V_REL:
+      self._recent_approach_timer = DROPOUT_RECENT_LOCK_S
+      self._dropout_timer = 0.0
+    elif self._recent_approach_timer > 0.0:
+      self._recent_approach_timer = max(0.0, self._recent_approach_timer - dt)
+
+    sudden_cutin = False
+    if lead_status and CUTIN_MIN_D_REL < d_rel < CUTIN_MAX_D_REL and v_rel < CUTIN_MAX_V_REL:
+      if (not self._prev_status) or (self._prev_d_rel - d_rel >= CUTIN_D_JUMP_M):
+        sudden_cutin = True
+
+    self._prev_status = bool(lead_status)
+    self._prev_d_rel = float(d_rel) if lead_status else 150.0
+
+    if sudden_cutin:
+      self._active_timer = CUTIN_WINDOW_S
+
+    if self._active_timer > 0.0 and lead_status and d_rel < CUTIN_MAX_D_REL and v_rel < -0.3:
+      self._active_timer = max(0.0, self._active_timer - dt)
+      a_des = max(CUTIN_A_MIN, min(CUTIN_A_MAX, v_rel * 0.35))
+      max_step = CUTIN_JERK * dt
+      if a_des < self._a_cmd:
+        self._a_cmd = max(a_des, self._a_cmd - max_step)
+      else:
+        self._a_cmd = min(a_des, self._a_cmd + max_step)
+      return True, self._a_cmd
+
+    # 2. Dual-signal brief lead-dropout pre-coast (recent approaching lead + residual prob + E2E decel)
+    if (not lead_status and self._recent_approach_timer > 0.0
+        and lead_prob >= DROPOUT_MIN_PROB and e2e_a <= DROPOUT_MAX_E2E_A):
+      if self._dropout_timer <= 0.0:
+        self._dropout_timer = DROPOUT_HOLD_S
+    elif lead_status or e2e_a > -0.05:
+      self._dropout_timer = 0.0
+
+    if self._dropout_timer > 0.0:
+      self._dropout_timer = max(0.0, self._dropout_timer - dt)
+      max_step = DROPOUT_JERK * dt
+      self._a_cmd = max(DROPOUT_A_CMD, self._a_cmd - max_step)
+      return True, self._a_cmd
+
+    self.reset()
+    return False, 0.0
+
+
+class AutoLaneChangeSmoothController:
+  """Selects crisp city vs smooth highway lane-change jerk factor with hysteresis."""
+
+  def __init__(self):
+    self._enabled = get_auto_lc_smooth_enabled()
+    self._cfg_cnt = 0
+    self._highway = False
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 50 == 0:
+      self._enabled = get_auto_lc_smooth_enabled()
+    self._cfg_cnt += 1
+
+  def get_auto_jerk_factor(self, v_ego: float, in_maneuver: bool) -> float | None:
+    self._refresh_config()
+    if not self._enabled:
+      self._highway = False
+      return None
+
+    if not in_maneuver:
+      v_kph = v_ego * CV.MS_TO_KPH
+      if not self._highway and v_kph >= LCS_HWY_ENTER_KPH:
+        self._highway = True
+      elif self._highway and v_kph < LCS_HWY_EXIT_KPH:
+        self._highway = False
+
+    # Highway: LEVEL_MEDIUM (0.15) for smooth composed lane changes; City: None (stock crisp)
+    return 0.15 if self._highway else None
+
+
+# 6. Side-Vehicle / Truck Gentle Lane Offset + In-Lane Offset Obstacle Avoidance
+SIDE_AVOID_MIN_V_KPH = 60.0        # highway / expressway adjacent blindspot nudge
+SIDE_AVOID_MAX_BASE_CURV = 0.004   # straight / gentle curve only
+SIDE_AVOID_CURV_BIAS = 0.00045     # subtle ~15-20 cm nudge away from occupied adjacent lane
+SIDE_AVOID_RAMP_RATE = 0.00045     # m^-1 / s (smooth ~1.0-1.3s ramp in/out)
+
+# In-lane forward offset obstacle avoidance (radar/vision lead + laneLines/roadEdges + Tesla BSM)
+OBS_MIN_V_KPH = 20.0               # city arterial / expressway
+OBS_MAX_V_KPH = 80.0
+OBS_MIN_DIST_M = 8.0
+OBS_MAX_DIST_M = 55.0              # look ahead further (~3.5-5s in city) so we shift early, not last-second
+OBS_MIN_Y_M = 0.75                 # obstacle clearly offset to one side (half-lane intrusion)
+OBS_MAX_Y_M = 2.05                 # include parked cars hugging or slightly encroaching the lane line
+OBS_MAX_VREL_MS = -1.0             # slower than ego (or absolute speed < 4.0 m/s)
+OBS_SLOW_VLEAD_MS = 4.0
+OBS_HALF_CAR_W_M = 0.96            # Model Y half body width (~1.92 m / 2)
+OBS_LANE_MARGIN_M = 0.30           # minimum clearance to lane line / road edge
+OBS_MIN_OFFSET_M = 0.12            # don't bother nudging if < 12 cm room
+OBS_MAX_OFFSET_M = 0.35            # hard cap: 35 cm max in-lane shift (never cross lane line)
+OBS_MAX_CURV_BIAS = 0.00120        # responsive yet gentle curvature cap (~1/830 m)
+OBS_AVOID_RAMP_RATE = 0.00100      # m^-1 / s (~0.8-1.0s ramp so shift completes well before obstacle)
+OBS_LEAD_MIN_PROB = 0.40
+OBS_LANE_MIN_PROB = 0.35
+OBS_EDGE_MAX_STD = 1.0             # ignore uncertain roadEdge estimates
+OBS_EDGE_LOOKAHEAD_MIN_M = 15.0    # start checking roadEdge pinch 15-45 m ahead
+OBS_EDGE_LOOKAHEAD_MAX_M = 45.0
+OBS_EDGE_PINCH_MIN_M = 0.35        # edge narrows inward by >= 35 cm relative to near baseline
+OBS_EDGE_INTRUDE_MAX_Y_M = 2.25    # narrowed edge must actually encroach near our lane (< 2.25 m)
+P4_NARROW_MIN_V_KPH = 2.0          # moving slowly in narrow city street
+P4_NARROW_MAX_V_KPH = 30.0         # < 30 km/h ultrasonic narrow-road corner nudge
+P4_NARROW_CLOSE_CM = 80            # trigger side <= 80 cm
+P4_NARROW_CLEAR_CM = 150           # opposite side >= 150 cm (or clear)
+P4_NARROW_CURV_BIAS = 0.00050      # very gentle in-lane nudge away from close corner
+P4_NARROW_STALE_S = 0.6            # must be fresh from P4 UDP
+
+
+class SideAvoidanceOffsetController:
+  """Subtle, rate-limited in-lane lateral offset:
+  1) Highway adjacent-blindspot gentle nudge (~18 cm);
+  2) City/arterial forward offset obstacle in-lane nudge (up to 35 cm, never crosses lane line),
+     fusing radar/vision lead, modelV2 laneLines/roadEdges, and Tesla surround blindspot."""
+
+  def __init__(self):
+    self._enabled = get_side_avoid_enabled()
+    self._cfg_cnt = 0
+    self._bias = 0.0
+    self._p4_last_read = 0.0
+    self._p4_cache: dict | None = None
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 50 == 0:
+      self._enabled = get_side_avoid_enabled()
+    self._cfg_cnt += 1
+
+  def reset(self):
+    self._bias = 0.0
+
+  @staticmethod
+  def _extract_forward_lead(CS, model_v2, radar_state):
+    """Return closest qualifying (d_rel, y_right, v_rel) in modelV2 device frame (+y = RIGHT, -y = LEFT), or None."""
+    candidates = []
+    if radar_state is not None:
+      l1 = getattr(radar_state, "leadOne", None)
+      if l1 is not None and getattr(l1, "present", False):
+        # radarState.yRel is +LEFT; negate to +RIGHT device convention
+        candidates.append((float(l1.dRel), float(-l1.yRel), float(l1.vRel)))
+    if not candidates:
+      leads = getattr(model_v2, "leadsV3", None)
+      if leads:
+        for l_item in leads:
+          if getattr(l_item, "prob", 0.0) >= OBS_LEAD_MIN_PROB and len(l_item.x) > 0 and len(l_item.y) > 0 and len(l_item.v) > 0:
+            candidates.append((float(l_item.x[0]), float(l_item.y[0]), float(l_item.v[0]) - float(CS.vEgo)))
+    best = None
+    for d_rel, y_right, v_rel in candidates:
+      if not (OBS_MIN_DIST_M <= d_rel <= OBS_MAX_DIST_M):
+        continue
+      if not (OBS_MIN_Y_M <= abs(y_right) <= OBS_MAX_Y_M):
+        continue
+      v_lead = CS.vEgo + v_rel
+      if v_rel > OBS_MAX_VREL_MS and v_lead >= OBS_SLOW_VLEAD_MS:
+        continue
+      if best is None or d_rel < best[0]:
+        best = (d_rel, y_right, v_rel)
+    return best
+
+  @staticmethod
+  def _min_boundary_dist(boundary, escape_left: bool, max_x_m: float) -> float | None:
+    ys = getattr(boundary, "y", None)
+    if not ys or len(ys) == 0:
+      return None
+    xs = getattr(boundary, "x", None)
+    dists = []
+    if xs is not None and len(xs) == len(ys) and max_x_m > 0.0:
+      limit_x = max_x_m + 3.0
+      for i, (x_val, y_val) in enumerate(zip(xs, ys)):
+        if i == 0 or (0.0 <= float(x_val) <= limit_x):
+          dists.append(-float(y_val) if escape_left else float(y_val))
+        elif float(x_val) > limit_x:
+          # Include the first sample past the obstacle for interpolation coverage
+          dists.append(-float(y_val) if escape_left else float(y_val))
+          break
+    else:
+      dists.append(-float(ys[0]) if escape_left else float(ys[0]))
+    if not dists:
+      return None
+    min_d = min(dists)
+    return min_d if min_d > 0.0 else 0.0
+
+  @classmethod
+  def _escape_side_clearance_m(cls, model_v2, escape_left: bool, max_x_m: float = 0.0) -> float:
+    """Compute minimum available in-lane lateral shift (m) along the path up to the obstacle."""
+    bounds = []
+    lane_lines = getattr(model_v2, "laneLines", None)
+    lane_probs = getattr(model_v2, "laneLineProbs", None)
+    if lane_lines and len(lane_lines) >= 4:
+      idx = 1 if escape_left else 2
+      prob = float(lane_probs[idx]) if (lane_probs and len(lane_probs) > idx) else 0.0
+      if prob >= OBS_LANE_MIN_PROB:
+        dist = cls._min_boundary_dist(lane_lines[idx], escape_left, max_x_m)
+        if dist is not None:
+          bounds.append(dist)
+    road_edges = getattr(model_v2, "roadEdges", None)
+    if road_edges and len(road_edges) >= 2:
+      eidx = 0 if escape_left else 1
+      edist = cls._min_boundary_dist(road_edges[eidx], escape_left, max_x_m)
+      if edist is not None:
+        bounds.append(edist)
+    if not bounds:
+      return 0.0
+    return min(bounds) - OBS_HALF_CAR_W_M - OBS_LANE_MARGIN_M
+
+  @staticmethod
+  def _road_edge_pinch(edge, is_left: bool) -> tuple[bool, float]:
+    """Detect whether a single roadEdge pinches inward 15-45 m ahead (typical parked roadside car)."""
+    xs = getattr(edge, "x", None)
+    ys = getattr(edge, "y", None)
+    if not xs or not ys or len(xs) != len(ys):
+      return False, 0.0
+    near_dists = []
+    ahead_min = None
+    ahead_x = 0.0
+    for x_val, y_val in zip(xs, ys):
+      x = float(x_val)
+      d = -float(y_val) if is_left else float(y_val)
+      if d <= 0.0:
+        continue
+      if 0.0 <= x <= 6.0:
+        near_dists.append(d)
+      elif OBS_EDGE_LOOKAHEAD_MIN_M <= x <= OBS_EDGE_LOOKAHEAD_MAX_M:
+        if ahead_min is None or d < ahead_min:
+          ahead_min = d
+          ahead_x = x
+    if not near_dists or ahead_min is None:
+      return False, 0.0
+    y_near = min(near_dists)
+    pinch = y_near - ahead_min
+    return (pinch >= OBS_EDGE_PINCH_MIN_M and ahead_min <= OBS_EDGE_INTRUDE_MAX_Y_M), ahead_x
+
+  def _compute_road_edge_intrusion_bias(self, CS, model_v2, v_kph: float) -> float:
+    if not (OBS_MIN_V_KPH <= v_kph <= OBS_MAX_V_KPH):
+      return 0.0
+    road_edges = getattr(model_v2, "roadEdges", None)
+    if not road_edges or len(road_edges) < 2:
+      return 0.0
+    edge_stds = getattr(model_v2, "roadEdgeStds", None)
+    left_ok = (not edge_stds or len(edge_stds) < 2 or float(edge_stds[0]) <= OBS_EDGE_MAX_STD)
+    right_ok = (not edge_stds or len(edge_stds) < 2 or float(edge_stds[1]) <= OBS_EDGE_MAX_STD)
+
+    left_pinch, left_x = self._road_edge_pinch(road_edges[0], is_left=True) if left_ok else (False, 0.0)
+    right_pinch, right_x = self._road_edge_pinch(road_edges[1], is_left=False) if right_ok else (False, 0.0)
+    # Only shift when exactly ONE side pinches (if both narrow, stay centered)
+    if left_pinch == right_pinch:
+      return 0.0
+
+    escape_left = right_pinch
+    pinch_x = right_x if right_pinch else left_x
+    if escape_left and CS.leftBlindspot:
+      return 0.0
+    if (not escape_left) and CS.rightBlindspot:
+      return 0.0
+
+    avail_m = self._escape_side_clearance_m(model_v2, escape_left, max_x_m=pinch_x)
+    if avail_m < OBS_MIN_OFFSET_M:
+      return 0.0
+    offset_m = min(avail_m, OBS_MAX_OFFSET_M)
+    lookahead_m = max(16.0, float(CS.vEgo) * 1.5)
+    curv = min(2.0 * offset_m / (lookahead_m * lookahead_m), OBS_MAX_CURV_BIAS)
+    return curv if escape_left else -curv
+
+  def _compute_forward_obstacle_bias(self, CS, model_v2, radar_state, v_kph: float) -> float:
+    if not (OBS_MIN_V_KPH <= v_kph <= OBS_MAX_V_KPH):
+      return 0.0
+    lead = self._extract_forward_lead(CS, model_v2, radar_state)
+    if lead is None:
+      return self._compute_road_edge_intrusion_bias(CS, model_v2, v_kph)
+    d_rel, y_right, _v_rel = lead
+
+    # Obstacle on RIGHT (+y_right) -> escape LEFT (+curvature); on LEFT (-y_right) -> escape RIGHT (-curvature)
+    escape_left = y_right > 0.0
+    if escape_left and CS.leftBlindspot:
+      return 0.0
+    if (not escape_left) and CS.rightBlindspot:
+      return 0.0
+
+    avail_m = self._escape_side_clearance_m(model_v2, escape_left, max_x_m=d_rel)
+    if avail_m < OBS_MIN_OFFSET_M:
+      return 0.0
+    offset_m = min(avail_m, OBS_MAX_OFFSET_M)
+    lookahead_m = max(16.0, float(CS.vEgo) * 1.5)
+    curv = min(2.0 * offset_m / (lookahead_m * lookahead_m), OBS_MAX_CURV_BIAS)
+    return curv if escape_left else -curv
+
+  def _read_p4_peer_cached(self, now: float) -> dict | None:
+    if (now - self._p4_last_read) < 0.2:
+      return self._p4_cache
+    self._p4_last_read = now
+    try:
+      with open(P4_PEER_SHM_PATH, "r", encoding="utf-8") as f:
+        d = json.load(f)
+      if isinstance(d, dict) and (now - float(d.get("ts", 0.0))) <= P4_NARROW_STALE_S:
+        self._p4_cache = d
+        return d
+    except (OSError, ValueError, TypeError):
+      pass
+    self._p4_cache = None
+    return None
+
+  def _compute_p4_narrow_corner_bias(self, CS, v_kph: float, p4_peer: dict | None = None) -> float:
+    """Gentle < 30 km/h narrow-road nudge using P4 0x20E left/right front corner probes."""
+    if not (P4_NARROW_MIN_V_KPH <= v_kph < P4_NARROW_MAX_V_KPH):
+      return 0.0
+    peer = p4_peer if p4_peer is not None else self._read_p4_peer_cached(time.monotonic())
+    if not peer:
+      return 0.0
+    left_cm = int(peer.get("front_left_corner_cm", -1))
+    right_cm = int(peer.get("front_right_corner_cm", -1))
+    left_close = (1 <= left_cm <= P4_NARROW_CLOSE_CM)
+    right_close = (1 <= right_cm <= P4_NARROW_CLOSE_CM)
+    if left_close == right_close:
+      return 0.0
+    if left_close:
+      right_clear = (right_cm < 0) or (right_cm >= P4_NARROW_CLEAR_CM)
+      if right_clear and not CS.rightBlindspot:
+        return -P4_NARROW_CURV_BIAS  # nudge right
+    else:
+      left_clear = (left_cm < 0) or (left_cm >= P4_NARROW_CLEAR_CM)
+      if left_clear and not CS.leftBlindspot:
+        return P4_NARROW_CURV_BIAS   # nudge left
+    return 0.0
+
+  def update(self, CS, model_v2, lat_active: bool, base_curvature: float, dt: float = 0.01, radar_state=None, p4_peer: dict | None = None) -> float:
+    self._refresh_config()
+    if not self._enabled or not lat_active:
+      self._bias = 0.0
+      return base_curvature
+
+    v_kph = CS.vEgo * CV.MS_TO_KPH
+    lc_off = (model_v2.meta.laneChangeState == log.LaneChangeState.off)
+    no_blinker = (not CS.leftBlinker) and (not CS.rightBlinker)
+    both_bsm = CS.leftBlindspot and CS.rightBlindspot
+    one_side_only = (CS.leftBlindspot != CS.rightBlindspot)
+
+    target_bias = 0.0
+    highway_bsm = (v_kph >= SIDE_AVOID_MIN_V_KPH and one_side_only)
+    ramp_rate = SIDE_AVOID_RAMP_RATE if highway_bsm else OBS_AVOID_RAMP_RATE
+    if lc_off and no_blinker and not CS.steeringPressed and not both_bsm and abs(base_curvature) < SIDE_AVOID_MAX_BASE_CURV:
+      if highway_bsm:
+        # Highway adjacent blindspot nudge: +curvature = left, -curvature = right
+        target_bias = -SIDE_AVOID_CURV_BIAS if CS.leftBlindspot else SIDE_AVOID_CURV_BIAS
+      else:
+        target_bias = self._compute_forward_obstacle_bias(CS, model_v2, radar_state, v_kph)
+        if target_bias == 0.0:
+          target_bias = self._compute_p4_narrow_corner_bias(CS, v_kph, p4_peer=p4_peer)
+
+    max_step = ramp_rate * dt
+    if target_bias > self._bias:
+      self._bias = min(target_bias, self._bias + max_step)
+    elif target_bias < self._bias:
+      self._bias = max(target_bias, self._bias - max_step)
+
+    return base_curvature + self._bias
+
+
+# 7. Conditional Experimental Mode (CEM) fallback (inspired by FrogPilot)
+CEM_HWY_ENTER_KPH = 70.0   # switch to pure MPC+Cruise above 70 kph when highway conditions are clear
+CEM_HWY_EXIT_KPH = 62.0    # hysteresis: return to E2E below 62 kph
+CEM_CURVE_TRIG = 0.05      # m/s^2 curve_offset threshold to keep E2E active
+CEM_LEAD_DIST_M = 40.0     # rapid closing lead distance threshold
+CEM_LEAD_VREL_MS = -3.0    # rapid closing lead relative speed threshold
+
+
+class ConditionalExperimentalController:
+  """Drops E2E longitudinal on clear high-speed highways to prevent phantom braking,
+  while keeping E2E active in city streets, curves, traffic lights, and rapid closing traffic."""
+
+  def __init__(self):
+    self._enabled = get_cem_enabled()
+    self._cfg_cnt = 0
+    self._highway_chill = False
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 20 == 0:
+      self._enabled = get_cem_enabled()
+    self._cfg_cnt += 1
+
+  def should_use_e2e(self, v_ego: float, curve_offset: float, tlssc_active: bool,
+                     lead_status: bool, d_rel: float, v_rel: float) -> bool:
+    self._refresh_config()
+    if not self._enabled:
+      self._highway_chill = False
+      return True
+
+    v_kph = v_ego * CV.MS_TO_KPH
+    if not self._highway_chill and v_kph >= CEM_HWY_ENTER_KPH:
+      self._highway_chill = True
+    elif self._highway_chill and v_kph < CEM_HWY_EXIT_KPH:
+      self._highway_chill = False
+
+    if not self._highway_chill:
+      return True
+
+    # Even on highway, immediately enable E2E for sharp curves, active TLSSC, or rapid closing lead
+    if tlssc_active or abs(curve_offset) >= CEM_CURVE_TRIG:
+      return True
+    if lead_status and d_rel < CEM_LEAD_DIST_M and v_rel < CEM_LEAD_VREL_MS:
+      return True
+    return False
+
+
+# 8. Hybrid Lat-Only Mode (人纵OP横: driver right-foot one-pedal throttle/regen, OP steers)
+HYBRID_REGEN_ACCEL = -1.50   # m/s^2, matches Model Y stock single-pedal regen (-1.53 m/s^2 in 00000091)
+HYBRID_REGEN_JERK = 2.0      # m/s^3, smooth regen onset on gas release
+HYBRID_HOLD_ACCEL = -0.80    # m/s^2, gentle standstill hold
+
+
+class HybridLatOnlyController:
+  """In native MADS 混控 mode (control_mode == 1), longitudinal is released directly to Tesla DI
+  via 0x2B9 cancel/standby in carcontroller.py for 100% native physical one-pedal driving;
+  no simulated ACC regen is applied here."""
+
+  def update(self, v_ego: float, a_ego: float, enabled: bool, gas_pressed: bool, dt: float = DT_MDL) -> tuple[bool, float, bool]:
+    return False, 0.0, False
+
+
+# 9. Stop-and-Go Traffic Jam Lead Pull-Away Launch Assist (0=保守, 1=标准, 2=迅捷)
+LEAD_LAUNCH_MAX_DURATION_S = 6.0
+LEAD_LAUNCH_E2E_ABORT = -0.60
+LEAD_LAUNCH_MPC_MIN_A = 0.10
+LEAD_LAUNCH_TRIGGER_MAX_V = 3.5   # ~12.6 kph (standstill or slow crawl)
+P4_RADAR_UDP_PORT = 19200
+P4_RADAR_STALE_S = 0.50           # ignore P4 UDP data older than 500 ms (graceful fallback if P4 offline)
+P4_RADAR_BLOCK_CM = 100           # < 1.0 m physical front bumper obstacle blocks launch assist
+P4_CORNER_GUARD_CM = 60           # < 60 cm front-left/right corner probe (0 or 5) triggers gentle creep ease-off
+P4_CORNER_GUARD_MAX_V = 12.0 / 3.6  # only active during low-speed city creep (< 12 km/h)
+P4_CORNER_GUARD_ACCEL = -1.0      # gentle ease-off (m/s^2) to prevent fender scrape on tight cut-in
+P4_CENTER_AEB_CM = 80             # front middle 4 probes (1..4) <= 80 cm -> sudden e-bike/pedestrian blindspot stop
+P4_CENTER_AEB_MAX_V = 25.0 / 3.6  # < 25 km/h urban low-speed ultrasonic guard
+P4_CENTER_AEB_ACCEL = -2.8        # firm emergency stop (m/s^2)
+P4_CENTER_AEB_CONFIRM = 2         # 2 consecutive fresh frames (~0.20 s) to reject wind/curb spikes
+P4_PEER_SHM_PATH = "/dev/shm/p4_peer.json"
+P4_HELLO_INTERVAL_S = 1.0         # 1 Hz C4_HELLO heartbeat (+ instant send on op_active change)
+P4_PEER_EXPIRE_S = 6.0            # clear cached P4 IP & stop sending heartbeats after 6 s offline
+P4_PARKING_SHM_INTERVAL_S = 0.2   # 5 Hz shm refresh when close obstacle (<200 cm) for responsive parking HUD
+P4_HARD_BRAKE_MIN_V = 8.5 / 3.6   # > 8.5 km/h (matches Tesla 0x3E9 dynamic brake light gate)
+P4_HARD_BRAKE_EXIT_V = 8.0 / 3.6
+P4_HARD_BRAKE_A_ENTER = -3.2      # m/s^2 planned target accel trigger
+P4_HARD_BRAKE_A_EGO_ENTER = -3.5  # m/s^2 actual vehicle decel trigger
+P4_HARD_BRAKE_A_EXIT = -2.2       # hysteresis release threshold
+P4_HARD_BRAKE_RENEW_S = 0.4       # renew UDP C4_BRAKE 1 every 0.4 s (P4 lease is 1.5 s)
+
+
+class P4RadarUdpClient:
+  """Non-blocking UDP 19200 listener for ESP32-P4 0x20E/0x22E 12-probe radar stream.
+  Auto-discovers P4's IP on any Wi-Fi subnet, sends periodic C4_HELLO heartbeats so P4
+  switches from subnet broadcast to low-jitter unicast, and writes /dev/shm/p4_peer.json.
+  Gracefully degrades (returns not-blocked) if P4 is absent or packets are >500 ms stale."""
+
+  def __init__(self, port: int = P4_RADAR_UDP_PORT, enabled: bool = True):
+    self._port = port
+    self._enabled = enabled
+    self._sock: socket.socket | None = None
+    self._next_bind_ts = 0.0
+    self._last_hello_ts = 0.0
+    self._last_shm_ts = 0.0
+    self._last_op_sent: bool | None = None
+    self._hard_brake_active = False
+    self._last_brake_tx_ts = 0.0
+    self.last_rx_ts = 0.0
+    self.p4_ip = ""
+    self.udp_mode = ""
+    self.eff_hz = 0
+    self.front_min_cm = -1
+    self.front_center_min_cm = -1
+    self.front_left_corner_cm = -1
+    self.front_right_corner_cm = -1
+    self.front_corner_min_cm = -1
+    self.rear_min_cm = -1
+    self.front_blocked = False
+    self.corner_close = False
+    self._center_close_frames = 0
+    self.preheat_on = False
+    self.preheat_active = False
+    self.preheat_heating = False
+    self.preheat_target_c = 50.0
+    self.pack_temp_c: float | None = None
+    self.ambient_temp_c: float | None = None
+    self.heat_kw = 0.0
+    self.preheat_reason = ""
+
+  def _ensure_socket(self, now: float) -> None:
+    if not self._enabled or self._sock is not None or now < self._next_bind_ts:
+      return
+    try:
+      s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+      s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+      if hasattr(socket, "SO_REUSEPORT"):
+        try:
+          s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+          pass
+      s.bind(("", self._port))
+      s.setblocking(False)
+      self._sock = s
+    except OSError:
+      self._next_bind_ts = now + 5.0
+
+  def _publish_peer(self, now: float, force: bool = False) -> None:
+    close_obstacle = (1 <= self.front_min_cm <= 200) or (1 <= self.rear_min_cm <= 200)
+    min_interval = P4_PARKING_SHM_INTERVAL_S if close_obstacle else P4_HELLO_INTERVAL_S
+    if not self._enabled or not self.p4_ip or (not force and (now - self._last_shm_ts) < min_interval):
+      return
+    self._last_shm_ts = now
+    try:
+      with open(P4_PEER_SHM_PATH, "w", encoding="utf-8") as f:
+        json.dump({
+          "p4_ip": self.p4_ip,
+          "udp_mode": self.udp_mode,
+          "eff_hz": self.eff_hz,
+          "front_min_cm": self.front_min_cm,
+          "front_center_min_cm": self.front_center_min_cm,
+          "front_left_corner_cm": self.front_left_corner_cm,
+          "front_right_corner_cm": self.front_right_corner_cm,
+          "front_corner_min_cm": self.front_corner_min_cm,
+          "rear_min_cm": self.rear_min_cm,
+          "front_blocked": self.front_blocked,
+          "preheat_on": self.preheat_on,
+          "preheat_active": self.preheat_active,
+          "preheat_heating": self.preheat_heating,
+          "preheat_target_c": self.preheat_target_c,
+          "pack_temp_c": self.pack_temp_c,
+          "ambient_temp_c": self.ambient_temp_c,
+          "heat_kw": self.heat_kw,
+          "preheat_reason": self.preheat_reason,
+          "hard_brake": self._hard_brake_active,
+          "ts": round(now, 3),
+        }, f)
+    except OSError:
+      pass
+
+  def ingest_payload(self, raw: bytes, now: float | None = None, sender_ip: str = "") -> bool:
+    ts = time.monotonic() if now is None else now
+    try:
+      d = json.loads(raw.decode("utf-8"))
+      if not isinstance(d, dict) or not d.get("ok"):
+        return False
+      f_min = int(d.get("front_min_cm", -1))
+      r_min = int(d.get("rear_min_cm", -1))
+      f_age_ms = int(d.get("front_age_ms", 999999))
+      self.front_min_cm = f_min
+      self.rear_min_cm = r_min
+      front_arr = d.get("front")
+      corner_vals = []
+      center_vals = []
+      l_corner = -1
+      r_corner = -1
+      if isinstance(front_arr, list) and len(front_arr) >= 6:
+        lv = int(front_arr[0])
+        rv = int(front_arr[5])
+        if 1 <= lv <= 500:
+          l_corner = lv
+          corner_vals.append(lv)
+        if 1 <= rv <= 500:
+          r_corner = rv
+          corner_vals.append(rv)
+        for idx in (1, 2, 3, 4):
+          mv = int(front_arr[idx])
+          if 1 <= mv <= 500:
+            center_vals.append(mv)
+      self.front_left_corner_cm = l_corner
+      self.front_right_corner_cm = r_corner
+      self.front_corner_min_cm = min(corner_vals) if corner_vals else -1
+      self.front_center_min_cm = min(center_vals) if center_vals else -1
+      p4_ip = str(d.get("p4_ip") or sender_ip or "")
+      if p4_ip:
+        self.p4_ip = p4_ip
+      self.udp_mode = str(d.get("udp_mode") or "")
+      self.eff_hz = int(d.get("eff_hz", 0) or 0)
+      prev_preheat = (self.preheat_on, self.preheat_target_c)
+      if "preheat_on" in d:
+        self.preheat_on = bool(d.get("preheat_on"))
+      if "preheat_active" in d:
+        self.preheat_active = bool(d.get("preheat_active"))
+      if "preheat_heating" in d:
+        self.preheat_heating = bool(d.get("preheat_heating"))
+      if d.get("preheat_target_c") is not None:
+        self.preheat_target_c = float(d.get("preheat_target_c"))
+      self.pack_temp_c = float(d["pack_temp_c"]) if d.get("pack_temp_c") is not None else None
+      self.ambient_temp_c = float(d["ambient_temp_c"]) if d.get("ambient_temp_c") is not None else None
+      self.heat_kw = float(d.get("heat_kw", 0.0) or 0.0)
+      self.preheat_reason = str(d.get("preheat_reason") or "")
+      fresh_on_p4 = (0 <= f_age_ms <= 600)
+      self.front_blocked = fresh_on_p4 and (
+        bool(d.get("front_block_100cm", False)) or (1 <= f_min <= P4_RADAR_BLOCK_CM)
+      )
+      self.corner_close = fresh_on_p4 and (1 <= self.front_corner_min_cm <= P4_CORNER_GUARD_CM)
+      if fresh_on_p4 and (1 <= self.front_center_min_cm <= P4_CENTER_AEB_CM):
+        self._center_close_frames = min(self._center_close_frames + 1, 10)
+      else:
+        self._center_close_frames = 0
+      self.last_rx_ts = ts
+      self._publish_peer(ts, force=((self.preheat_on, self.preheat_target_c) != prev_preheat))
+      return True
+    except (ValueError, TypeError, UnicodeDecodeError):
+      return False
+
+  def _clear_offline_peer(self) -> None:
+    if not self.p4_ip and not self.front_blocked and not self.corner_close:
+      return
+    self.p4_ip = ""
+    self.udp_mode = ""
+    self.eff_hz = 0
+    self.front_min_cm = -1
+    self.front_center_min_cm = -1
+    self.front_left_corner_cm = -1
+    self.front_right_corner_cm = -1
+    self.front_corner_min_cm = -1
+    self.rear_min_cm = -1
+    self.front_blocked = False
+    self.corner_close = False
+    self._center_close_frames = 0
+    self.preheat_on = False
+    self.preheat_active = False
+    self.preheat_heating = False
+    self.pack_temp_c = None
+    self.ambient_temp_c = None
+    self.heat_kw = 0.0
+    self.preheat_reason = ""
+    self._last_op_sent = None
+    self._hard_brake_active = False
+    self._last_brake_tx_ts = 0.0
+    if self._enabled:
+      try:
+        if os.path.exists(P4_PEER_SHM_PATH):
+          os.unlink(P4_PEER_SHM_PATH)
+      except OSError:
+        pass
+
+  def poll_front_blocked(self, now: float | None = None, op_active: bool = False) -> bool:
+    ts = time.monotonic() if now is None else now
+    self._ensure_socket(ts)
+    got_fresh_pkt = False
+    if self._sock is not None:
+      for _ in range(8):
+        try:
+          data, addr = self._sock.recvfrom(1024)
+        except BlockingIOError:
+          break
+        except OSError:
+          break
+        sender_ip = addr[0] if addr else ""
+        if data.startswith(b"{"):
+          if self.ingest_payload(data, now=ts, sender_ip=sender_ip):
+            got_fresh_pkt = True
+        elif data.startswith(b"P4_HELLO "):
+          ip_str = data[9:].decode("utf-8", errors="ignore").strip()
+          if ip_str:
+            self.p4_ip = ip_str
+            got_fresh_pkt = True
+
+    age = (ts - self.last_rx_ts) if self.last_rx_ts > 0.0 else 999999.0
+    if age > P4_PEER_EXPIRE_S:
+      # P4 offline -> clear stale peer IP & shm, send ZERO wasted UDP packets
+      self._clear_offline_peer()
+      return False
+
+    if self._sock is not None and self.p4_ip:
+      # Instant handshake when P4 just appeared/is in broadcast, or op_active flipped, else 1 Hz
+      op_changed = (self._last_op_sent is None) or (op_active != self._last_op_sent)
+      need_unicast_lock = got_fresh_pkt and self.udp_mode == "broadcast" and (ts - self._last_hello_ts) >= 0.2
+      if op_changed or need_unicast_lock or (ts - self._last_hello_ts) >= P4_HELLO_INTERVAL_S:
+        self._last_hello_ts = ts
+        self._last_op_sent = op_active
+        try:
+          msg = b"C4_HELLO op=1" if op_active else b"C4_HELLO op=0"
+          self._sock.sendto(msg, (self.p4_ip, self._port))
+        except OSError:
+          pass
+
+    if age > P4_RADAR_STALE_S:
+      return False
+    return self.front_blocked
+
+  def corner_guard_accel(self, v_ego: float, engaged: bool, gas_pressed: bool, now: float | None = None) -> tuple[bool, float]:
+    """Gentle low-speed (<12 kph) ease-off when front-left/right corner probe <= 60 cm."""
+    ts = time.monotonic() if now is None else now
+    if (not engaged or gas_pressed or v_ego < 0.3 or v_ego >= P4_CORNER_GUARD_MAX_V
+        or self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S or not self.corner_close):
+      return False, 0.0
+    return True, P4_CORNER_GUARD_ACCEL
+
+  def center_aeb_accel(self, v_ego: float, engaged: bool, gas_pressed: bool, now: float | None = None) -> tuple[bool, float]:
+    """Low-speed (<25 kph) firm brake guard when front middle 4 probes (1..4) <= 80 cm for >= 2 frames."""
+    ts = time.monotonic() if now is None else now
+    if (not engaged or gas_pressed or v_ego < 0.3 or v_ego >= P4_CENTER_AEB_MAX_V
+        or self.last_rx_ts <= 0.0 or (ts - self.last_rx_ts) > P4_RADAR_STALE_S
+        or self._center_close_frames < P4_CENTER_AEB_CONFIRM):
+      return False, 0.0
+    return True, P4_CENTER_AEB_ACCEL
+
+  def update_hard_brake(
+    self,
+    engaged: bool,
+    v_ego: float,
+    a_target: float,
+    a_ego: float,
+    lead_present: bool,
+    d_rel: float,
+    v_rel: float,
+    now: float | None = None,
+  ) -> bool:
+    """Trigger P4 dynamic brake light (CAN1 0x3E9 d2 bit6) over LAN UDP on OP hard braking.
+    Sends immediately on state flip and renews at 2.5 Hz while active (P4 auto-clears in 1.5 s)."""
+    ts = time.monotonic() if now is None else now
+    prev = self._hard_brake_active
+    if not engaged or v_ego <= (P4_HARD_BRAKE_EXIT_V if prev else P4_HARD_BRAKE_MIN_V):
+      want = False
+    else:
+      sudden_lead_stop = lead_present and d_rel < 25.0 and v_rel <= -4.5 and a_target <= -2.6
+      if not prev:
+        want = (a_target <= P4_HARD_BRAKE_A_ENTER) or (a_ego <= P4_HARD_BRAKE_A_EGO_ENTER) or sudden_lead_stop
+      else:
+        want = (a_target <= P4_HARD_BRAKE_A_EXIT) or (a_ego <= (P4_HARD_BRAKE_A_EXIT - 0.3)) or sudden_lead_stop
+
+    self._hard_brake_active = want
+    if self._sock is not None and self.p4_ip:
+      changed = (want != prev)
+      need_renew = want and (ts - self._last_brake_tx_ts) >= P4_HARD_BRAKE_RENEW_S
+      if changed or need_renew:
+        self._last_brake_tx_ts = ts
+        try:
+          self._sock.sendto(b"C4_BRAKE 1" if want else b"C4_BRAKE 0", (self.p4_ip, self._port))
+        except OSError:
+          pass
+    return want
+
+
+class LeadPullawayLaunchController:
+  """Eliminates E2E standstill hesitation in stop-and-go traffic when the lead vehicle pulls away.
+
+  Safety invariants:
+  - Hard-blocked whenever TLSSC has an active red/yellow stop or latch (never follows a red-light runner;
+    driver must explicitly tap the gas pedal to override a red light).
+  - Hard-blocked if MPC requests stop or acceleration < 0.10 m/s^2 (MPC always owns collision avoidance).
+  - Hard-aborted immediately if E2E commands emergency braking (<= -0.60 m/s^2, e.g. crossing pedestrian).
+  - Hard-blocked if P4-CAN UDP 0x20E physical front radar detects an obstacle <= 100 cm (fails open if P4 offline).
+  - Output only lifts the E2E floor; final planner accel still takes min(MPC, cruise, TLSSC, E2E).
+  """
+
+  def __init__(self, p4_radar: P4RadarUdpClient | None = None):
+    self._profile = LEAD_LAUNCH_PROFILES[load_config()["lead_launch_level"]]
+    self._cfg_cnt = 0
+    self._confirm_s = 0.0
+    self._active = False
+    self._elapsed_s = 0.0
+    self._a_cmd = 0.0
+    self.p4_radar = p4_radar if p4_radar is not None else P4RadarUdpClient()
+
+  def _refresh_config(self):
+    if self._cfg_cnt % 20 == 0:
+      self._profile = LEAD_LAUNCH_PROFILES[load_config()["lead_launch_level"]]
+    self._cfg_cnt += 1
+
+  def reset(self):
+    self._confirm_s = 0.0
+    self._active = False
+    self._elapsed_s = 0.0
+    self._a_cmd = 0.0
+
+  def update(self, v_ego: float, engaged: bool, sensors_valid: bool, red_light_blocking: bool,
+             lead_present: bool, d_rel: float, v_lead: float, v_rel: float,
+             mpc_a: float, mpc_should_stop: bool, e2e_a: float, dt: float = DT_MDL,
+             op_active: bool | None = None) -> tuple[bool, float]:
+    self._refresh_config()
+    p = self._profile
+    p4_front_blocked = self.p4_radar.poll_front_blocked(op_active=(engaged if op_active is None else op_active))
+
+    if (not engaged or not sensors_valid or red_light_blocking or p4_front_blocked or not lead_present
+        or mpc_should_stop or mpc_a < LEAD_LAUNCH_MPC_MIN_A
+        or e2e_a <= LEAD_LAUNCH_E2E_ABORT or v_ego >= p["v_end"]):
+      self.reset()
+      return False, 0.0
+
+    if not self._active:
+      if (v_ego <= LEAD_LAUNCH_TRIGGER_MAX_V
+          and v_lead >= p["v_lead_min"]
+          and v_rel >= p["v_rel_min"]
+          and d_rel >= p["d_rel_min"]):
+        self._confirm_s += dt
+        if self._confirm_s >= p["confirm_s"]:
+          self._active = True
+          self._elapsed_s = 0.0
+          self._a_cmd = max(p["a_start"], e2e_a)
+          return True, self._a_cmd
+      else:
+        self._confirm_s = 0.0
+      return False, 0.0
+
+    # Active ramp: exit smoothly if lead stops opening gap or max window expires
+    self._elapsed_s += dt
+    if self._elapsed_s >= LEAD_LAUNCH_MAX_DURATION_S or v_rel < -0.15 or d_rel < p["d_rel_min"] - 0.5:
+      self.reset()
+      return False, 0.0
+
+    self._a_cmd = min(p["a_max"], self._a_cmd + p["jerk"] * dt)
+    return True, self._a_cmd

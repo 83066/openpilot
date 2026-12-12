@@ -228,6 +228,8 @@ class UIState(UIStateSP):
 
   def _update_chestnut_state(self) -> None:
     detected = self.sm["deviceState"].chestnutPresent
+    if detected:
+      self.usb_unknown = False
     if not self.started:
       self.chestnut_present = detected
       self.chestnut_state = (ChestnutState.FAILED if self.chestnut_alert else
@@ -276,6 +278,8 @@ class UIState(UIStateSP):
     now = time.monotonic()
     if cable_connected():
       self.usb_disconnected_ts = None
+      if self.sm["deviceState"].chestnutPresent:
+        self.usb_unknown = False
       if not self.usb_connected:
         self.usb_connected = True
         self.usb_connected_ts = now

@@ -50,6 +50,11 @@ class TeslaSettings(BrandSettings):
     super().__init__()
     self.control_profile = TeslaControlSettings()
     self.coop_steering_toggle = toggle_item_sp(tr(TITLES["TeslaCoopSteering"]), "", param="TeslaCoopSteering")
+    self.eap_coexist_toggle = toggle_item_sp(
+      tr(TITLES["TeslaEapCoexist"]),
+      tr("Allow openpilot (single pull) and stock Tesla EAP / Autopark / Summon (double pull) to coexist seamlessly."),
+      param="TeslaEapCoexist",
+    )
     self.mads_screen_button = multiple_button_item_sp(
       title=lambda: tr(TITLES["TeslaMadsScreenButton"]),
       description="",
@@ -121,7 +126,7 @@ class TeslaSettings(BrandSettings):
                        self.ch_long_safety],
       tr_noop("Lateral/CAN"): self._can_items(),
       tr_noop("Navigation"): [self.byd_route_signals, self.nav_side_lane_change],
-      tr_noop("Other"): [self.nav_lane_change, self.coop_steering_toggle, self.mads_screen_button, self.blindspot_ambient_toggle,
+      tr_noop("Other"): [self.nav_lane_change, self.coop_steering_toggle, self.eap_coexist_toggle, self.mads_screen_button, self.blindspot_ambient_toggle,
                 self.blindspot_ambient_day_brightness, self.blindspot_ambient_brightness, c.touch_longitudinal_switch, c.ap_hybrid,
                 c.dynamic_ap_longitudinal, c.dynamic_auto_stock, c.blinker_to_sp, c.curve_to_sp, c.speed_high, c.speed_low],
     }
@@ -195,6 +200,7 @@ class TeslaSettings(BrandSettings):
 
     self.coop_steering_toggle.set_description(coop_steering_desc)
     self.coop_steering_toggle.action_item.set_enabled(ui_state.is_offroad())
+    self.eap_coexist_toggle.action_item.set_enabled(ui_state.is_offroad())
 
     self.control_profile.update_other()
     self.blindspot_ambient_brightness.action_item.set_enabled(ui_state.params.get_bool("TeslaBlindspotAmbientEnabled"))

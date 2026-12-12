@@ -182,7 +182,8 @@ class WifiManager:
     self._ipv4_address: str = ""
     self._current_network_metered: MeteredType = MeteredType.UNKNOWN
     self._tethering_password: str = ""
-    self._ipv4_forward = False
+    self._ipv4_forward = True
+    self._auto_tethering_timer: threading.Timer | None = None
 
     self._last_network_scan: float = 0.0
     self._callback_queue: list[Callable] = []
@@ -216,12 +217,22 @@ class WifiManager:
       self._state_thread.start()
 
       self._init_connections()
-      if Params is not None and self._tethering_ssid not in self._connections:
-        self._add_tethering_connection()
+      # If DongleId is temporarily UnregisteredDevice on boot, reuse existing weedle-* hotspot if present
+      if self._tethering_ssid not in self._connections:
+        existing_hotspot = next((s for s in self._connections if s.startswith("weedle-") and s != "weedle-Unre"), None)
+        if existing_hotspot:
+          self._tethering_ssid = existing_hotspot
+        elif Params is not None:
+          self._add_tethering_connection()
+          self._init_connections()
 
       self._init_wifi_state()
 
       self._tethering_password = self._get_tethering_password()
+      # Default to SIM + Hotspot (weedle-xxxx) on boot when no external Wi-Fi is active
+      if self._wifi_state.status == ConnectStatus.DISCONNECTED and self._tethering_ssid in self._connections:
+        cloudlog.info(f"Auto-enabling default tethering hotspot: {self._tethering_ssid}")
+        self.set_tethering_active(True)
       cloudlog.debug("WifiManager initialized")
 
     threading.Thread(target=worker, daemon=True).start()
@@ -418,7 +429,11 @@ class WifiManager:
         self._wifi_state.ssid in self._connections):
         return
 
+      prev_ssid = self._wifi_state.ssid
       self._set_connecting(None)
+      # When disconnecting from a manual external Wi-Fi, automatically restore SIM + Hotspot after 2s
+      if prev_ssid is not None and prev_ssid != self._tethering_ssid:
+        self._schedule_auto_tethering(self._user_epoch)
 
     elif new_state in (NMDeviceState.PREPARE, NMDeviceState.CONFIG):
       epoch = self._user_epoch
@@ -602,7 +617,7 @@ class WifiManager:
         'id': ('s', 'Hotspot'),
         'autoconnect-retries': ('i', 0),
         'interface-name': ('s', 'wlan0'),
-        'autoconnect': ('b', False),
+        'autoconnect': ('b', True),
       },
       '802-11-wireless': {
         'band': ('s', 'bg'),
@@ -643,6 +658,7 @@ class WifiManager:
           'type': ('s', '802-11-wireless'),
           'uuid': ('s', str(uuid.uuid4())),
           'id': ('s', f'sunnypilot connection {ssid}'),
+          'autoconnect': ('b', False),
           'autoconnect-retries': ('i', 0),
         },
         '802-11-wireless': {
@@ -801,7 +817,25 @@ class WifiManager:
   def set_ipv4_forward(self, enabled: bool):
     self._ipv4_forward = enabled
 
+  def _schedule_auto_tethering(self, epoch: int, delay_s: float = 2.0):
+    if self._auto_tethering_timer is not None:
+      self._auto_tethering_timer.cancel()
+
+    def _restore():
+      if self._exit or self._user_epoch != epoch:
+        return
+      if self._wifi_state.status == ConnectStatus.DISCONNECTED and self._tethering_ssid in self._connections:
+        cloudlog.info(f"External Wi-Fi disconnected; auto-restoring tethering hotspot: {self._tethering_ssid}")
+        self.set_tethering_active(True)
+
+    self._auto_tethering_timer = threading.Timer(delay_s, _restore)
+    self._auto_tethering_timer.daemon = True
+    self._auto_tethering_timer.start()
+
   def set_tethering_active(self, active: bool):
+    if self._auto_tethering_timer is not None:
+      self._auto_tethering_timer.cancel()
+      self._auto_tethering_timer = None
     def worker():
       if active:
         self.activate_connection(self._tethering_ssid, block=True)

@@ -1,3 +1,4 @@
+import json
 import time
 from enum import StrEnum
 from typing import NamedTuple
@@ -103,6 +104,8 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
                                            letter_spacing=0.025)
 
     self._prev_alert: Alert | None = None
+    self._p4_park_last_read = 0.0
+    self._p4_park_cached_alert: Alert | None = None
     self._text_gen_time = 0
     self._alert_text2_gen = ''
 
@@ -156,8 +159,60 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._prev_alert = ret
     return ret
 
+  def _get_p4_parking_alert(self) -> Alert | None:
+    """Low-speed (<8 km/h) or Reverse gear front/rear 12-probe cm alert from P4-CAN."""
+    now = time.monotonic()
+    if now - self._p4_park_last_read < 0.2:
+      return self._p4_park_cached_alert
+    self._p4_park_last_read = now
+    try:
+      cs = ui_state.sm["carState"]
+      gear_str = str(cs.gearShifter).lower()
+      v_ego = float(cs.vEgo)
+
+      is_reverse = (gear_str == "reverse")
+      is_park = (gear_str == "park")
+      if is_park or (not is_reverse and v_ego >= (8.0 / 3.6)):
+        self._p4_park_cached_alert = None
+        return None
+
+      with open("/dev/shm/p4_peer.json", "r", encoding="utf-8") as f:
+        d = json.load(f)
+      if not isinstance(d, dict) or (now - float(d.get("ts", -1e9))) > 1.2:
+        self._p4_park_cached_alert = None
+        return None
+
+      f_cm = int(d.get("front_min_cm", -1))
+      r_cm = int(d.get("rear_min_cm", -1))
+      max_show_cm = 200 if is_reverse else 120
+      f_valid = (1 <= f_cm <= max_show_cm)
+      r_valid = (1 <= r_cm <= max_show_cm)
+      if not f_valid and not r_valid:
+        self._p4_park_cached_alert = None
+        return None
+
+      parts = []
+      min_cm = 999
+      if f_valid:
+        parts.append(f"前 {f_cm}cm")
+        min_cm = min(min_cm, f_cm)
+      if r_valid:
+        parts.append(f"后 {r_cm}cm")
+        min_cm = min(min_cm, r_cm)
+      title = " · ".join(parts)
+      if min_cm <= 40:
+        self._p4_park_cached_alert = Alert(text1=title, text2="注意近距防剐蹭", size=AlertSize.mid,
+                                           status=AlertStatus.userPrompt, alert_type="p4park/warning")
+      else:
+        self._p4_park_cached_alert = Alert(text1=title, text2="P4雷达测距", size=AlertSize.small,
+                                           status=AlertStatus.normal, alert_type="p4park/normal")
+      return self._p4_park_cached_alert
+    except Exception:
+      self._p4_park_cached_alert = None
+      return None
+
   def will_render(self) -> tuple[Alert | None, bool]:
-    alert = self.get_alert(ui_state.sm)
+    alert = self.get_alert(ui_state.sm) or self._get_p4_parking_alert()
     return alert or self._prev_alert, alert is None
 
   def _icon_helper(self, alert: Alert) -> AlertLayout:

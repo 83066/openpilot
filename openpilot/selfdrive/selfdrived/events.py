@@ -7,6 +7,7 @@ from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.git import get_short_branch
+from openpilot.common.params import Params
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.locationd.calibrationd import MIN_SPEED_FILTER
 from openpilot.common.hardware import HARDWARE
@@ -205,6 +206,8 @@ def personality_changed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging
 def invalid_lkas_setting_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   text = "切换原厂车道保持辅助系统（LKAS）的开关以启用"
   if CP.brand == "tesla":
+    if os.path.exists("/data/tesla_coexist") or Params().get_bool("TeslaEapCoexist"):
+      return NormalPermanentAlert("原厂 EAP / 自动泊车接管中", "原厂退出后 openpilot 将恢复待命")
     text = "切换到 主动巡航控制（TACC） 以启用"
   elif CP.brand == "mazda":
     text = "启用车辆的LKAS系统以启用"
@@ -282,6 +285,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   EventName.invalidLkasSetting: {
     ET.PERMANENT: invalid_lkas_setting_alert,
     ET.SOFT_DISABLE: invalid_lkas_setting_alert,
+    ET.IMMEDIATE_DISABLE: ImmediateDisableAlert("原厂接管，已退出 openpilot"),
     ET.NO_ENTRY: NoEntryAlert("车道保持辅助系统设置无效"),
   },
 

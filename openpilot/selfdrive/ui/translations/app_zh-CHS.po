@@ -1590,6 +1590,18 @@ msgid ""
 msgstr ""
 "车速超过此值时，不使用特斯拉的信号灯信号来控制车辆进行停止操作。"
 
+msgid "Automatic Speed Limit (Experimental)"
+msgstr "自动限速(测试)"
+
+msgid "Syncs the Tesla cruise set speed to the resolved speed limit (with offset) using the right scroll wheel."
+msgstr "通过右侧滚轮，将特斯拉巡航设定车速同步为解析后的限速值（含偏移量）。"
+
+msgid "Works independently of Speed Limit mode, and stays inactive while Speed Limit Assist is selected."
+msgstr "该功能独立于“巡航”菜单中的“速度限制”运行；当选中“辅助调节（Assist）”时此功能不激活。"
+
+msgid "Scrolling the wheel yourself pauses it. Scroll in the opposite direction within 1.5 s, or re-engage, to resume."
+msgstr "手动滚动滚轮会暂停该功能。在1.5秒内向相反方向滚动滚轮，或重新开启acc，即可恢复。"
+
 msgid "Country"
 msgstr "国家"
 

@@ -3,9 +3,11 @@ import time
 from openpilot.selfdrive.controls.lib.tesla_custom_config import (
   P4_PREHEAT_TARGET_LABELS,
   P4_PREHEAT_TARGET_VALUES,
+  get_p4_enabled,
   get_p4_preheat_info,
   get_p4_preheat_target_label,
   probe_p4_peer_async,
+  set_p4_enabled,
   set_p4_preheat_enabled,
   set_p4_preheat_target_c,
 )
@@ -21,6 +23,12 @@ class P4PreheatLayoutMici(NavScroller):
     self._last_refresh_ts = 0.0
     self._last_probe_ts = 0.0
 
+    self._p4_enabled_toggle = BigToggle(
+      "P4 硬件联动",
+      initial_state=get_p4_enabled(),
+      toggle_callback=self._on_p4_enabled_toggle,
+      description="开启后自动识别局域网 ESP32-P4（电池预热/雷达避障/底盘CAN）；未检测到 P4 时相关功能默认自动停用，无 P4 车辆也可直接关闭。",
+    )
     self._preheat_toggle = BigToggle(
       "电池预热",
       initial_state=False,
@@ -48,6 +56,7 @@ class P4PreheatLayoutMici(NavScroller):
     self._link_btn.set_click_callback(self._on_manual_refresh)
 
     self._scroller.add_widgets([
+      self._p4_enabled_toggle,
       self._preheat_toggle,
       self._target_toggle,
       self._temp_btn,
@@ -57,7 +66,8 @@ class P4PreheatLayoutMici(NavScroller):
 
   def show_event(self):
     super().show_event()
-    probe_p4_peer_async()
+    if get_p4_enabled():
+      probe_p4_peer_async()
     self._last_probe_ts = time.monotonic()
     self._refresh_ui()
 
@@ -65,18 +75,26 @@ class P4PreheatLayoutMici(NavScroller):
     now = time.monotonic()
     if (now - self._last_refresh_ts) >= 1.0:
       self._refresh_ui()
-    if (now - self._last_probe_ts) >= 3.0:
+    if get_p4_enabled() and (now - self._last_probe_ts) >= 3.0:
       self._last_probe_ts = now
       probe_p4_peer_async()
     return super()._render(rect)
 
   def _refresh_ui(self):
     self._last_refresh_ts = time.monotonic()
+    self._p4_enabled_toggle.set_checked(get_p4_enabled())
     info = get_p4_preheat_info()
     self._preheat_toggle.set_checked(bool(info["preheat_on"]))
     self._target_toggle.set_value(get_p4_preheat_target_label())
     self._temp_btn.set_value(info["temp_summary"])
     self._link_btn.set_value(info["link_summary"])
+
+  def _on_p4_enabled_toggle(self, enabled: bool):
+    set_p4_enabled(enabled)
+    if enabled:
+      probe_p4_peer_async()
+      self._last_probe_ts = time.monotonic()
+    self._refresh_ui()
 
   def _on_toggle(self, enabled: bool):
     set_p4_preheat_enabled(enabled)

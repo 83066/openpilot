@@ -6,6 +6,8 @@ See the LICENSE.md file in the root directory for more details.
 """
 from __future__ import annotations
 
+import time
+
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import jetlink_adapter
@@ -13,6 +15,7 @@ from openpilot.sunnypilot.models.fetcher import ModelCache, ModelFetcher
 
 # stamped on the big-model catalog: it is jetlink's list, not sunnypilot's
 JETLINK_KEY = "jetlink"
+OTHER_CATALOG_KEY = "other_catalog"
 
 
 def _is_jetlinks(catalog) -> bool:
@@ -20,24 +23,41 @@ def _is_jetlinks(catalog) -> bool:
 
 
 class BigCatalogCache(ModelCache):
-  """The big-model catalog's cache, expired when it was fetched for other hardware: a chestnut
-  coming or going changes whose list it is, and the cache would otherwise hide that for an hour.
-  Once per change: offline, the refetch fails and the cache stands until it expires."""
+  """Publish the current hardware's catalog and keep the other as an offline fallback."""
 
   def __init__(self, params: Params, suffix: str, fetcher: ModelFetcherZP):
     super().__init__(params, suffix=suffix)
-    self._refetched_for: bool | None = None
     self._fetcher = fetcher
+
+  def for_hardware(self, jetlink: bool, cached: dict | None = None) -> dict:
+    if cached is None:
+      cached, _ = super().get()
+    if not isinstance(cached, dict):
+      return {}
+    for catalog in (cached, cached.get(OTHER_CATALOG_KEY, {})):
+      if isinstance(catalog, dict) and catalog.get("bundles") and _is_jetlinks(catalog) == jetlink:
+        return {key: value for key, value in catalog.items() if key != OTHER_CATALOG_KEY}
+    return {}
+
+  def _with_other(self, catalog: dict, jetlink: bool, cached: dict | None = None) -> dict:
+    other = self.for_hardware(not jetlink, cached)
+    return {**catalog, OTHER_CATALOG_KEY: other} if other else catalog
+
+  def set(self, data: dict) -> None:
+    super().set(self._with_other(data, _is_jetlinks(data)))
 
   def get(self) -> tuple[dict, bool]:
     cached_data, is_expired = super().get()
     jetlink = jetlink_adapter.lists_big_models()
     self._fetcher.show_jetlink_list(jetlink)
-    if cached_data and not is_expired and _is_jetlinks(cached_data) != jetlink and self._refetched_for != jetlink:
-      self._refetched_for = jetlink
-      cloudlog.warning(f"big-model catalog was fetched for {'a chestnut' if jetlink else 'jetlink'}; refetching")
-      is_expired = True
-    return cached_data, is_expired
+    if isinstance(cached_data, dict) and cached_data.get("bundles") and _is_jetlinks(cached_data) == jetlink:
+      return cached_data, is_expired
+    matching = self.for_hardware(jetlink, cached_data)
+    published = self._with_other(matching, jetlink, cached_data)
+    if published != cached_data:
+      self.params.put(self._CACHE_KEY, published, block=True)
+      self.params.put(self._LAST_SYNC_KEY, 0, block=True)
+    return matching, True
 
 
 class ModelFetcherZP(ModelFetcher):
@@ -47,10 +67,12 @@ class ModelFetcherZP(ModelFetcher):
 
   def __init__(self, params: Params):
     super().__init__(params)
-    cache = self.model_caches["chestnut"] = BigCatalogCache(params, self.MODEL_SOURCES["chestnut"][1], self)
+    self.big_cache = BigCatalogCache(params, self.MODEL_SOURCES["chestnut"][1], self)
+    self.model_caches["chestnut"] = self.big_cache
+    self._retry_catalog_after: dict[bool, float] = {}
     # what the base just put
     self._active_json: dict[str, str] | None = {"qcom": self.MODEL_URL, "chestnut": self.MODEL_URL_CHESTNUT}
-    self.show_jetlink_list(_is_jetlinks(params.get(cache._CACHE_KEY)))
+    self.show_jetlink_list(_is_jetlinks(params.get(self.big_cache._CACHE_KEY)))
 
   def show_jetlink_list(self, jetlink: bool) -> None:
     """ModelManager_ActiveJson without the chestnut catalog while jetlink's list stands in for it,
@@ -61,8 +83,17 @@ class ModelFetcherZP(ModelFetcher):
       self._active_json = active
 
   def _fetch_and_cache_models(self, source: str):
-    if source != "chestnut" or not jetlink_adapter.lists_big_models():
+    if source != "chestnut":
       return super()._fetch_and_cache_models(source)
+    jetlink = jetlink_adapter.lists_big_models()
+    if time.monotonic() < self._retry_catalog_after.get(jetlink, 0):
+      return None
+    parsed = self._fetch_jetlink_catalog() if jetlink else super()._fetch_and_cache_models(source)
+    if not parsed:
+      self._retry_catalog_after[jetlink] = time.monotonic() + 30
+    return parsed
+
+  def _fetch_jetlink_catalog(self):
     from openpilot.sunnypilot.models.helpers import REQUIRED_JSON_VERSION
     catalog = jetlink_adapter.big_catalog(REQUIRED_JSON_VERSION)
     if catalog is None:  # offline, or no jetlink: the cache stands
@@ -74,5 +105,5 @@ class ModelFetcherZP(ModelFetcher):
       cloudlog.exception("jetlink's big-model list does not parse")
       return None
     if parsed:
-      self.model_caches[source].set(catalog)
+      self.big_cache.set(catalog)
     return parsed

@@ -196,19 +196,73 @@ class TestCatalogFollowsTheHardware(OpenpilotTestCase):
     self.bundles(stamped=False, jetlink=True)
     self.refetch.assert_called_once_with('chestnut')
 
-  def test_offline_it_is_tried_once_per_change(self):
-    self.refetch.return_value = None   # the fetch failed; the old cache stands
-    for _ in range(3):
-      self.bundles(stamped=False, jetlink=True)
-    self.assertEqual(self.refetch.call_count, 1)
-    self.bundles(stamped=True, jetlink=False)   # a chestnut back in
-    self.assertEqual(self.refetch.call_count, 2)
-
   def test_the_small_model_source_never_asks(self):
     with mock.patch.object(ModelCache, 'get', return_value=({'bundles': []}, False)), \
          mock.patch.object(jetlink_adapter, 'lists_big_models') as lists:
       self.fetcher.get_bundles_for_source('qcom')
     lists.assert_not_called()
+
+
+class TestSeparateBigCatalogs(OpenpilotTestCase):
+  def test_failed_refreshes_are_throttled_per_hardware(self):
+    fetcher = ModelFetcherZP(Params())
+    with mock.patch.object(jetlink_adapter, "lists_big_models", return_value=True) as mode, \
+         mock.patch.object(jetlink_adapter, "big_catalog", return_value=None) as remote, \
+         mock.patch("openpilot.sunnypilot.models.fetcher.requests.get", side_effect=requests.ConnectionError("offline")) as native:
+      for _ in range(3):
+        self.assertEqual(fetcher.get_bundles_for_source("chestnut"), [])
+      remote.assert_called_once()
+      mode.return_value = False
+      for _ in range(3):
+        self.assertEqual(fetcher.get_bundles_for_source("chestnut"), [])
+      native.assert_called_once()
+
+  def test_offline_swap_reuses_only_the_catalog_for_the_connected_hardware(self):
+    params = Params()
+    fetcher = ModelFetcherZP(params)
+    fetcher.big_cache.set(PINNED)
+    fetcher.big_cache.set({JETLINK_KEY: True, "bundles": INDEX_BUNDLES})
+    with mock.patch.object(jetlink_adapter, "lists_big_models", return_value=False) as mode, \
+         mock.patch.object(fetcher, "_fetch_and_cache_models", return_value=None):
+      native = fetcher.get_bundles_for_source("chestnut")
+      self.assertEqual([(b.ref, len(b.models)) for b in native], [(V3, 1)])
+      self.assertNotIn(JETLINK_KEY, params.get(KEYS.catalog))
+      mode.return_value = True
+      remote = fetcher.get_bundles_for_source("chestnut")
+      self.assertEqual([(b.ref, len(b.models)) for b in remote], [(V4, 0), (V3, 0)])
+
+  def test_legacy_jetlink_cache_is_hidden_until_native_data_arrives(self):
+    params = Params()
+    params.put(KEYS.catalog, {JETLINK_KEY: True, "bundles": INDEX_BUNDLES}, block=True)
+    fetcher = ModelFetcherZP(params)
+    pick = ModelParser.parse_models({"bundles": INDEX_BUNDLES})[1]
+    params.put(KEYS.big_model, pick.to_dict(), block=True)
+    self.addCleanup(model_helpers._LAST_VALIDATED_RAW.clear)
+    with mock.patch.object(jetlink_adapter, "lists_big_models", return_value=False), \
+         mock.patch.object(fetcher, "_fetch_and_cache_models", return_value=None), \
+         mock.patch.object(model_helpers, "chestnut_present", return_value=True):
+      self.assertEqual(fetcher.get_bundles_for_source("chestnut"), [])
+      self.assertFalse(params.get(KEYS.catalog).get("bundles"))
+      model_helpers.validate_active_bundles(params, {"chestnut": []})
+      self.assertIsNone(model_helpers.get_active_bundle(params))
+      with mock.patch.object(model_helpers.os.path, "isfile", return_value=True):
+        model_helpers.validate_active_bundles(params, {"chestnut": ModelParser.parse_models(PINNED)})
+        self.assertEqual(model_helpers.get_active_bundle(params).models[0].artifact.fileName, "Cinque Terre V3.pkl")
+
+  def test_pending_jetlink_ref_resolves_to_native_build(self):
+    with mock.patch.object(manager_module.messaging, "PubMaster"), mock.patch.object(manager_module.messaging, "SubMaster"):
+      manager = manager_module.ModelManagerSP()
+    manager.chestnut_present = True
+    manager.model_fetcher.big_cache.set({JETLINK_KEY: True, "bundles": [{**INDEX_BUNDLES[1], "ref": V41}]})
+    manager.model_fetcher.big_cache.set(PINNED)
+    manager.source_models = {"chestnut": ModelParser.parse_models(PINNED)}
+    manager.params.put("ModelManager_DownloadRef", V41, block=True)
+    with mock.patch.object(manager, "download") as download:
+      manager._process_download_requests()
+    download.assert_called_once()
+    selected, _, source = download.call_args.args
+    self.assertEqual((selected.ref, source), (V3, "chestnut"))
+    self.assertIsNone(manager.params.get("ModelManager_DownloadRef"))
 
 
 # -- sunnypilot's "refresh model list" ----------------------------------------

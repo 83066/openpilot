@@ -13,6 +13,7 @@ from openpilot.sunnypilot.mapd.mapd_manager import MAPD_PATH
 
 from openpilot.sunnypilot.models.helpers import get_active_model_runner
 from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, use_sunnylink_uploader
+from openpilot.selfdrive.controls.lib.tesla_custom_config import get_p4_enabled, get_p4_peer
 from openpilot.sunnypilot.system.manager.processes import extend_procs
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
@@ -31,8 +32,10 @@ def logging(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and run
 
 def p4_ch_logging(started: bool, params: Params, CP: car.CarParams) -> bool:
-  # CarParams may arrive a full publication period after the route starts.
-  return started and not params.get_bool("DisableLogging")
+  # Only run when P4 integration is enabled AND an actual P4 peer has been detected.
+  if not started or params.get_bool("DisableLogging"):
+    return False
+  return get_p4_enabled() and get_p4_peer(max_age_s=15.0) is not None
 
 def ublox_available() -> bool:
   return os.path.exists('/dev/ttyHS0') and not os.path.exists('/persist/comma/use-quectel-gps')

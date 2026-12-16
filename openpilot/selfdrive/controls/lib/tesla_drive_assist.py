@@ -27,6 +27,7 @@ from openpilot.selfdrive.controls.lib.tesla_custom_config import (
   get_auto_personality_enabled,
   get_cem_enabled,
   get_cutin_assist_enabled,
+  get_p4_enabled,
   get_side_avoid_enabled,
   load_config,
 )
@@ -574,6 +575,9 @@ class SideAvoidanceOffsetController:
     return curv if escape_left else -curv
 
   def _read_p4_peer_cached(self, now: float) -> dict | None:
+    if not get_p4_enabled():
+      self._p4_cache = None
+      return None
     if not 0 <= now - self._p4_last_read < 0.2:
       self._p4_last_read = now
       self._p4_cache = None
@@ -775,6 +779,8 @@ class P4RadarUdpClient:
   def __init__(self, port: int = P4_RADAR_UDP_PORT, enabled: bool = True):
     self._port = port
     self._enabled = enabled
+    self._runtime_enabled = True
+    self._last_cfg_ts = 0.0
     self._sock: socket.socket | None = None
     self._next_bind_ts = 0.0
     self._last_hello_ts = 0.0
@@ -1018,8 +1024,28 @@ class P4RadarUdpClient:
       except OSError:
         pass
 
+  def _is_active(self, ts: float) -> bool:
+    if not self._enabled:
+      return False
+    if self._last_cfg_ts == 0.0 or (ts - self._last_cfg_ts) >= 1.0:
+      self._last_cfg_ts = ts
+      self._runtime_enabled = get_p4_enabled()
+    return self._runtime_enabled
+
+  def _close_socket(self) -> None:
+    if self._sock is not None:
+      try:
+        self._sock.close()
+      except OSError:
+        pass
+      self._sock = None
+
   def poll_front_blocked(self, now: float | None = None, op_active: bool = False) -> bool:
     ts = time.monotonic() if now is None else now
+    if not self._is_active(ts):
+      self._close_socket()
+      self._clear_offline_peer()
+      return False
     self._ensure_socket(ts)
     got_fresh_pkt = False
     if self._sock is not None:
@@ -1090,6 +1116,9 @@ class P4RadarUdpClient:
     """Trigger P4 dynamic brake light (CAN1 0x3E9 d2 bit6) over LAN UDP on OP hard braking.
     Sends immediately on state flip and renews at 2.5 Hz while active (P4 auto-clears in 1.5 s)."""
     ts = time.monotonic() if now is None else now
+    if not self._is_active(ts) or not self.p4_ip:
+      self._hard_brake_active = False
+      return False
     prev = self._hard_brake_active
     if not engaged or v_ego <= (P4_HARD_BRAKE_EXIT_V if prev else P4_HARD_BRAKE_MIN_V):
       want = False

@@ -537,9 +537,11 @@ class TestActiveBundle(OpenpilotTestCase):
     params = slot_params(qcom=raw_bundle("small"), chestnut=raw_bundle("big"))
     assert ref_of(get_selected_bundle(params, "qcom")) == "small"
     assert ref_of(get_selected_bundle(params, "chestnut")) == "big"
-    for gpu, ref in ((False, "small"), (True, "big")):
-      with mock.patch("openpilot.sunnypilot.models.helpers.chestnut_present", return_value=gpu):
-        assert ref_of(get_active_bundle(params)) == ref
+    assert ref_of(get_active_bundle(params, chestnut=False)) == "small"
+    assert get_active_bundle(params, chestnut=True) is None
+    native = ModelParser.parse_models({"bundles": [manifest_bundle("big", "big", is_big=True)]})[0]
+    with mock.patch.object(helpers.os.path, "isfile", return_value=True):
+      assert ref_of(get_active_bundle(slot_params(chestnut=native.to_dict()), chestnut=True)) == "big"
     with mock.patch("openpilot.sunnypilot.models.helpers.chestnut_present", return_value=True):
       assert get_active_bundle(slot_params(qcom=raw_bundle("small"))) is None, \
         "an empty chestnut slot must not fall back to the qcom pick"
@@ -575,11 +577,12 @@ class TestActiveBundle(OpenpilotTestCase):
 
   def test_reset_recomputes_runner_from_surviving_slot(self):
     tinygrad = int(custom.ModelManagerSP.Runner.tinygrad)
-    big_raw = raw_bundle("big", runner=tinygrad)
+    big_raw = ModelParser.parse_models({"bundles": [manifest_bundle("big", "big", is_big=True)]})[0].to_dict()
     params = slot_params(qcom=raw_bundle("gone"), chestnut=big_raw)
     catalog = {"qcom": [custom.ModelManagerSP.ModelBundle(**raw_bundle("other"))],
                "chestnut": [custom.ModelManagerSP.ModelBundle(**big_raw)]}
-    with mock.patch("openpilot.sunnypilot.models.helpers.chestnut_present", return_value=True):
+    with mock.patch("openpilot.sunnypilot.models.helpers.chestnut_present", return_value=True), \
+         mock.patch.object(helpers.os.path, "isfile", return_value=True):
       validate_active_bundles(params, catalog)
     params.remove.assert_called_once_with("ModelManager_ActiveBundle")
     params.put.assert_called_once_with("ModelRunnerTypeCache", tinygrad, block=True)

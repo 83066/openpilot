@@ -17,6 +17,7 @@ COOP_STEER_FLAG_PATH = "/data/tesla_coop_steer"
 SIDE_AVOID_FLAG_PATH = "/data/tesla_side_avoid"
 BLINKER_PAUSE_FLAG_PATH = "/data/tesla_blinker_pause_lat"
 CEM_FLAG_PATH = "/data/tesla_cem"
+P4_ENABLED_FLAG_PATH = "/data/tesla_p4_enabled"
 
 LEVEL_LABELS = ["柔和", "标准", "积极"]
 LEAD_LAUNCH_LABELS = ["保守", "标准", "迅捷"]
@@ -341,7 +342,25 @@ def _write_p4_peer_shm(data: dict) -> None:
     pass
 
 
+def get_p4_enabled(path: str = P4_ENABLED_FLAG_PATH) -> bool:
+  """Master switch for ESP32-P4 integration (default True: auto-detect P4; auto-stops when absent)."""
+  return _get_flag_default_true(path)
+
+
+def set_p4_enabled(enabled: bool, path: str = P4_ENABLED_FLAG_PATH) -> None:
+  _set_flag(path, enabled)
+  if not enabled:
+    try:
+      if os.path.exists(P4_PEER_SHM_PATH):
+        os.unlink(P4_PEER_SHM_PATH)
+    except OSError:
+      pass
+    _write_p4_preheat_state(False)
+
+
 def get_p4_peer(max_age_s: float = 8.0) -> dict | None:
+  if not get_p4_enabled():
+    return None
   d = _read_p4_peer_raw()
   if d is None:
     return None
@@ -504,6 +523,8 @@ _probe_lock = threading.Lock()
 
 def probe_p4_peer_async() -> None:
   """Sample two packets offroad. Never compete with the planner's unicast socket."""
+  if not get_p4_enabled():
+    return
   def _probe():
     import socket
     if not _probe_lock.acquire(blocking=False):
@@ -564,6 +585,23 @@ def probe_p4_peer_async() -> None:
 
 def get_p4_preheat_info() -> dict:
   """Structured live telemetry for the standalone c4 Battery Preheat menu."""
+  if not get_p4_enabled():
+    return {
+      "online": False,
+      "p4_ip": "",
+      "udp_mode": "",
+      "eff_hz": 0,
+      "preheat_on": False,
+      "preheat_active": False,
+      "preheat_heating": False,
+      "preheat_target_c": 50.0,
+      "pack_temp_c": None,
+      "ambient_temp_c": None,
+      "heat_kw": 0.0,
+      "preheat_reason": "P4_DISABLED",
+      "temp_summary": "P4 联动已关闭",
+      "link_summary": "已手动关闭（不探测 P4）",
+    }
   peer = get_p4_peer(max_age_s=8.0)
   if peer is None:
     return {
@@ -579,8 +617,8 @@ def get_p4_preheat_info() -> dict:
       "ambient_temp_c": None,
       "heat_kw": 0.0,
       "preheat_reason": "P4_OFFLINE",
-      "temp_summary": "P4 未上线",
-      "link_summary": "未检测到 P4（等待同 Wi-Fi）",
+      "temp_summary": "未检测到 P4（已停用）",
+      "link_summary": "未识别到 P4，相关功能默认停止",
     }
 
   pack_c = peer.get("pack_temp_c")
@@ -646,12 +684,15 @@ def get_tesla_health_text() -> str:
   else:
     parts.append("红绿灯已关")
   # 3. P4-CAN UDP peer status
-  peer = get_p4_peer()
-  if peer:
-    fmin = int(peer.get("front_min_cm", -1))
-    mode = "单播" if peer.get("udp_mode") == "unicast" else "广播"
-    f_txt = f"前{fmin}cm" if 1 <= fmin < 500 else "前无障"
-    parts.append(f"P4在线({mode}/{f_txt})")
+  if not get_p4_enabled():
+    parts.append("P4已关")
   else:
-    parts.append("P4待机")
+    peer = get_p4_peer()
+    if peer:
+      fmin = int(peer.get("front_min_cm", -1))
+      mode = "单播" if peer.get("udp_mode") == "unicast" else "广播"
+      f_txt = f"前{fmin}cm" if 1 <= fmin < 500 else "前无障"
+      parts.append(f"P4在线({mode}/{f_txt})")
+    else:
+      parts.append("无P4(已停用)")
   return " · ".join(parts)

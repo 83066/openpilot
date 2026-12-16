@@ -13,6 +13,7 @@ from openpilot.selfdrive.controls.lib.tesla_custom_config import (
   get_coexist_enabled,
   get_cutin_assist_enabled,
   get_lc_abort_enabled,
+  get_p4_enabled,
   get_side_avoid_enabled,
   get_tesla_health_text,
   get_tlssc_alert_enabled,
@@ -27,6 +28,7 @@ from openpilot.selfdrive.controls.lib.tesla_custom_config import (
   set_cutin_assist_enabled,
   set_lc_abort_enabled,
   set_level,
+  set_p4_enabled,
   set_side_avoid_enabled,
   set_tlssc_alert_enabled,
   set_tlssc_enabled,
@@ -155,6 +157,12 @@ class TeslaCustomLayoutMici(NavScroller):
       toggle_callback=set_coexist_enabled,
       description=f"单拉进 OP，双拉切原厂 EAP，自动泊车与召唤自动放行。\n系统自检：{get_tesla_health_text()}",
     )
+    self._p4_toggle = BigToggle(
+      "P4 硬件联动",
+      initial_state=get_p4_enabled(),
+      toggle_callback=set_p4_enabled,
+      description="开启后自动识别局域网 ESP32-P4（雷达避障/电池预热/底盘CAN）；未检测到 P4 时相关功能默认自动停用，无 P4 车辆也可直接关闭。",
+    )
 
     self._scroller.add_widgets([
       self._preset_toggle,
@@ -176,6 +184,7 @@ class TeslaCustomLayoutMici(NavScroller):
       self._follow_toggle,
       self._coast_toggle,
       self._coexist_toggle,
+      self._p4_toggle,
     ])
     self._refresh()
 
@@ -204,6 +213,7 @@ class TeslaCustomLayoutMici(NavScroller):
     self._follow_toggle.set_value(LEVEL_LABELS[cfg["follow_level"]])
     self._coast_toggle.set_value(LEVEL_LABELS[cfg["coast_level"]])
     self._coexist_toggle.set_checked(get_coexist_enabled())
+    self._p4_toggle.set_checked(get_p4_enabled())
 
   def _on_level_select(self, key: str, label: str):
     if label in LEVEL_LABELS:

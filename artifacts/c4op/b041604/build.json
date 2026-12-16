@@ -1,0 +1,13 @@
+{
+  "scope": "application",
+  "built_at_unix": 1796628002,
+  "commit": "b0416043b907dc1d0025346649841891d9585fe8",
+  "firmware_sha256": "785e30a1e10737c87df72d46eaa5761a07d95fdcad5d4235d57dc1166402cb8b",
+  "firmware_size": 81124,
+  "source_self_tests": "real CPU/FPU assembly and boot RAM cookie check",
+  "model_sha256": {
+    "openpilot/selfdrive/modeld/models/driving_supercombo.onnx": "350a47ea36e554fb71634c7361b2c2a2a3da07ecb211a4c6cff3d2c3013d1d82",
+    "openpilot/selfdrive/modeld/models/dmonitoring_model.onnx": "107163fb8f7846310db4e4b1a2354dd9cd19ef707647463225c8049c3b5c2af0"
+  },
+  "hardware_installation_verified": false
+}

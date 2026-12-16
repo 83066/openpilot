@@ -1,0 +1,64 @@
+{
+  "deployment_base": "62258a0d7ca1cbcf2267013bf2f77319fddb3ba0",
+  "source_base": {
+    "repository": "https://github.com/zoompilot/zoompilot.git",
+    "commit": "f628686b278675501933c8b9aba9efcb43534648"
+  },
+  "dependency_layout": "vendored directories",
+  "dependencies": [
+    {
+      "path": "jetlink_repo",
+      "commit": "9cfde98eec1d7cc714d800504944cf1a3944513d"
+    },
+    {
+      "path": "msgq_repo",
+      "commit": "3eeae59a771e1bd15c98f63d6a64162ee29e86b2"
+    },
+    {
+      "path": "opendbc_repo",
+      "commit": "c06fd37cebfd677e0afcd9fa441cfa66a6443c2f"
+    },
+    {
+      "path": "openpilot/sunnypilot/neural_network_data",
+      "commit": "03cac2d30e111e0689c0429cb8c1fe6cb5a905af"
+    },
+    {
+      "path": "panda",
+      "commit": "d56a4d501e95e105ff613475fa87a12c5378999d"
+    },
+    {
+      "path": "rednose_repo",
+      "commit": "e60428b2e52f139d5fe5466d4d9fa3c6adeadad8"
+    },
+    {
+      "path": "teleoprtc_repo",
+      "commit": "f19ceb4553d1d9ccd46cc86f47483564814423ec"
+    },
+    {
+      "path": "tinygrad_repo",
+      "commit": "4ffcdb3f297935a1e4c71b63f91f79774816c3d1"
+    }
+  ],
+  "vehicle_profile": {
+    "device": "comma four",
+    "device_type": "mici",
+    "vehicle": "Tesla Model Y",
+    "model_year": 2023,
+    "market": "China",
+    "autopilot_hardware": "HW3",
+    "factory_option": "EAP"
+  },
+  "archived_vehicle_firmware_sha256": "31446044280f7ef8aef7b2241a0ec6eebccd8cd4594aebdf0466a86907a1f487",
+  "model_resources": [
+    {
+      "path": "openpilot/selfdrive/modeld/models/driving_supercombo.onnx",
+      "sha256": "350a47ea36e554fb71634c7361b2c2a2a3da07ecb211a4c6cff3d2c3013d1d82",
+      "size": 69671018
+    },
+    {
+      "path": "openpilot/selfdrive/modeld/models/dmonitoring_model.onnx",
+      "sha256": "107163fb8f7846310db4e4b1a2354dd9cd19ef707647463225c8049c3b5c2af0",
+      "size": 7844470
+    }
+  ]
+}

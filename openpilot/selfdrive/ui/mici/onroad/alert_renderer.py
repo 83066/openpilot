@@ -1,0 +1,422 @@
+import json
+import subprocess
+import time
+from openpilot.selfdrive.controls.lib.tesla_custom_config import get_tlssc_alert_enabled
+from enum import StrEnum
+from typing import NamedTuple
+import raylib_nb as rl
+import random
+import string
+from openpilot.cereal import log
+from openpilot.selfdrive.ui.onroad.alert_renderer import Alert, get_alert
+from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.common.filter_simple import BounceFilter, FirstOrderFilter
+from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment
+from openpilot.system.ui.lib.text_measure import measure_text_cached
+from openpilot.system.ui.widgets import Widget
+from openpilot.system.ui.widgets.label import UnifiedLabel
+
+from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit import SpeedLimitAlertRenderer
+
+AlertStatus = log.SelfdriveState.AlertStatus
+
+ALERT_MARGIN = 20
+ALERT_TITLE_LETTER_SPACING = -0.02
+ALERT_TITLE_MIN_FONT = 64
+
+ALERT_FONT_SMALL = 66 - 50
+ALERT_FONT_BIG = 88 - 40
+
+# Constants
+ALERT_COLORS = {
+  AlertStatus.normal: rl.Color(0, 0, 0, 255),
+  AlertStatus.userPrompt: rl.Color(255, 115, 0, 255),
+  AlertStatus.critical: rl.Color(255, 0, 21, 255),
+}
+
+TURN_SIGNAL_BLINK_PERIOD = 1 / (80 / 60)  # Mazda heartbeat turn signal BPM
+
+DEBUG = False
+
+
+class IconSide(StrEnum):
+  left = 'left'
+  right = 'right'
+
+
+class IconLayout(NamedTuple):
+  texture: rl.Texture
+  side: IconSide
+  margin_x: int
+  margin_y: int
+  alpha: float = 255.0
+
+
+class AlertLayout(NamedTuple):
+  text_rect: rl.Rectangle
+  icon: IconLayout | None
+
+
+class AlertRenderer(Widget, SpeedLimitAlertRenderer):
+  def __init__(self):
+    Widget.__init__(self)
+    SpeedLimitAlertRenderer.__init__(self)
+
+    self._alert_text1_label = UnifiedLabel(text="", font_size=ALERT_FONT_BIG, font_weight=FontWeight.DISPLAY, line_height=0.86,
+                                           letter_spacing=ALERT_TITLE_LETTER_SPACING)
+    self._alert_text2_label = UnifiedLabel(text="", font_size=ALERT_FONT_SMALL, font_weight=FontWeight.ROMAN, line_height=0.86,
+                                           letter_spacing=0.025)
+
+    self._prev_alert: Alert | None = None
+    self._tlssc_last_read = 0.0
+    self._tlssc_cached_alert: Alert | None = None
+    self._tlssc_last_chime_seq = 0
+    self._tlssc_alert_enabled = get_tlssc_alert_enabled()
+    self._tlssc_cfg_last = 0.0
+    self._p4_park_last_read = 0.0
+    self._p4_park_cached_alert: Alert | None = None
+    self._text_gen_time = 0
+    self._alert_text2_gen = ''
+
+    # animation filters
+    # TODO: use 0.1 but with proper alert height calculation
+    self._alert_y_filter = BounceFilter(0, 0.1, 1 / gui_app.target_fps)
+    self._alpha_filter = FirstOrderFilter(0, 0.05, 1 / gui_app.target_fps)
+
+    self._turn_signal_timer = 0.0
+    self._turn_signal_alpha_filter = FirstOrderFilter(0.0, 0.3, 1 / gui_app.target_fps)
+    self._last_icon_side: IconSide | None = None
+
+    self._load_icons()
+    ui_state.add_offroad_transition_callback(self._offroad_transition)
+
+  def _offroad_transition(self):
+    # Don't fade out an alert from the previous onroad session
+    self._prev_alert = None
+    self._tlssc_last_chime_seq = 0
+    self._tlssc_cached_alert = None
+    self._p4_park_cached_alert = None
+
+  def _load_icons(self):
+    self._txt_turn_signal_left = gui_app.texture('icons_mici/onroad/turn_signal_left.png', 104, 96)
+    self._txt_turn_signal_right = gui_app.texture('icons_mici/onroad/turn_signal_left.png', 104, 96, flip_x=True)
+    self._txt_blind_spot_left = gui_app.texture('icons_mici/onroad/blind_spot_left.png', 134, 150)
+    self._txt_blind_spot_right = gui_app.texture('icons_mici/onroad/blind_spot_left.png', 134, 150, flip_x=True)
+
+  def _get_tlssc_alert(self) -> Alert | None:
+    now = time.monotonic()
+    if now - self._tlssc_cfg_last >= 1.0:
+      self._tlssc_cfg_last = now
+      self._tlssc_alert_enabled = get_tlssc_alert_enabled()
+    if not self._tlssc_alert_enabled:
+      self._tlssc_cached_alert = None
+      return None
+    if now - self._tlssc_last_read < 0.2:
+      return self._tlssc_cached_alert
+    self._tlssc_last_read = now
+    try:
+      with open("/dev/shm/tesla_tlssc_ui.json", "r", encoding="utf-8") as f:
+        d = json.load(f)
+    except (OSError, ValueError):
+      self._tlssc_cached_alert = None
+      return None
+    if now - float(d.get("ts", -1e9)) > 1.0:
+      self._tlssc_cached_alert = None
+      return None
+    chime_seq = int(d.get("chime_seq", 0))
+    if chime_seq < self._tlssc_last_chime_seq:
+      self._tlssc_last_chime_seq = 0
+    if chime_seq > self._tlssc_last_chime_seq:
+      self._tlssc_last_chime_seq = chime_seq
+      try:
+        subprocess.Popen(["aplay", "-q", "/data/openpilot/openpilot/selfdrive/assets/sounds/prompt_single_high.wav"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+      except OSError:
+        pass
+    st = d.get("state", "IDLE")
+    dist = int(d.get("dist", 0))
+    if st == "STOPPING":
+      self._tlssc_cached_alert = Alert(f"红灯减速 {dist}m", "", "tlssc/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+    elif st == "STOPPED_LATCH":
+      self._tlssc_cached_alert = Alert("红灯等待", "绿灯请轻点油门", "tlssc/normal", log.SelfdriveState.AlertSize.mid, AlertStatus.normal)
+    elif st == "STOPPED_RED":
+      self._tlssc_cached_alert = Alert("红灯等待", "", "tlssc/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+    elif st == "LAUNCH":
+      self._tlssc_cached_alert = Alert("绿灯起步", "", "tlssc/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+    else:
+      self._tlssc_cached_alert = None
+    return self._tlssc_cached_alert
+
+  def _get_p4_parking_alert(self) -> Alert | None:
+    """Low-speed (<8 km/h) or Reverse gear front/rear 12-probe cm alert from P4-CAN."""
+    now = time.monotonic()
+    if now - self._p4_park_last_read < 0.2:
+      return self._p4_park_cached_alert
+    self._p4_park_last_read = now
+    try:
+      cs = ui_state.sm["carState"]
+      gear_str = str(cs.gearShifter).lower()
+      v_ego = float(cs.vEgo)
+
+      is_reverse = (gear_str == "reverse")
+      is_park = (gear_str == "park")
+      if is_park or (not is_reverse and v_ego >= (8.0 / 3.6)):
+        self._p4_park_cached_alert = None
+        return None
+
+      with open("/dev/shm/p4_peer.json", "r", encoding="utf-8") as f:
+        d = json.load(f)
+      if not isinstance(d, dict) or (now - float(d.get("ts", -1e9))) > 1.2:
+        self._p4_park_cached_alert = None
+        return None
+
+      f_cm = int(d.get("front_min_cm", -1))
+      r_cm = int(d.get("rear_min_cm", -1))
+      max_show_cm = 200 if is_reverse else 120
+      f_valid = 1 <= f_cm <= max_show_cm and 0 <= now - float(d.get("front_ts", -1e9)) <= .6
+      r_valid = (1 <= r_cm <= max_show_cm)
+      if not f_valid and not r_valid:
+        self._p4_park_cached_alert = None
+        return None
+
+      parts = []
+      min_cm = 999
+      if f_valid:
+        parts.append(f"前 {f_cm}cm")
+        min_cm = min(min_cm, f_cm)
+      if r_valid:
+        parts.append(f"后 {r_cm}cm")
+        min_cm = min(min_cm, r_cm)
+      title = " · ".join(parts)
+      if min_cm <= 40:
+        self._p4_park_cached_alert = Alert(title, "注意近距防剐蹭", "p4park/warning", log.SelfdriveState.AlertSize.mid, AlertStatus.userPrompt)
+      else:
+        self._p4_park_cached_alert = Alert(title, "P4雷达测距", "p4park/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+      return self._p4_park_cached_alert
+    except Exception:
+      self._p4_park_cached_alert = None
+      return None
+
+  def will_render(self) -> tuple[Alert | None, bool]:
+    alert = get_alert(ui_state.sm) or self._get_tlssc_alert() or self._get_p4_parking_alert()
+    return alert or self._prev_alert, alert is None
+
+  def _icon_helper(self, alert: Alert) -> AlertLayout:
+    icon_side = None
+    txt_icon = None
+    icon_alpha = 255.0
+    icon_margin_x = 20
+    icon_margin_y = 18
+
+    # alert_type format is "EventName/eventType" (e.g., "preLaneChangeLeft/warning")
+    event_name = alert.alert_type.split('/')[0] if alert.alert_type else ''
+
+    if event_name == 'preLaneChangeLeft':
+      icon_side = IconSide.left
+      txt_icon = self._txt_turn_signal_left
+      icon_margin_x = 2
+      icon_margin_y = 5
+
+    elif event_name == 'preLaneChangeRight':
+      icon_side = IconSide.right
+      txt_icon = self._txt_turn_signal_right
+      icon_margin_x = 2
+      icon_margin_y = 5
+
+    elif event_name == 'laneChange':
+      icon_side = self._last_icon_side
+      txt_icon = self._txt_turn_signal_left if self._last_icon_side == 'left' else self._txt_turn_signal_right
+      icon_margin_x = 2
+      icon_margin_y = 5
+
+    elif event_name == 'laneChangeBlocked':
+      CS = ui_state.sm['carState']
+      if CS.leftBlinker:
+        icon_side = IconSide.left
+      elif CS.rightBlinker:
+        icon_side = IconSide.right
+      else:
+        icon_side = self._last_icon_side
+      txt_icon = self._txt_blind_spot_left if icon_side == 'left' else self._txt_blind_spot_right
+      icon_margin_x = 8
+      icon_margin_y = 0
+
+    elif event_name == 'speedLimitPreActive':
+      icon_side, txt_icon, icon_alpha, icon_margin_x, icon_margin_y = SpeedLimitAlertRenderer.speed_limit_pre_active_icon_helper(self)
+
+    else:
+      self._turn_signal_timer = 0.0
+
+    self._last_icon_side = icon_side
+
+    # create text rect based on icon presence
+    text_x = self._rect.x + ALERT_MARGIN
+    text_width = self._rect.width - 2 * ALERT_MARGIN
+    if icon_side == 'left':
+      text_x = self._rect.x + self._txt_turn_signal_right.width
+      text_width = self._rect.width - ALERT_MARGIN - self._txt_turn_signal_right.width
+    elif icon_side == 'right':
+      text_x = self._rect.x + ALERT_MARGIN
+      text_width = self._rect.width - ALERT_MARGIN - self._txt_turn_signal_right.width
+
+    text_rect = rl.Rectangle(
+      text_x,
+      self._alert_y_filter.x,
+      text_width,
+      self._rect.height,
+    )
+    icon_layout = IconLayout(txt_icon, icon_side, icon_margin_x, icon_margin_y, icon_alpha) if txt_icon is not None and icon_side is not None else None
+    return AlertLayout(text_rect, icon_layout)
+
+  def _render(self, rect: rl.Rectangle) -> bool:
+    alert = get_alert(ui_state.sm) or self._get_tlssc_alert()
+
+    # Animate fade and slide in/out
+    self._alert_y_filter.update(self._rect.y - 50 if alert is None else self._rect.y)
+    self._alpha_filter.update(0 if alert is None else 1)
+
+    if gui_app.sunnypilot_ui():
+      ui_state.onroad_brightness_handle_alerts(ui_state, alert)
+
+    if alert is None:
+      # If still animating out, keep the previous alert
+      if self._alpha_filter.x > 0.01 and self._prev_alert is not None:
+        alert = self._prev_alert
+      else:
+        self._prev_alert = None
+        return False
+    else:
+      self._prev_alert = alert
+
+    self._draw_background(alert)
+
+    # update speed limit UI states
+    SpeedLimitAlertRenderer.update(self)
+
+    alert_layout = self._icon_helper(alert)
+    self._draw_text(alert, alert_layout)
+    self._draw_icons(alert_layout)
+
+    return True
+
+  def _draw_icons(self, alert_layout: AlertLayout) -> None:
+    if alert_layout.icon is None:
+      return
+
+    if time.monotonic() - self._turn_signal_timer > TURN_SIGNAL_BLINK_PERIOD:
+      self._turn_signal_timer = time.monotonic()
+      self._turn_signal_alpha_filter.x = 255 * 2
+    else:
+      self._turn_signal_alpha_filter.update(255 * 0.2)
+
+    if alert_layout.icon.side == 'left':
+      pos_x = int(self._rect.x + alert_layout.icon.margin_x)
+    else:
+      pos_x = int(self._rect.x + self._rect.width - alert_layout.icon.margin_x - alert_layout.icon.texture.width)
+
+    if alert_layout.icon.texture not in (self._txt_turn_signal_left, self._txt_turn_signal_right):
+      icon_alpha = alert_layout.icon.alpha
+    else:
+      icon_alpha = int(min(self._turn_signal_alpha_filter.x, 255))
+
+    rl.draw_texture_ex(alert_layout.icon.texture, rl.Vector2(pos_x, self._rect.y + alert_layout.icon.margin_y), 0.0, 1.0,
+                       rl.Color(255, 255, 255, int(icon_alpha * self._alpha_filter.x)))
+
+  def _draw_background(self, alert: Alert) -> None:
+    # draw top gradient for alert text at top
+    color = ALERT_COLORS.get(alert.status, ALERT_COLORS[AlertStatus.normal])
+    color = rl.Color(color.r, color.g, color.b, int(255 * 0.90 * self._alpha_filter.x))
+    translucent_color = rl.Color(color.r, color.g, color.b, int(0 * self._alpha_filter.x))
+
+    small_alert_height = round(self._rect.height * 0.583) # 140px at mici height
+    medium_alert_height = round(self._rect.height * 0.833) # 200px at mici height
+
+    # alert_type format is "EventName/eventType" (e.g., "preLaneChangeLeft/warning")
+    event_name = alert.alert_type.split('/')[0] if alert.alert_type else ''
+
+    if event_name == 'preLaneChangeLeft':
+      bg_height = small_alert_height
+    elif event_name == 'preLaneChangeRight':
+      bg_height = small_alert_height
+    elif event_name == 'laneChange':
+      bg_height = small_alert_height
+    elif event_name == 'laneChangeBlocked':
+      bg_height = medium_alert_height
+    else:
+      bg_height = int(self._rect.height)
+
+    solid_height = round(bg_height * 0.2)
+    rl.draw_rectangle(int(self._rect.x), int(self._rect.y), int(self._rect.width), solid_height, color)
+    rl.draw_rectangle_gradient_v(int(self._rect.x), int(self._rect.y + solid_height), int(self._rect.width),
+                                 int(bg_height - solid_height),
+                                 color, translucent_color)
+
+  def _draw_text(self, alert: Alert, alert_layout: AlertLayout) -> None:
+    icon_side = alert_layout.icon.side if alert_layout.icon is not None else None
+
+    # TODO: hack
+    alert_text1 = alert.text1.lower().replace('calibrating: ', 'calibrating:\n')
+    # TODO: there should be a common way to determine font size based on text length to maximize rect
+    if len(alert_text1) <= 12:
+      font_size = 92 - 10
+    elif len(alert_text1) <= 16:
+      font_size = 70
+    else:
+      font_size = 64 - 10
+
+    if icon_side is not None:
+      font_size -= 10
+
+    # keep one-line titles on one line next to the confidence ball
+    if '\n' not in alert_text1 and ' ' in alert_text1:
+      font = gui_app.font(FontWeight.DISPLAY)
+      while font_size > ALERT_TITLE_MIN_FONT and \
+            measure_text_cached(font, alert_text1, font_size, font_size * ALERT_TITLE_LETTER_SPACING).x > alert_layout.text_rect.width:
+        font_size -= 2
+
+    color = rl.Color(255, 255, 255, int(255 * 0.9 * self._alpha_filter.x))
+
+    text1_y_offset = 11 if font_size >= 70 else 4
+    text_rect1 = rl.Rectangle(
+      alert_layout.text_rect.x,
+      alert_layout.text_rect.y - text1_y_offset,
+      alert_layout.text_rect.width,
+      alert_layout.text_rect.height,
+    )
+    self._alert_text1_label.set_text(alert_text1)
+    self._alert_text1_label.set_text_color(color)
+    self._alert_text1_label.set_font_size(font_size)
+    self._alert_text1_label.set_alignment(TextAlignment.LEFT if icon_side != 'left' else TextAlignment.RIGHT)
+    self._alert_text1_label.render(text_rect1)
+
+    alert_text2 = alert.text2.lower()
+
+    # randomize chars and length for testing
+    if DEBUG:
+      if time.monotonic() - self._text_gen_time > 0.5:
+        self._alert_text2_gen = ''.join(random.choices(string.ascii_lowercase + ' ', k=random.randint(0, 40)))
+        self._text_gen_time = time.monotonic()
+      alert_text2 = self._alert_text2_gen or alert_text2
+
+    if alert_text2:
+      last_line_h = self._alert_text1_label.rect.y + self._alert_text1_label.get_content_height(int(alert_layout.text_rect.width))
+      last_line_h -= 4
+      if len(alert_text2) > 24:
+        small_font_size = 32
+      elif len(alert_text2) > 18:
+        small_font_size = 36
+      else:
+        small_font_size = 40
+      text_rect2 = rl.Rectangle(
+        alert_layout.text_rect.x,
+        last_line_h,
+        alert_layout.text_rect.width,
+        alert_layout.text_rect.height - last_line_h
+      )
+      color = rl.Color(255, 255, 255, int(255 * 0.65 * self._alpha_filter.x))
+
+      self._alert_text2_label.set_text(alert_text2)
+      self._alert_text2_label.set_text_color(color)
+      self._alert_text2_label.set_font_size(small_font_size)
+      self._alert_text2_label.set_alignment(TextAlignment.LEFT if icon_side != 'left' else TextAlignment.RIGHT)
+      self._alert_text2_label.render(text_rect2)

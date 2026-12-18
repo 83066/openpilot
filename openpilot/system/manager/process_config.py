@@ -31,6 +31,9 @@ def logging(started: bool, params: Params, CP: car.CarParams) -> bool:
   run = (not CP.notCar) or not params.get_bool("DisableLogging")
   return started and run
 
+def light_review_logging(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and CP.brand == "tesla" and not params.get_bool("DisableLogging")
+
 def p4_ch_logging(started: bool, params: Params, CP: car.CarParams) -> bool:
   # Only run when P4 integration is enabled AND an actual P4 peer has been detected.
   if not started or params.get_bool("DisableLogging"):
@@ -161,6 +164,7 @@ procs = [
   PythonProcess("lateral_maneuversd", "openpilot.tools.lateral_maneuvers.lateral_maneuversd", lat_maneuver),
   PythonProcess("radard", "openpilot.selfdrive.controls.radard", only_onroad),
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
+  PythonProcess("light_shadow", "openpilot.system.hardware.tesla_light_shadow", light_review_logging, enabled=COMMA_HARDWARE),
   PythonProcess("p4_ch_logger", "openpilot.system.hardware.p4_ch_logger", p4_ch_logging, enabled=COMMA_HARDWARE),
   PythonProcess("c4_ap_link", "openpilot.system.hardware.c4_ap_link", always_run, enabled=COMMA_HARDWARE),
   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),

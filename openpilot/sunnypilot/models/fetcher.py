@@ -11,6 +11,7 @@ from requests.exceptions import (SSLError, RequestException, HTTPError)
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.models.helpers import is_bundle_version_compatible
+from openpilot.sunnypilot.models.mirrors import candidate_manifest_urls, get_via_doh, is_html_hijack, mark_preferred
 from openpilot.cereal import custom
 
 
@@ -139,36 +140,67 @@ class ModelFetcher:
 
   def _fetch_and_cache_models(self, source: str) -> list[custom.ModelManagerSP.ModelBundle] | None:
     """Fetches fresh model data from remote and updates cache.
-    Returns None on transport errors. Raises on 404 and other fatal HTTP errors.
+    Returns None on transport errors. Raises on 404 and other fatal HTTP errors when all candidates fail.
     """
     model_url, _ = self.MODEL_SOURCES[source]
-    try:
-      response = requests.get(model_url, timeout=10)
+    candidates = candidate_manifest_urls(model_url)
+    last_http_error: HTTPError | None = None
+    for pos, (idx, candidate_url) in enumerate(candidates):
+      timeout = 5 if len(candidates) > 1 and pos == 0 else 10
+      try:
+        try:
+          response = requests.get(candidate_url, timeout=timeout)
+        except (ConnectionError, SSLError, RequestException):
+          if idx == 0:
+            raise
+          doh_resp = get_via_doh(candidate_url, timeout=timeout)
+          if doh_resp is None:
+            raise
+          response = doh_resp
 
-      # Explicitly handle 404 differently
-      if response.status_code == 404:
-        cloudlog.error(f"Models URL returned 404 Not Found: {model_url}")
-        raise HTTPError(f"404 Not Found: {model_url}", response=response)
+        # Explicitly handle 404 differently
+        if response.status_code == 404:
+          cloudlog.error(f"Models URL returned 404 Not Found: {candidate_url}")
+          raise HTTPError(f"404 Not Found: {candidate_url}", response=response)
 
-      # Raise for any other 4xx/5xx
-      response.raise_for_status()
+        # Raise for any other 4xx/5xx
+        response.raise_for_status()
 
-      json_data = response.json()
-      parsed = self.model_parser.parse_models(json_data)
-      if parsed:
-        self.model_caches[source].set(json_data)
-        cloudlog.debug(f"Successfully updated models cache for {source}")
-      return parsed
+        if is_html_hijack(response):
+          cloudlog.warning(f"HTML hijack response while fetching models ({candidate_url}), trying next candidate")
+          continue
 
-    except ConnectionError as e:
-      cloudlog.warning(f"DNS/connection error while fetching models: {e}")
-    except SSLError as e:
-      cloudlog.warning(f"SSL error while fetching models: {e}")
-    except RequestException as e:
-      cloudlog.warning(f"Request transport error while fetching models: {e}")
-    except Exception as e:
-      cloudlog.exception(f"Unexpected error fetching models: {e}")
+        json_data = response.json()
+        parsed = self.model_parser.parse_models(json_data)
+        if parsed:
+          self.model_caches[source].set(json_data)
+          if len(candidates) > 1:
+            mark_preferred("manifest", idx)
+          cloudlog.debug(f"Successfully updated models cache for {source} via {candidate_url}")
+          return parsed
+        if len(candidates) == 1:
+          return parsed
+        cloudlog.warning(f"Empty/invalid manifest from {candidate_url}, trying next candidate")
 
+      except HTTPError as e:
+        last_http_error = e
+        if pos == len(candidates) - 1:
+          raise
+        cloudlog.warning(f"Manifest HTTP error ({candidate_url}), trying next candidate")
+      except ValueError as e:
+        cloudlog.warning(f"Invalid JSON manifest ({candidate_url}, possible DNS hijack): {e}")
+      except ConnectionError as e:
+        cloudlog.warning(f"DNS/connection error while fetching models ({candidate_url}): {e}")
+      except SSLError as e:
+        cloudlog.warning(f"SSL error while fetching models ({candidate_url}): {e}")
+      except RequestException as e:
+        cloudlog.warning(f"Request transport error while fetching models ({candidate_url}): {e}")
+      except Exception as e:
+        cloudlog.exception(f"Unexpected error fetching models ({candidate_url}): {e}")
+        return None
+
+    if last_http_error is not None:
+      raise last_http_error
     return None
 
   @staticmethod

@@ -680,7 +680,7 @@ class GuiApplication(GuiApplicationExt):
       # Include all custom & mici Chinese UI strings in fallback font atlas
       _op_root = Path(__file__).resolve().parents[3]
       _ui_dir = _op_root / "selfdrive" / "ui"
-      _scan_paths = [p for p in _ui_dir.rglob("*.py") if "tests" not in p.parts]
+      _scan_paths = [p for p in _ui_dir.rglob("*.py") if "tests" not in p.parts and not p.name.startswith(".")]
       for _extra_rel in (
         "selfdrive/controls/lib/tesla_custom_config.py",
         "selfdrive/controls/lib/tesla_drive_assist.py",
@@ -690,8 +690,8 @@ class GuiApplication(GuiApplicationExt):
           _scan_paths.append(_extra_path)
       for _scan_path in _scan_paths:
         try:
-          chars.update(ch for ch in _scan_path.read_text(encoding="utf-8") if ord(ch) >= 128)
-        except OSError:
+          chars.update(ch for ch in _scan_path.read_text(encoding="utf-8", errors="ignore") if ord(ch) >= 128)
+        except (OSError, UnicodeDecodeError):
           pass
       codepoints = sorted(map(ord, chars))
       with as_file(FONT_DIR) as fspath:

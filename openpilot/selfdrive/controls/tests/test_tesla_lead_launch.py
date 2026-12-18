@@ -123,6 +123,7 @@ class TestLeadPullawayLaunch(unittest.TestCase):
       setattr(errors, key, False)
     sm.__getitem__.return_value.leadTwo.present = True
     self.assertFalse(launch_inputs_valid(sm, 1_050_000_000))
+    self.assertTrue(launch_inputs_valid(sm, 1_050_000_000, require_single_lead=False))
     sm.__getitem__.return_value.leadTwo.present = False
     sm.logMonoTime["radarState"] -= 110_000_000
     self.assertFalse(launch_inputs_valid(sm, 1_050_000_000))
@@ -150,6 +151,23 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     for _ in range(122):
       c.update(4.6, True, True, False, True, 7.9, 5.5, .9, .59, False, .96)
     self.assertFalse(self._relax(c)[0])
+
+  def test_queue_restart_rearms_from_zero(self):
+    for level, frames in ((0, 6), (1, 3), (2, 1)):
+      c = self._started(level)
+      self.assertTrue(self._relax(c, v_ego=0., v_lead=1.8, v_rel=1.8)[0])
+      # An MPC stop can arrive later than the observed lead halt.
+      def step(speed, blocked=False):
+        return c.update(0., True, True, False, True, 7.9, speed, speed, .59, False, .12,
+                        p4_blocked=blocked)
+      self.assertEqual(step(.02), (False, 0.))
+      self.assertIsNone(c._relax_a)
+      self.assertEqual(c._a_cmd, 0.)
+      for _ in range(8):
+        self.assertEqual(step(1.8, True), (False, 0.))
+      for _ in range(frames-1):
+        self.assertEqual(step(1.8), (False, 0.))
+      self.assertEqual(step(1.8), (True, c._profile["a_start"]))
 
   def test_three_levels_confirm_speed_and_ramp_ordering(self):
     # 迅捷(2): triggers on frame 1 (0.05s) even when lead just started creeping (0.8 m/s, d=3.8m)
@@ -268,7 +286,7 @@ class TestLeadPullawayLaunch(unittest.TestCase):
             patch.object(cfg_mod, "set_side_avoid_enabled"),
             patch.object(cfg_mod, "set_blinker_pause_lat_enabled"),
             patch.object(cfg_mod, "set_cem_enabled")):
-        self.assertEqual(cfg_mod.apply_preset(0, p)["lead_launch_level"], 1)  # 城区丝滑 -> 标准
+        self.assertEqual(cfg_mod.apply_preset(0, p)["lead_launch_level"], 2)  # 城区丝滑 -> 迅捷
         self.assertEqual(cfg_mod.apply_preset(1, p)["lead_launch_level"], 0)  # 高速巡航 -> 保守
         self.assertEqual(cfg_mod.apply_preset(2, p)["lead_launch_level"], 2)  # 拥堵防塞 -> 迅捷
         self.assertEqual(cfg_mod.set_level("lead_launch_level", 2, p)["lead_launch_level"], 2)
@@ -553,6 +571,41 @@ class TestRadarFrames(unittest.TestCase):
     d = dict(ok=True, boot=boot, seq=seq, front_frames=frame, front_ms=source, front_age_ms=10,
              front=probes, front_min_cm=min(probes))
     return self.r.ingest_payload(json.dumps(d).encode(), now=t, sender_ip="192.168.43.131")
+
+  def test_e4_split_echo_and_stationary_corner(self):
+    for i, probes in enumerate(([117,136,19,500,500,500], [119,136,19,500,500,500],
+                                [88,103,500,500,500,500], [88,103,500,500,500,500],
+                                [500,500,500,500,500,500])):
+      t = 10. + i*.1
+      self.assertTrue(self.packet(22, i, 30+i, t, 1000+i*100, probes))
+      self.assertEqual(self.r.center_aeb_accel(5.6, True, False, now=t)[0], i == 1)
+      self.assertEqual(self.r.shadow_center_confirmed, i == 1)
+      self.assertFalse(self.r.shadow_near_pair)
+      self.assertEqual(self.r.launch_clear(t), i == 4)
+
+  def test_queue_stop_distant_corner_shadow(self):
+    # e3, 628.495 through 628.995. The outer return predates the 51 cm jump.
+    samples = [(65061, [136,147,169,83,500,500]), (65064, [136,51,169,83,500,500]),
+               (65066, [136,51,500,83,500,500]), (65069, [136,51,500,125,500,500]),
+               (65071, [109,51,500,125,99,500]), (65074, [109,144,500,125,99,500])]
+    for reverse in (False, True):
+      self.r = P4RadarUdpClient(enabled=False)
+      for i, (frame, probes) in enumerate(samples):
+        t = 10. + i * .1
+        self.assertTrue(self.packet(22, i, frame, t, 1000 + i * 100, probes[::-1] if reverse else probes))
+        self.assertEqual(self.r.center_aeb_accel(1.1, True, False, now=t)[0], 2 <= i <= 4)
+        self.assertFalse(self.r.shadow_center_confirmed)
+        self.assertFalse(self.r.launch_clear(t))
+
+  def test_shadow_needs_two_fresh_confirmations(self):
+    for probes in ([100,51,500,500,500,500], [136,51,130,500,500,500], [55]*6):
+      self.r = P4RadarUdpClient(enabled=False)
+      for i, seq in enumerate((1, 3, 4)):
+        self.assertTrue(self.packet(22, seq, 10+i, 10. + i*.1, 1000 + i*100, probes))
+        self.assertEqual(self.r.shadow_center_confirmed, i == 2)
+        self.assertEqual(self.r.shadow_near_pair, i == 2 and probes[0] <= 100)
+      self.assertTrue(self.packet(23, 1, 1, 11., 100, probes))
+      self.assertFalse(self.r.shadow_center_confirmed)
 
   def test_reboot_recovers_immediately_and_rejects_previous_boot(self):
     clear, near = [500]*6, [45]*6

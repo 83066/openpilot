@@ -35,8 +35,27 @@ def brake_trace(radar, candidates, corner, center, hybrid, target, model_ns):
              "corner_min_cm": radar.front_corner_min_cm, "center_min_cm": radar.front_center_min_cm,
              "confirm": radar._center_close_frames, "selected": reason, "plan_a": float(target),
              "requests": {name: float(candidates[first+i][0]) for i, name in enumerate(names)}}
+    if center:
+      # The center candidate is appended last. Compare at arbitration only,
+      # not as a prediction of actuator response or closed-loop vehicle motion.
+      trace["shadow_center_confirmed"] = radar.shadow_center_confirmed
+      trace["shadow_near_pair"] = radar.shadow_near_pair
+      if reason == "center" and not (radar.shadow_center_confirmed and radar.shadow_near_pair) and len(candidates) > 1:
+        trace["shadow_min_a"] = float(min(c[0] for c in candidates[:-1]))
     mirror(json.dumps(trace, allow_nan=False, separators=(",", ":")).encode(), "0.0.0.0")
   except (TypeError, AttributeError, ValueError, IndexError, OverflowError):
+    pass
+
+
+def launch_trace(model_ns, radar, p4_ok, blocked, valid, signal, single, source, mpc_a, mpc_stop, model_a, launch, relax):
+  """Record simultaneous gates, without treating any one as the sole cause."""
+  try:
+    trace = dict(model_ns=int(model_ns), front_frames=radar.front_frame, p4_ok=bool(p4_ok),
+                 blocked=bool(blocked), sensors_ok=bool(valid), signal=bool(signal), single=bool(single),
+                 source=str(source), mpc_a=float(mpc_a), mpc_stop=bool(mpc_stop), model_a=float(model_a),
+                 launch=bool(launch), relax=bool(relax))
+    mirror(json.dumps({"launch": trace}, allow_nan=False, separators=(",", ":")).encode(), "0.0.0.0")
+  except (TypeError, AttributeError, ValueError, OverflowError):
     pass
 
 
@@ -71,6 +90,8 @@ class Tracker:
     # This local-only tag cannot pass the wlan1 sender filter.
     if addr == bytes(4) and isinstance(d, dict) and "requests" in d:
       return [{"event": "p4_brake", "at_ns": now, "brake": d}]
+    if addr == bytes(4) and isinstance(d, dict) and "launch" in d:
+      return [{"event": "p4_launch", "at_ns": now, "launch": d["launch"]}]
     if not isinstance(d, dict) or d.get("ok") is not True:
       raise ValueError("invalid radar payload")
     for k in ("seq", "ms", "front_frames", "rear_frames", "front_age_ms", "rear_age_ms"):

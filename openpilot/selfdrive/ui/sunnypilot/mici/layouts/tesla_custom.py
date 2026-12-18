@@ -71,7 +71,7 @@ class TeslaCustomLayoutMici(NavScroller):
       "按速切车距",
       initial_state=get_auto_personality_enabled(),
       toggle_callback=set_auto_personality_enabled,
-      description="市区低速（<55 km/h）自动紧凑防加塞，中速自动标准，高速（≥90 km/h）自动舒适拉开车距。\n修改后 1 秒内生效。",
+      description="市区低速（<55 km/h）自动紧凑防加塞，快速路保持标准防加塞，高速（≥105 km/h）自动舒适拉开车距。\n修改后 1 秒内生效。",
     )
     self._sla_toggle = BigMultiToggle(
       "视觉限速",

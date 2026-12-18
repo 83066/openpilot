@@ -226,6 +226,7 @@ class TestBlindLineModelGo(unittest.TestCase):
     released_at, launched = None, False
     for _ in range(40):
       t += 0.05
+      sm.stamp(t)
       accel, held = ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=blind(t))
       if not held and released_at is None:
         released_at = t
@@ -304,6 +305,126 @@ class TestD8RedAndGreen(unittest.TestCase):
     self.assertFalse(ctl.red_active)
 
 
+class TestAntiStallReleases(unittest.TestCase):
+  def test_standstill_latch_releases_when_target_completely_vanishes(self):
+    ctl, sm = make_controller()
+    sm["modelV2"] = SimpleNamespace(action=SimpleNamespace(shouldStop=False, desiredAcceleration=0.3))
+    t = hold_at_red(ctl, sm)
+    vanished = lambda ts: {"ts": round(int(ts / 0.25) * 0.25, 3), "sm": 0, "ctype": 0, "dist": 254.0, "light": sim.NONE, "vL": 0}
+    released = None
+    for _ in range(60):  # 3.0 s
+      t += 0.05
+      sm.stamp(t)
+      accel, stop = ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=vanished(t))
+      if not stop and accel == 2.0 and released is None:
+        released = t
+    self.assertIsNotNone(released)
+    self.assertFalse(ctl.red_latched)
+
+  def test_standstill_latch_releases_when_0x25d_jumps_to_distant_next_intersection(self):
+    ctl, sm = make_controller()
+    sm["modelV2"] = SimpleNamespace(action=SimpleNamespace(shouldStop=False, desiredAcceleration=0.3))
+    t = hold_at_red(ctl, sm)
+    next_inter = lambda ts: {"ts": round(int(ts / 0.25) * 0.25, 3), "sm": 2, "ctype": 2, "dist": 85.0, "light": sim.NONE, "vL": 0}
+    released = None
+    for _ in range(60):  # 3.0 s
+      t += 0.05
+      sm.stamp(t)
+      accel, stop = ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=next_inter(t))
+      if not stop and accel == 2.0 and released is None:
+        released = t
+    self.assertIsNotNone(released)
+    self.assertFalse(ctl.red_latched)
+
+  def test_standstill_latch_stays_held_when_target_vanishes_but_model_stops(self):
+    ctl, sm = make_controller()
+    sm["modelV2"] = SimpleNamespace(action=SimpleNamespace(shouldStop=True, desiredAcceleration=-0.2))
+    t = hold_at_red(ctl, sm)
+    vanished = lambda ts: {"ts": round(int(ts / 0.25) * 0.25, 3), "sm": 0, "ctype": 0, "dist": 254.0, "light": sim.NONE, "vL": 0}
+    for _ in range(60):
+      t += 0.05
+      sm.stamp(t)
+      _, stop = ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=vanished(t))
+      self.assertTrue(stop)
+    self.assertTrue(ctl.red_latched)
+
+  def test_unconfirmed_distant_target_cannot_clear_hold(self):
+    for case in ("26m", "45m", "rolling", "red", "yellow", "off", "stale", "missing", "fault",
+                 "second", "unhealthy", "hesitation", "jitter", "cached", "stopped_lead"):
+      with self.subTest(case=case):
+        ctl, sm = make_controller()
+        t = hold_at_red(ctl, sm)
+        sm.stamp(t)
+        if case != "missing":
+          sm["modelV2"] = SimpleNamespace(action=SimpleNamespace(shouldStop=False, desiredAcceleration=.05 if case == "hesitation" else .3))
+        sm["radarState"].radarErrors.canError = case == "fault"
+        sm["radarState"].leadTwo.present = case == "second"
+        sm["radarState"].leadOne = SimpleNamespace(present=case == "stopped_lead", dRel=4., vLead=0.)
+        sm.healthy = case != "unhealthy"
+        for i in range(80):
+          t += .05
+          if case != "stale":
+            sm.stamp(t)
+          dist = {"26m": 26., "45m": 45., "jitter": 85.+20*((i//5)%2)}.get(case, 85.)
+          light = {"red": 1, "yellow": 3, "off": 4}.get(case, 0)
+          frame_ts = 100.5 + (i//20 if case == "cached" else i//5*.25)
+          data = dict(ts=frame_ts, sm=2, ctype=3, dist=dist, light=light, vL=0)
+          if case == "cached" and i >= 39:
+            break
+          ctl.update(sm, 1.3 if case == "rolling" else 0., -1.5, False, now=t, tlssc_data=data)
+          self.assertTrue(ctl.red_latched)
+          self.assertFalse(ctl.launch_active)
+
+  def test_e1_line_still_present_until_pedal(self):
+    ctl, sm = make_controller()
+    t = hold_at_red(ctl, sm)
+    sm["modelV2"] = SimpleNamespace(action=SimpleNamespace(shouldStop=True, desiredAcceleration=.051))
+    for tick in range(1000):
+      t += .05
+      sm.stamp(t)
+      _, stop = ctl.update(sm, 0., -1.5, False, now=t, tlssc_data=blind(t, 3.))
+      self.assertTrue(stop)
+    sm["carState"].gasPressed = True
+    self.assertFalse(ctl.update(sm, 0., -1.5, False, now=t+.05, tlssc_data=blind(t, 3.))[1])
+    self.assertFalse(ctl.launch_active)
+
+  def test_intermediate_target_does_not_count_as_lost_while_moving(self):
+    ctl, sm = make_controller()
+    t = hold_at_red(ctl, sm)
+    for tick in range(20):
+      t += .05
+      ctl.update(sm, 3.5, -1.5, False, now=t, tlssc_data=blind(t, 30.))
+    self.assertTrue(ctl.red_latched)
+
+  def test_queue_creep_behind_moving_lead_in_mid_range(self):
+    ctl, sm = make_controller()
+    t = 100.0
+    # Arm red and stop 9 m from stop line behind a stopped lead
+    sm["radarState"].leadOne = SimpleNamespace(present=True, dRel=4.0, vLead=0.0)
+    for _ in range(15):
+      t += 0.05
+      ctl.update(sm, 0.0, -0.5, False, now=t, tlssc_data=frame(t, sim.RED, 9.0))
+    self.assertTrue(ctl.red_latched)
+    # Lead pulls away while red is still shown at 9 m -> TLSSC must not drag at -0.35 m/s^2
+    sm["radarState"].leadOne = SimpleNamespace(present=True, dRel=5.0, vLead=1.2)
+    t += 0.05
+    accel, stop = ctl.update(sm, 0.0, -0.35, False, now=t, tlssc_data=frame(t, sim.RED, 9.0))
+    self.assertEqual((accel, stop), (2.0, False))
+    self.assertTrue(ctl.red_active)  # stays armed for the stop line ahead
+
+  def test_green_launch_overcomes_mild_e2e_hesitation_but_aborts_on_emergency_brake(self):
+    ctl, sm = make_controller()
+    t = hold_at_red(ctl, sm)
+    for _ in range(10):
+      t += 0.05
+      ctl.update(sm, 0.0, -1.5, False, now=t, tlssc_data=frame(t, sim.GREEN, 3.0))
+    ok, a_cmd = ctl.launch_assist(0.0, -0.2, allowed=True)
+    self.assertTrue(ok)
+    self.assertGreaterEqual(a_cmd, 0.5)
+    ok_abort, _ = ctl.launch_assist(0.0, -0.7, allowed=True)
+    self.assertFalse(ok_abort)
+
+
 class TestP4LeadRelay(unittest.TestCase):
   def test_round_trip_staleness_and_no_target(self):
     with tempfile.TemporaryDirectory() as d:
@@ -322,6 +443,16 @@ class TestP4LeadRelay(unittest.TestCase):
       self.assertIsNone(r.get(t + 3))
 
 
+class FreshInputs(dict):
+  healthy = True
+
+  def all_checks(self, keys):
+    return self.healthy
+
+  def stamp(self, t):
+    self.logMonoTime = dict.fromkeys(("carState", "modelV2", "radarState"), int((t-.01)*1e9))
+
+
 def make_controller():
   ctl = TeslaTlsscController(dt=0.05)
   ctl._refresh_enabled = lambda: True
@@ -330,6 +461,10 @@ def make_controller():
   sm = {"carState": SimpleNamespace(gasPressed=False, brakePressed=False, aEgo=0.0),
         "selfdriveState": SimpleNamespace(enabled=True), "controlsState": SimpleNamespace(forceDecel=False),
         "radarState": SimpleNamespace(leadOne=SimpleNamespace(present=False, dRel=0.0, vLead=0.0))}
+  sm = FreshInputs(sm)
+  sm["carState"].canValid = True
+  sm["radarState"].leadTwo = SimpleNamespace(present=False)
+  sm["radarState"].radarErrors = SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False)
   return ctl, sm
 
 

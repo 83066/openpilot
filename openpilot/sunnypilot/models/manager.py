@@ -23,6 +23,7 @@ from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.sunnypilot.models.default_bootstrap import carry_over_picks, maybe_apply_default_model
 from openpilot.sunnypilot.models.fetcher import ModelFetcher
 from openpilot.sunnypilot.models.fetcher_zp import ModelFetcherZP
+from openpilot.sunnypilot.models.mirrors import candidate_download_urls, get_via_doh, is_html_hijack, mark_preferred
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, _bundle_is_valid_locally, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
 from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF
@@ -84,23 +85,69 @@ def _content_range_total(response: requests.Response) -> int | None:
   return int(match.group(1)) if match else None
 
 
-def _probe_size(url: str) -> tuple[int, bool]:
-  with requests.get(url, headers={**NO_COMPRESSION, "Range": "bytes=0-0"}, stream=True, timeout=DOWNLOAD_TIMEOUT) as response:
+def _probe_size(url: str, timeout: tuple[float, float] | float = DOWNLOAD_TIMEOUT, *, use_doh: bool = False) -> tuple[int, bool]:
+  headers = {**NO_COMPRESSION, "Range": "bytes=0-0"}
+  if use_doh:
+    resp = get_via_doh(url, headers=headers, stream=True, timeout=timeout)
+    if resp is None:
+      raise requests.exceptions.ConnectionError(f"DoH resolution failed for {url}")
+  else:
+    resp = requests.get(url, headers=headers, stream=True, timeout=timeout)
+  with resp as response:
     response.raise_for_status()
+    if is_html_hijack(response):
+      raise requests.exceptions.ContentDecodingError(f"HTML hijack response from {url}")
     total = _content_range_total(response)
     if total is not None:
       return total, True
     return int(response.headers.get("Content-Length", 0)), False
 
 
+def _probe_size_with_fallback(url: str) -> tuple[str, int, bool, bool]:
+  candidates = candidate_download_urls(url)
+  last_err: Exception | None = None
+  for pos, (idx, candidate_url) in enumerate(candidates):
+    timeout: tuple[float, float] | float = (5, 10) if len(candidates) > 1 and pos == 0 else DOWNLOAD_TIMEOUT
+    try:
+      total, ranged = _probe_size(candidate_url, timeout=timeout, use_doh=False)
+      if len(candidates) > 1:
+        mark_preferred("hf", idx)
+      if candidate_url != url:
+        cloudlog.info(f"Model download resolved via mirror: {candidate_url}")
+      return candidate_url, total, ranged, False
+    except requests.RequestException as e:
+      last_err = e
+      # If system UDP-53 DNS is polluted for a mirror host, retry via AliDNS/DNSPod DoH before giving up
+      if idx != 0:
+        try:
+          total, ranged = _probe_size(candidate_url, timeout=timeout, use_doh=True)
+          mark_preferred("hf", idx)
+          cloudlog.info(f"Model download resolved via mirror+DoH: {candidate_url}")
+          return candidate_url, total, ranged, True
+        except requests.RequestException as doh_err:
+          last_err = doh_err
+      if len(candidates) > 1 and pos < len(candidates) - 1:
+        cloudlog.warning(f"Model probe failed for {candidate_url} ({type(e).__name__}), trying next mirror")
+        continue
+      raise
+  assert last_err is not None
+  raise last_err
+
+
 def _fetch_piece(url: str, path: str, index: int, start: int, end: int | None, progress: _Progress,
-                 cancel: threading.Event, block_size: int) -> None:
+                 cancel: threading.Event, block_size: int, *, use_doh: bool = False) -> None:
   headers = {**NO_COMPRESSION, "Range": f"bytes={start}-{end - 1}"} if end is not None else NO_COMPRESSION
   label = f"{os.path.basename(path)} piece {index}"
   for attempt in range(PIECE_ATTEMPTS):
     written = 0
     try:
-      with requests.get(url, headers=headers, stream=True, timeout=DOWNLOAD_TIMEOUT) as response:
+      if use_doh:
+        resp = get_via_doh(url, headers=headers, stream=True, timeout=DOWNLOAD_TIMEOUT)
+        if resp is None:
+          raise requests.exceptions.ConnectionError(f"DoH resolution failed for {url}")
+      else:
+        resp = requests.get(url, headers=headers, stream=True, timeout=DOWNLOAD_TIMEOUT)
+      with resp as response:
         response.raise_for_status()
         if end is not None and response.status_code != 206:
           raise ValueError(f"server ignored byte range for {label}")
@@ -234,7 +281,7 @@ class ModelManagerSP:
     self._download_start_times[artifact.fileName] = time.monotonic()
     loop = asyncio.get_running_loop()
 
-    total, ranged = await loop.run_in_executor(None, _probe_size, url)
+    resolved_url, total, ranged, use_doh = await loop.run_in_executor(None, _probe_size_with_fallback, url)
     pieces: list[tuple[int, int | None]] = list(_piece_ranges(total, PIECE_SIZE)) if ranged else [(0, None)]
     await loop.run_in_executor(None, _prepare_target, path, total)
     progress = _Progress()
@@ -242,7 +289,7 @@ class ModelManagerSP:
     started = progress.snapshot(), time.monotonic()  # before any worker can land bytes
 
     with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_PIECES) as pool:
-      tasks = [loop.run_in_executor(pool, _fetch_piece, url, path, i, start, end, progress, cancel, self._block_size)
+      tasks = [loop.run_in_executor(pool, lambda i=i, s=start, e=end: _fetch_piece(resolved_url, path, i, s, e, progress, cancel, self._block_size, use_doh=use_doh))
                for i, (start, end) in enumerate(pieces)]
       try:
         await self._report_until_done(tasks, artifact, progress, total, started)

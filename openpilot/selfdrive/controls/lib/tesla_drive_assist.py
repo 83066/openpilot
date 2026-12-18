@@ -35,11 +35,11 @@ from openpilot.selfdrive.controls.lib.tesla_custom_config import (
 LongitudinalPersonality = log.LongitudinalPersonality
 
 # 1. Auto Personality speed thresholds (kph, with hysteresis to prevent chatter)
-# Matched to 00000094 manual headway (1.5-2.3s city -> standard; >=80 kph -> relaxed; aggressive only when follow_level==2)
+# Matched to manual headway (expressway 60..100 kph P50 1.35s -> standard; true highway >=105 kph -> relaxed)
 PERS_CITY_EXIT_KPH = 58.0
 PERS_CITY_ENTER_KPH = 52.0
-PERS_HWY_ENTER_KPH = 80.0
-PERS_HWY_EXIT_KPH = 72.0
+PERS_HWY_ENTER_KPH = 105.0
+PERS_HWY_EXIT_KPH = 97.0
 
 # 2. Tesla Visual Speed Limit Assist (SLA)
 SLA_MIN_VALID_KPH = 30.0
@@ -747,8 +747,8 @@ P4_CENTER_AEB_CM = 80             # front middle 4 probes (1..4) <= 80 cm -> sud
 P4_CENTER_AEB_MAX_V = 25.0 / 3.6  # < 25 km/h urban low-speed ultrasonic guard
 P4_CENTER_AEB_ACCEL = -2.8        # firm emergency stop (m/s^2)
 P4_CENTER_AEB_CONFIRM = 2         # 2 consecutive fresh frames (~0.20 s) to reject wind/curb spikes
-# A close reading only counts when an adjacent probe also sees something: ultrasonic fields overlap, so a real
-# obstacle within 80 cm echoes on a neighbour too. One probe alone (2026-12-14, rain: probe 3 = 61 cm with both
+# Neighbour agreement is a heuristic, not proof of a common obstacle.
+# One probe alone (2026-12-14, rain: probe 3 = 61 cm with both
 # neighbours at 500 cm, 23 km/h) braked -2.8 with nothing ahead.
 P4_NEIGHBOR_CONFIRM_CM = 150
 
@@ -819,6 +819,10 @@ class P4RadarUdpClient:
     self.front_frame = self._front_ms = self._front_seq = None
     self.front_ts = self.front_rx_ts = 0.
     self._center_close_frames = self._center_mask = 0
+    self._shadow_center_mask = 0
+    self.shadow_center_confirmed = False
+    self._near_pair_mask = 0
+    self.shadow_near_pair = False
     self._clear_probes = False
     self.front_blocked = self.corner_close = False
 
@@ -975,6 +979,25 @@ class P4RadarUdpClient:
       self.corner_close = fresh_on_p4 and (_p4_probe_confirmed(probes, 0, P4_CORNER_GUARD_CM) or
                                            _p4_probe_confirmed(probes, 5, P4_CORNER_GUARD_CM))
       mask = sum(1 << i for i in range(1, 5) if _p4_probe_confirmed(probes, i, P4_CENTER_AEB_CM))
+      # Shadow only. A distant corner may be seeing a different object from
+      # the inner probe. Test the existing launch exclusion radius for corners
+      # without changing inner neighbours, launch blocking or live braking.
+      shadow_mask = mask if frame is not None and fresh_on_p4 else 0
+      for i, corner, inner in ((1, 0, 2), (4, 5, 3)):
+        if probes[corner] > P4_RADAR_BLOCK_CM and not 1 <= probes[inner] <= P4_NEIGHBOR_CONFIRM_CM:
+          shadow_mask &= ~(1 << i)
+      self.shadow_center_confirmed = continuous and bool(shadow_mask & self._shadow_center_mask)
+      self._shadow_center_mask = shadow_mask
+      # Separate shadow for e4's 19/136 cm split. A narrow real obstacle can
+      # also produce this pattern, so never use this vote to suppress braking.
+      near_pair = 0
+      for i in range(1, 5):
+        if mask & (1 << i):
+          for j in (i-1, i+1):
+            if 1 <= probes[j] <= P4_RADAR_BLOCK_CM:
+              near_pair |= 1 << min(i, j)
+      self.shadow_near_pair = continuous and bool(near_pair & self._near_pair_mask)
+      self._near_pair_mask = near_pair if frame is not None and fresh_on_p4 else 0
       if not continuous or not (mask & self._center_mask):
         self._center_close_frames = 0
       self._center_mask = mask if frame is not None and fresh_on_p4 else 0
@@ -1025,8 +1048,6 @@ class P4RadarUdpClient:
         pass
 
   def _is_active(self, ts: float) -> bool:
-    if not self._enabled:
-      return False
     if self._last_cfg_ts == 0.0 or (ts - self._last_cfg_ts) >= 1.0:
       self._last_cfg_ts = ts
       self._runtime_enabled = get_p4_enabled()
@@ -1142,10 +1163,11 @@ class P4RadarUdpClient:
     return want
 
 
-def launch_inputs_valid(sm, now_ns: int) -> bool:
+def launch_inputs_valid(sm, now_ns: int, *, require_single_lead: bool = True) -> bool:
   services = ['radarState', 'modelV2', 'carState', 'controlsState', 'selfdriveState', 'carControl']
   errors = sm['radarState'].radarErrors
-  return (sm.all_checks(services) and sm['carState'].canValid and not sm['radarState'].leadTwo.present
+  return (sm.all_checks(services) and sm['carState'].canValid
+          and (not require_single_lead or not sm['radarState'].leadTwo.present)
           and not (errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary)
           and all(0 < sm.logMonoTime[k] <= now_ns <= sm.logMonoTime[k] + 150_000_000 for k in services))
 
@@ -1226,9 +1248,10 @@ class LeadPullawayLaunchController:
         self._confirm_s = 0.0
       return False, 0.0
 
-    # Active ramp: exit smoothly if lead stops opening gap or max window expires
+    # When both cars halt, relative speed is near zero, so the closing-speed
+    # check alone can carry an old acceleration ramp into the next departure.
     self._elapsed_s += dt
-    if self._elapsed_s >= LEAD_LAUNCH_MAX_DURATION_S or v_rel < -0.15 or d_rel < p["d_rel_min"] - 0.5:
+    if v_lead < 0.3 or self._elapsed_s >= LEAD_LAUNCH_MAX_DURATION_S or v_rel < -0.15 or d_rel < p["d_rel_min"] - 0.5:
       self.reset()
       return False, 0.0
 

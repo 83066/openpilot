@@ -65,7 +65,7 @@ DEFAULT_CONFIG = {
   "preset_mode": 0,   # 0=城区丝滑 (default tailored to 00000094), 1=高速巡航, 2=拥堵防塞, 3=自定义
   "control_mode": 0,  # 0=全控(默认), 1=混控(100%原厂物理单踏板 + MADS横向OP)
   "launch_level": 2,  # 积极 (0.65->1.85 m/s^2)
-  "lead_launch_level": 1,  # 堵车跟车起步: 0=保守, 1=标准, 2=迅捷(防加塞)
+  "lead_launch_level": 2,  # 堵车跟车起步: 0=保守, 1=标准, 2=迅捷(匹配手动起步 P50 +0.76 / P90 +1.81 m/s^2)
   "brake_level": 0,   # 柔和 (-1.75 m/s^2, 155m)
   "follow_level": 1,  # 标准 (9~20 km/h)
   "coast_level": 1,   # 标准 (-0.20 m/s^2)
@@ -86,8 +86,8 @@ CONFIG_VALID_RANGES = {
 }
 
 PRESET_DEFINITIONS = {
-  0: {  # 城区丝滑 (100% matched to 00000094 manual driving)
-    "levels": {"launch_level": 2, "lead_launch_level": 1, "brake_level": 0, "follow_level": 1, "coast_level": 1, "coop_mode": 3},
+  0: {  # 城区丝滑 (matched to manual driving logs: P50 launch +0.76 / P90 +1.81, brake P95 -1.77)
+    "levels": {"launch_level": 2, "lead_launch_level": 2, "brake_level": 0, "follow_level": 1, "coast_level": 1, "coop_mode": 3},
     "flags": {"auto_pers": True, "cutin": True, "lc_abort": True, "auto_lcs": True, "side_avoid": True, "blinker_pause": True, "cem": True},
   },
   1: {  # 高速巡航
@@ -617,7 +617,7 @@ def get_p4_preheat_info() -> dict:
       "ambient_temp_c": None,
       "heat_kw": 0.0,
       "preheat_reason": "P4_OFFLINE",
-      "temp_summary": "未检测到 P4（已停用）",
+      "temp_summary": "P4 未上线",
       "link_summary": "未识别到 P4，相关功能默认停止",
     }
 

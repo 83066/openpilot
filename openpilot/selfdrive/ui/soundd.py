@@ -100,6 +100,10 @@ class Soundd(QuietMode):
 
     self.selfdrive_timeout_alert = False
     self.pending_stop = False
+    self._mads_enabled: bool | None = None
+    self._mads_chime_active = False
+    self._last_sd_engage_ts = -10.0
+    self._last_sd_disengage_ts = -10.0
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
 
@@ -122,7 +126,9 @@ class Soundd(QuietMode):
 
     ret = np.zeros(frames, dtype=np.float32)
 
-    if self.should_play_sound(self.current_alert):
+    if self.should_play_sound(self.current_alert) or (
+      self._mads_chime_active and self.current_alert in (AudibleAlert.engage, AudibleAlert.disengage)
+    ):
       num_loops = sound_list[self.current_alert][1]
       sound_data = self.loaded_sounds[self.current_sound]
       written_frames = 0
@@ -150,7 +156,7 @@ class Soundd(QuietMode):
       cloudlog.warning(f"soundd stream over/underflow: {status}")
     data_out[:frames, 0] = self.get_sound_data(frames)
 
-  def update_alert(self, new_alert):
+  def update_alert(self, new_alert, *, mads_chime=False):
     current_alert_played_once = self.current_alert == AudibleAlert.none or self.current_sound_frame >= len(self.loaded_sounds[self.current_sound])
     # let looping sounds finish the current loop instead of cutting off mid tone
     if new_alert == AudibleAlert.none and self.current_alert != AudibleAlert.none and sound_list[self.current_alert][1] is None:
@@ -168,17 +174,43 @@ class Soundd(QuietMode):
       self.current_alert = new_alert
       self.current_sound = new_alert
       self.current_sound_frame = 0
+      self._mads_chime_active = mads_chime
 
   def get_audible_alert(self, sm):
+    now = time.monotonic()
+    sd_alert = AudibleAlert.none
     if sm.updated['selfdriveState']:
-      new_alert = sm['selfdriveState'].alertSound.raw
-      self.update_alert(new_alert)
+      sd_alert = sm['selfdriveState'].alertSound.raw
+      # A muted native chime must not claim the MADS edge, including when
+      # selfdriveState and selfdriveStateSP arrive one poll apart. Never queue
+      # muted one-shots: their frame counter can't advance in the callback.
+      if not self.should_play_sound(sd_alert):
+        sd_alert = AudibleAlert.none
+      if sd_alert == AudibleAlert.engage:
+        self._last_sd_engage_ts = now
+      elif sd_alert == AudibleAlert.disengage:
+        self._last_sd_disengage_ts = now
+      self.update_alert(sd_alert)
     elif check_selfdrive_timeout_alert(sm):
       self.update_alert(AudibleAlert.warningImmediateSystem)
       self.selfdrive_timeout_alert = True
     elif self.selfdrive_timeout_alert:
       self.update_alert(AudibleAlert.none)
       self.selfdrive_timeout_alert = False
+
+    if sm.updated['selfdriveStateSP']:
+      mads_en = bool(sm['selfdriveStateSP'].mads.enabled)
+      prev_en = self._mads_enabled
+      self._mads_enabled = mads_en
+      if prev_en is not None and mads_en != prev_en:
+        # 4-finger MADS / 混控 toggle has no native Tesla chime; play on c4 even if QuietMode is enabled,
+        # without overriding active warnings or double-playing when selfdriveState already chimed.
+        no_active_warning = self.current_alert in (AudibleAlert.none, AudibleAlert.engage, AudibleAlert.disengage)
+        if no_active_warning and sd_alert == AudibleAlert.none:
+          if mads_en and (now - self._last_sd_engage_ts) >= 0.6:
+            self.update_alert(AudibleAlert.engage, mads_chime=True)
+          elif not mads_en and (now - self._last_sd_disengage_ts) >= 0.6:
+            self.update_alert(AudibleAlert.disengage, mads_chime=True)
 
   def calculate_volume(self, weighted_db):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME

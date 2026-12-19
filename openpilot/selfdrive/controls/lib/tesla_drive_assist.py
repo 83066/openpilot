@@ -739,11 +739,11 @@ LEAD_RELAX_REACTION_S = 0.5
 LEAD_RELAX_MARGIN_M = 2.0
 P4_RADAR_UDP_PORT = 19200
 P4_RADAR_STALE_S = 0.50           # ignore P4 UDP data older than 500 ms (graceful fallback if P4 offline)
-P4_RADAR_BLOCK_CM = 100           # < 1.0 m physical front bumper obstacle blocks launch assist
-P4_CORNER_GUARD_CM = 60           # < 60 cm front-left/right corner probe (0 or 5) triggers gentle creep ease-off
-P4_CORNER_GUARD_MAX_V = 12.0 / 3.6  # only active during low-speed city creep (< 12 km/h)
+P4_RADAR_BLOCK_CM = 50            # <= 50 cm extreme-close physical front bumper obstacle blocks launch
+P4_CORNER_GUARD_CM = 40           # <= 40 cm front-left/right corner probe (0 or 5) triggers gentle creep ease-off
+P4_CORNER_GUARD_MAX_V = 8.0 / 3.6  # only active during very low-speed creep (< 8 km/h)
 P4_CORNER_GUARD_ACCEL = -1.0      # gentle ease-off (m/s^2) to prevent fender scrape on tight cut-in
-P4_CENTER_AEB_CM = 80             # front middle 4 probes (1..4) <= 80 cm -> sudden e-bike/pedestrian blindspot stop
+P4_CENTER_AEB_CM = 50             # front middle 4 probes (1..4) <= 50 cm -> extreme-close blindspot emergency stop
 P4_CENTER_AEB_MAX_V = 25.0 / 3.6  # < 25 km/h urban low-speed ultrasonic guard
 P4_CENTER_AEB_ACCEL = -2.8        # firm emergency stop (m/s^2)
 P4_CENTER_AEB_CONFIRM = 2         # 2 consecutive fresh frames (~0.20 s) to reject wind/curb spikes
@@ -982,7 +982,7 @@ class P4RadarUdpClient:
       self.front_corner_min_cm = min((v for v in (probes[0], probes[5]) if v > 0), default=-1)
       self.front_center_min_cm = min((v for v in probes[1:5] if v > 0), default=-1)
       self.front_blocked = fresh_on_p4 and (
-        bool(d.get("front_block_100cm", False)) or (1 <= f_min <= P4_RADAR_BLOCK_CM)
+        (1 <= f_min <= P4_RADAR_BLOCK_CM) if f_min > 0 else bool(d.get("front_block_100cm", False))
       )
       # Corner nudge/guard and centre AEB act only on readings confirmed by an adjacent probe
       self.front_left_corner_confirmed = fresh_on_p4 and 1 <= probes[1] <= P4_NEIGHBOR_CONFIRM_CM

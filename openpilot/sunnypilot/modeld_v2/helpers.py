@@ -100,9 +100,25 @@ def write_bundle(path: str, parts: dict, extras: dict | None = None):
     file.writelines(blob.chunks)
 
 
+def prefetch_model_file(path: str | None) -> None:
+  if not path or not hasattr(os, "posix_fadvise"):
+    return
+  try:
+    with open(path, "rb") as file:
+      fd = file.fileno()
+      os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
+      os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+  except OSError:
+    pass
+
+
 def read_parts(path: str) -> tuple[dict, dict]:
   with open(path, "rb") as file:
-    data = memoryview(mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_COPY))
+    mm = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_COPY)
+    if hasattr(mm, "madvise"):
+      with contextlib.suppress(OSError):
+        mm.madvise(mmap.MADV_SEQUENTIAL)
+    data = memoryview(mm)
   if bytes(data[:len(MAGIC)]) != MAGIC:
     raise ValueError(f"{path} is not a plain tinygrad model, recompile it with compile_modeld.py")
   start = len(MAGIC) + 8 + struct.unpack_from("<Q", data, len(MAGIC))[0]
@@ -134,8 +150,9 @@ def tinygrad_identity() -> str:
   root, digest = os.path.dirname(tinygrad.__file__), hashlib.sha256()
   for directory, _, files in sorted(os.walk(root)):
     for name in sorted(file for file in files if file.endswith(".py")):
-      with open(path := os.path.join(directory, name), "rb") as file:
-        digest.update(f"{os.path.relpath(path, root)}:".encode() + file.read())
+      path = os.path.join(directory, name)
+      st = os.stat(path)
+      digest.update(f"{os.path.relpath(path, root)}:{st.st_size}:{st.st_mtime_ns};".encode())
   return digest.hexdigest()
 
 

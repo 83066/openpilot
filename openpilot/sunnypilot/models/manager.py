@@ -31,9 +31,9 @@ from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
 DOWNLOAD_TIMEOUT = (30, 30)
-# HuggingFace throttles each connection to ~1-2 MB/s but not the connection count; 12 saturates the device link
-MAX_CONCURRENT_PIECES = 12
-PIECE_SIZE = 8 * 1024 * 1024
+# 6 concurrent 4 MB pieces balance mobile/portable-WiFi stability and link saturation with lower retry waste
+MAX_CONCURRENT_PIECES = 6
+PIECE_SIZE = 4 * 1024 * 1024
 PIECE_ATTEMPTS = 3
 PIECE_BACKOFF = 1.0  # seconds, growing linearly: waits 1 s then 2 s between a piece's three attempts
 TRANSIENT_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})

@@ -39,6 +39,45 @@ TURN_SIGNAL_BLINK_PERIOD = 1 / (80 / 60)  # Mazda heartbeat turn signal BPM
 DEBUG = False
 
 
+ALERT_TEXT_ZH = {
+  "Changing Lanes": "正在变道",
+  "Turning Left": "正在左转",
+  "Turning Right": "正在右转",
+  "Steer Left": "轻推左转",
+  "Steer Right": "轻推右转",
+  "Confirm Lane Change": "确认变道",
+  "Car in Blindspot": "盲区有车",
+  "Big Model Ready": "大模型已就绪",
+  "Big Model Active": "大模型运行中",
+  "Big Model Failed": "大模型加载失败",
+  "Re-engage to switch": "重新开启以切换",
+  "Automatic Lane Centering is OFF": "自动车道居中已关闭",
+  "Manual Steering Required": "请手动控制方向",
+  "Touch Steering Wheel": "请轻触方向盘",
+  "Touch Steering Wheel: No Face Detected": "请轻触方向盘：未检测到人脸",
+  "Driver Unresponsive": "驾驶员未响应",
+  "Pay Attention": "请注意前方路况",
+  "Gear not D": "未挂入 D 挡",
+  "openpilot Unavailable": "openpilot 暂不可用",
+  "TAKE CONTROL IMMEDIATELY": "请立即接管车辆",
+  "TAKE CONTROL": "请接管车辆",
+  "Resume Driving Manually": "请手动恢复驾驶",
+  "Brake Hold Active": "驻车保持已激活",
+  "Speed Too Low": "车速过低",
+  "Vehicle Parameter Identification Failed": "车辆参数识别失败",
+}
+
+
+def _localize_alert(alert: Alert | None) -> Alert | None:
+  if alert is None:
+    return None
+  t1 = ALERT_TEXT_ZH.get(alert.alert_text_1, alert.alert_text_1)
+  t2 = ALERT_TEXT_ZH.get(alert.alert_text_2, alert.alert_text_2)
+  if t1 == alert.alert_text_1 and t2 == alert.alert_text_2:
+    return alert
+  return Alert(t1, t2, alert.alert_type, alert.alert_size, alert.alert_status)
+
+
 class IconSide(StrEnum):
   left = 'left'
   right = 'right'
@@ -198,7 +237,7 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
       return None
 
   def will_render(self) -> tuple[Alert | None, bool]:
-    alert = get_alert(ui_state.sm) or self._get_tlssc_alert() or self._get_p4_parking_alert()
+    alert = _localize_alert(get_alert(ui_state.sm)) or self._get_tlssc_alert() or self._get_p4_parking_alert()
     return alert or self._prev_alert, alert is None
 
   def _icon_helper(self, alert: Alert) -> AlertLayout:

@@ -50,7 +50,7 @@ from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.model_settings import ModelSettings
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
-from openpilot.sunnypilot.modeld_v2.helpers import load_model
+from openpilot.sunnypilot.modeld_v2.helpers import load_model, prefetch_model_file
 from openpilot.sunnypilot.modeld_v2.frame_fusion import fused_with_warp
 from openpilot.sunnypilot.modeld_v2.model_adapters import get_model_adapter
 from openpilot.sunnypilot.models.helpers import get_active_bundle
@@ -270,8 +270,16 @@ def main(demo=False):
   cloudlog.bind(daemon=PROCESS_NAME)
   setproctitle(PROCESS_NAME)
 
-  CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and \
+  big_pkl = _find_driving_pkl(get_active_bundle(chestnut=True))
+  small_pkl = _find_driving_pkl(get_active_bundle(chestnut=False))
+  CHESTNUT = big_pkl is not None and \
     (chestnut_bootloader_present() or jetlink_adapter.chestnut_cable())
+  prefetch_paths = ([big_pkl] if CHESTNUT and big_pkl else []) + ([small_pkl] if small_pkl else [])
+  if prefetch_paths:
+    def _prefetch_models(paths: list[str]) -> None:
+      for path in paths:
+        prefetch_model_file(path)
+    threading.Thread(target=_prefetch_models, args=(prefetch_paths,), daemon=True).start()
   jetlink_prepared = jetlink_adapter.prepare(CHESTNUT)  # before going realtime
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
@@ -313,14 +321,20 @@ def main(demo=False):
   st = time.monotonic()
 
   model = None
+  t_wait = t_big_load = t_big_warm = t_small_load = t_small_warm = 0.0
   if CHESTNUT:
     big_model = None
     def load_big():
-      nonlocal big_model
+      nonlocal big_model, t_wait, t_big_load, t_big_warm
       try:
+        t0 = time.monotonic()
         wait_for_chestnut()
+        t1 = time.monotonic()
         m = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=True)
+        t2 = time.monotonic()
         m.warmup()
+        t3 = time.monotonic()
+        t_wait, t_big_load, t_big_warm = t1 - t0, t2 - t1, t3 - t2
         big_model = m
       except Exception:
         cloudlog.exception("chestnut load failed")
@@ -339,17 +353,26 @@ def main(demo=False):
     else:
       params.put_bool("ChestnutActive", model is not None)
 
+  t_s0 = time.monotonic()
   small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
+  t_s1 = time.monotonic()
+  if small_model is not None:
+    t_small_load = t_s1 - t_s0
   if model is None:
     model = small_model
   elif small_model is not None:
     small_model.warmup()  # the chestnut's fallback: its first run is ~1.3 s
+    t_small_warm = time.monotonic() - t_s1
   if not CHESTNUT and not jetlink_prepared:
     jetlink_adapter.prepare(False)
   model = jetlink_adapter.attach(model, small_model, vipc_client_main.width, vipc_client_main.height)
   params.put_bool("ChestnutLoading", False)
   assert model is not None
-  cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
+  cloudlog.warning(
+    f"models loaded in {time.monotonic() - st:.1f}s "
+    f"(wait={t_wait:.2f}s big_load={t_big_load:.2f}s big_warm={t_big_warm:.2f}s "
+    f"small_load={t_small_load:.2f}s small_warm={t_small_warm:.2f}s), modeld starting"
+  )
 
   if CHESTNUT and getattr(model, "chestnut", False):
     # loaded and warmed up: a healthy run is ~26 ms, so a hung GPU now falls back to the small model in 0.25 s, not 3 s

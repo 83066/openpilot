@@ -362,9 +362,9 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     ctrl._profile = cfg_mod.LEAD_LAUNCH_PROFILES[2]  # 迅捷
     ctrl._refresh_config = lambda: None
 
-    # 1. Fresh P4 UDP packet reporting 59 cm front obstacle -> MUST block launch
+    # 1. Fresh P4 UDP packet reporting 45 cm extreme-close front obstacle -> MUST block launch
     self.assertTrue(radar.ingest_payload(
-      b'{"ok":true,"front_min_cm":59,"rear_min_cm":80,"front_block_100cm":true,"front_age_ms":10}',
+      b'{"ok":true,"front_min_cm":45,"rear_min_cm":80,"front_block_100cm":true,"front_age_ms":10}',
       now=100.0,
     ))
     self.assertTrue(radar.poll_front_blocked(now=100.1))
@@ -398,7 +398,7 @@ class TestLeadPullawayLaunch(unittest.TestCase):
   def test_p4_offline_expiry_clears_peer_and_preheat_rolls_back(self):
     radar = P4RadarUdpClient(enabled=False)
     self.assertTrue(radar.ingest_payload(
-      b'{"ok":true,"ip":"192.168.43.186","udp_mode":"broadcast","front":[45,120,200,200,120,55],"front_min_cm":45,"front_block_100cm":true,"front_age_ms":10}',
+      b'{"ok":true,"ip":"192.168.43.186","udp_mode":"broadcast","front":[35,120,200,200,120,55],"front_min_cm":35,"front_block_100cm":true,"front_age_ms":10}',
       now=200.0,
       sender_ip="192.168.43.186",
     ))
@@ -531,25 +531,27 @@ class TestLeadPullawayLaunch(unittest.TestCase):
                             % frame).encode(), now=now)
       self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=now + 0.02), (False, 0.0))
 
-    # 3. Middle probe <= 80 cm confirmed by its neighbour (<= 150 cm): 1st frame debounces, 2nd triggers -2.8 (<25 kph)
-    radar.ingest_payload(b'{"ok":true,"front":[500,500,72,140,500,500],"front_min_cm":72,"front_frames":4,"front_age_ms":10}', now=10.5)
+    # 3. Middle probe <= 50 cm confirmed by its neighbour (<= 150 cm): 1st frame debounces, 2nd triggers -2.8 (<25 kph)
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,48,140,500,500],"front_min_cm":48,"front_frames":4,"front_age_ms":10}', now=10.5)
     self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.52), (False, 0.0))
-    radar.ingest_payload(b'{"ok":true,"front":[500,500,68,130,500,500],"front_min_cm":68,"front_frames":5,"front_age_ms":10}', now=10.6)
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,45,130,500,500],"front_min_cm":45,"front_frames":5,"front_age_ms":10}', now=10.6)
     self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.62), (True, -2.8))
     # Neighbour drops out -> the next frame is unconfirmed and the brake releases
-    radar.ingest_payload(b'{"ok":true,"front":[500,500,66,500,500,500],"front_min_cm":66,"front_frames":6,"front_age_ms":10}', now=10.7)
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,44,500,500,500],"front_min_cm":44,"front_frames":6,"front_age_ms":10}', now=10.7)
     self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.72), (False, 0.0))
     # Above 25 km/h (7.5 m/s = 27 km/h) -> disabled
-    radar.ingest_payload(b'{"ok":true,"front":[500,500,68,130,500,500],"front_min_cm":68,"front_frames":7,"front_age_ms":10}', now=10.8)
-    radar.ingest_payload(b'{"ok":true,"front":[500,500,66,130,500,500],"front_min_cm":66,"front_frames":8,"front_age_ms":10}', now=10.9)
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,46,130,500,500],"front_min_cm":46,"front_frames":7,"front_age_ms":10}', now=10.8)
+    radar.ingest_payload(b'{"ok":true,"front":[500,500,44,130,500,500],"front_min_cm":44,"front_frames":8,"front_age_ms":10}', now=10.9)
     self.assertEqual(radar.center_aeb_accel(5.5, True, False, now=10.92), (True, -2.8))
     self.assertEqual(radar.center_aeb_accel(7.5, True, False, now=10.92), (False, 0.0))
 
-    # 4. Corner guard: a lone corner reading does nothing; confirmed by the inner neighbour it eases off
-    radar.ingest_payload(b'{"ok":true,"front":[45,500,500,500,500,500],"front_min_cm":45,"front_frames":9,"front_age_ms":10}', now=11.0)
-    self.assertEqual(radar.corner_guard_accel(2.0, True, False, now=11.02), (False, 0.0))
-    radar.ingest_payload(b'{"ok":true,"front":[45,120,500,500,500,500],"front_min_cm":45,"front_frames":10,"front_age_ms":10}', now=11.1)
-    self.assertEqual(radar.corner_guard_accel(2.0, True, False, now=11.12), (True, -1.0))
+    # 4. Corner guard (<= 40 cm, < 8 km/h): a lone corner reading does nothing; confirmed by the inner neighbour it eases off
+    radar.ingest_payload(b'{"ok":true,"front":[35,500,500,500,500,500],"front_min_cm":35,"front_frames":9,"front_age_ms":10}', now=11.0)
+    self.assertEqual(radar.corner_guard_accel(1.8, True, False, now=11.02), (False, 0.0))
+    radar.ingest_payload(b'{"ok":true,"front":[35,120,500,500,500,500],"front_min_cm":35,"front_frames":10,"front_age_ms":10}', now=11.1)
+    self.assertEqual(radar.corner_guard_accel(1.8, True, False, now=11.12), (True, -1.0))
+    # Above 8 km/h (2.5 m/s = 9 km/h) -> disabled to prevent low-speed pullaway false brakes
+    self.assertEqual(radar.corner_guard_accel(2.5, True, False, now=11.12), (False, 0.0))
 
     # 3. < 30 km/h narrow-road corner differential nudge
     sa = SideAvoidanceOffsetController()
@@ -576,7 +578,7 @@ class TestRadarFrames(unittest.TestCase):
 
   def feed(self, frame, t, age=10):
     import json
-    packet = dict(ok=True, front_frames=frame, front_age_ms=age, front=[55]*6, front_min_cm=55)
+    packet = dict(ok=True, front_frames=frame, front_age_ms=age, front=[45]*6, front_min_cm=45)
     self.assertTrue(self.r.ingest_payload(json.dumps(packet).encode(), now=t))
     return self.r.center_aeb_accel(3., True, False, now=t)[0]
 
@@ -595,7 +597,7 @@ class TestRadarFrames(unittest.TestCase):
 
   def test_e4_split_echo_and_stationary_corner(self):
     for i, probes in enumerate(([117,136,19,500,500,500], [119,136,19,500,500,500],
-                                [88,103,500,500,500,500], [88,103,500,500,500,500],
+                                [48,103,500,500,500,500], [48,103,500,500,500,500],
                                 [500,500,500,500,500,500])):
       t = 10. + i*.1
       self.assertTrue(self.packet(22, i, 30+i, t, 1000+i*100, probes))
@@ -605,7 +607,7 @@ class TestRadarFrames(unittest.TestCase):
       self.assertEqual(self.r.launch_clear(t), i == 4)
 
   def test_queue_stop_distant_corner_shadow(self):
-    # e3, 628.495 through 628.995. The outer return predates the 51 cm jump.
+    # e3, 628.495 through 628.995. The outer return predates the 51 cm jump; with <=50 cm AEB threshold it stays quiet.
     samples = [(65061, [136,147,169,83,500,500]), (65064, [136,51,169,83,500,500]),
                (65066, [136,51,500,83,500,500]), (65069, [136,51,500,125,500,500]),
                (65071, [109,51,500,125,99,500]), (65074, [109,144,500,125,99,500])]
@@ -614,17 +616,17 @@ class TestRadarFrames(unittest.TestCase):
       for i, (frame, probes) in enumerate(samples):
         t = 10. + i * .1
         self.assertTrue(self.packet(22, i, frame, t, 1000 + i * 100, probes[::-1] if reverse else probes))
-        self.assertEqual(self.r.center_aeb_accel(1.1, True, False, now=t)[0], 2 <= i <= 4)
+        self.assertFalse(self.r.center_aeb_accel(1.1, True, False, now=t)[0])
         self.assertFalse(self.r.shadow_center_confirmed)
-        self.assertFalse(self.r.launch_clear(t))
+        self.assertTrue(self.r.launch_clear(t))
 
   def test_shadow_needs_two_fresh_confirmations(self):
-    for probes in ([100,51,500,500,500,500], [136,51,130,500,500,500], [55]*6):
+    for probes in ([48,45,500,500,500,500], [136,45,130,500,500,500], [45]*6):
       self.r = P4RadarUdpClient(enabled=False)
       for i, seq in enumerate((1, 3, 4)):
         self.assertTrue(self.packet(22, seq, 10+i, 10. + i*.1, 1000 + i*100, probes))
         self.assertEqual(self.r.shadow_center_confirmed, i == 2)
-        self.assertEqual(self.r.shadow_near_pair, i == 2 and probes[0] <= 100)
+        self.assertEqual(self.r.shadow_near_pair, i == 2 and probes[0] <= 50)
       self.assertTrue(self.packet(23, 1, 1, 11., 100, probes))
       self.assertFalse(self.r.shadow_center_confirmed)
 
@@ -641,7 +643,7 @@ class TestRadarFrames(unittest.TestCase):
     self.assertTrue(self.r.center_aeb_accel(3., True, False, now=12.11)[0])
 
   def test_only_consistent_samples_count(self):
-    near = [500, 70, 130, 500, 500, 500]
+    near = [500, 45, 130, 500, 500, 500]
     for t, seq, source, probes in ((10.45, 2, 1450, near), (10., 2, 1100, near),
                                   (10.1, 3, 1100, near), (10.1, 2, 1450, near),
                                   (10.1, 2, 1100, near[::-1])):
@@ -704,7 +706,7 @@ class TestOptionalP4AndLimits(unittest.TestCase):
     r._is_active = lambda now: r._runtime_enabled
     r.poll_front_blocked(now=10.)
     self.assertTrue(r.launch_permitted(10.))
-    for frame, distance, t in [(1, 55, 11.), (2, 500, 18.)]:
+    for frame, distance, t in [(1, 45, 11.), (2, 500, 18.)]:
       payload = dict(ok=True, front_frames=frame, front_age_ms=10, front=[distance]*6, front_min_cm=distance)
       self.assertTrue(r.ingest_payload(dumps(payload).encode(), now=t, sender_ip="192.168.43.131"))
       self.assertEqual(r.launch_permitted(t), frame == 2)

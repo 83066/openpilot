@@ -72,6 +72,14 @@ def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, gas_coas
   return target_accel
 
 
+def _is_near_inlane_second_target(lead_two) -> bool:
+  if not getattr(lead_two, "present", False):
+    return False
+  d_rel = float(getattr(lead_two, "dRel", 0.0))
+  y_rel = abs(float(getattr(lead_two, "yRel", 0.0)))
+  return d_rel <= 15.0 and y_rel <= 2.2
+
+
 class LongitudinalPlanner(LongitudinalPlannerSP):
   def __init__(self, CP, CP_SP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
@@ -219,9 +227,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     model_action = sm['modelV2'].action
     # Match the monotonic timestamps from messaging.new_message for these Python services.
     now_ns = time.monotonic_ns()
-    # An unmatched second target vetoes a free-road launch and any relaxed MPC headway.
+    # An unmatched second target vetoes relaxed MPC headway; for green-light launch, ignore distant (>15 m) or adjacent-lane (|yRel|>2.2 m) second targets.
     launch_valid = launch_inputs_valid(sm, now_ns, require_single_lead=False)
     single_lead_valid = launch_valid and not sm['radarState'].leadTwo.present
+    launch_second_target_ok = launch_valid and not _is_near_inlane_second_target(sm['radarState'].leadTwo)
     model_stop = model_action.shouldStop or output_should_stop_e2e
     # Poll once before evaluating either launch path.
     p4 = self.lead_pullaway.p4_radar
@@ -243,9 +252,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                or self.tesla_tlssc.braking or a_tlssc < ACCEL_MAX or should_stop_tlssc)
     )
     lead_signal_blocking = False if far_queue_ambiguous_relax else red_light_blocking
-    p4_ok = not p4_blocked and p4.launch_permitted(time.monotonic())
-    if p4_ok and engaged and v_ego < LAUNCH_GUARD_MAX_V and p4.integration_enabled:
-      p4_ok = not self.tesla_tlssc.p4_blocks_launch(v_ego)
+    if p4.integration_enabled:
+      # P4 only vetoes launch on extreme-close (<=50 cm) physical bumper obstacles; rely on radarState + big model otherwise.
+      p4_ok = not p4_blocked and p4.launch_permitted(time.monotonic())
+    else:
+      p4_ok = True
     # Hard vetoes take precedence over a temporary stop requested by the model.
     def _launch_block(signal_blocking: bool) -> str | None:
       if not launch_valid:
@@ -266,7 +277,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         return "cruise"
       if not (output_a_target_e2e > LAUNCH_E2E_ABORT and model_action.desiredAcceleration > LAUNCH_E2E_ABORT):
         return "model_brake"
-      if not single_lead_valid:
+      if not launch_second_target_ok:
         return "second_target"
       return None
 

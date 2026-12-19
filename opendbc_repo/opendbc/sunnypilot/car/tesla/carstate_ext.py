@@ -48,12 +48,18 @@ class CarStateExt:
 
     speed_units = self.can_define.dv["DI_state"]["DI_speedUnits"].get(int(cp_party.vl["DI_state"]["DI_speedUnits"]), None)
     speed_limit = cp_ap_party.vl["DAS_status"]["DAS_fusedSpeedLimit"]
-    if self.can_define.dv["DAS_status"]["DAS_fusedSpeedLimit"].get(int(speed_limit), None) in ["NONE", "UNKNOWN_SNA"]:
-      ret_sp.speedLimit = 0
-    else:
+    # DBC values are already scaled by five. The raw NONE code 31
+    # decodes to 155, which must never be interpreted as a highway limit.
+    stamp = cp_ap_party.ts_nanos["DAS_status"]["DAS_fusedSpeedLimit"]
+    units_stamp = cp_party.ts_nanos["DI_state"]["DI_speedUnits"]
+    now = max(cp_ap_party.last_nonempty_nanos, cp_party.last_nonempty_nanos)
+    fresh = (0 < stamp <= now <= stamp + 500_000_000 and
+             0 < units_stamp <= now <= units_stamp + 1_000_000_000)
+    ret_sp.speedLimit = 0.
+    if fresh and 0 < speed_limit <= 150:
       if speed_units == "KPH":
         ret_sp.speedLimit = speed_limit * CV.KPH_TO_MS
-      elif speed_units == "MPH":
+      elif speed_units == "MPH" and speed_limit * CV.MPH_TO_MS <= 150 * CV.KPH_TO_MS:
         ret_sp.speedLimit = speed_limit * CV.MPH_TO_MS
 
     # Only a matched, confirmed map observation may tighten the fused cap.

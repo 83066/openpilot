@@ -41,6 +41,22 @@ class TestTrafficLightCAN(unittest.TestCase):
     self.assertEqual([data["dist"] for data in payloads], [61.0, 255.0])
     self.assertEqual([data["ts"] for data in payloads], [100.0, 101.0])
 
+  def test_fused_limit_sentinel_and_stale_status_without_p4(self):
+    fp = gen_empty_fingerprint()
+    cp = CarInterface.get_params(CAR.TESLA_MODEL_Y, fp, [], False, False, False)
+    cp_sp = CarInterface.get_params_sp(cp, CAR.TESLA_MODEL_Y, fp, [], False, False, False)
+    ci = CarInterface(cp, cp_sp)
+    ci.CS.map_limit = Mock(get=Mock(return_value=0.))
+    packer = CANPacker("tesla_model3_party")
+    with patch.object(carstate, "open", mock_open(), create=True), patch.object(carstate.os, "replace"):
+      ci.update([(99_000_000_000, [])])  # Register lazily loaded DI_state and DAS_status.
+      for i, (limit, expected) in enumerate(((50, 50.), (155, 0.), (60, 60.), (None, 0.))):
+        frames = [packer.make_can_msg("DI_state", CANBUS.party, {"DI_speedUnits": 1})]
+        if limit is not None:
+          frames.append(packer.make_can_msg("DAS_status", CANBUS.autopilot_party, {"DAS_fusedSpeedLimit": limit}))
+        _, sp = ci.update([((100+i)*1_000_000_000, frames)])
+        self.assertAlmostEqual(sp.speedLimit*3.6, expected, places=3)
+
   def make_planner(self):
     controller = TeslaTlsscController(dt=0.05)
     controller._refresh_enabled = lambda: True
@@ -54,16 +70,15 @@ class TestTrafficLightCAN(unittest.TestCase):
     data = {"ts": 100.0, "sm": 4, "ctype": 3, "dist": 3.0, "light": 1, "vL": 1}
     return controller, sm, data
 
-  def test_accepts_jitter_and_one_missing_frame_then_times_out(self):
+  def test_cached_red_cannot_arm_and_expiry_cannot_release_a_confirmed_stop(self):
     controller, sm, data = self.make_planner()
     for tick in range(1, 22):
       now = 100.0 + tick * 0.05
-      accel, stop = controller.update(sm, 0.0, 0.0, False, now=now, tlssc_data=data)
-      if tick >= 5:
-        self.assertLess(accel, 0.0)
-        self.assertTrue(stop)
-    self.assertEqual(controller.update(sm, 0.0, 0.0, False, now=101.15, tlssc_data=data), (ACCEL_MAX, False))
-    self.assertFalse(controller.red_latched)
+      self.assertEqual(controller.update(sm, 0., 0., False, now=now, tlssc_data=data), (ACCEL_MAX, False))
+    controller, sm, data = self.make_planner()
+    self.latch_red(controller, sm, data, 0.)
+    self.assertTrue(controller.update(sm, 0., 0., False, now=101.35, tlssc_data=data)[1])
+    self.assertTrue(controller.red_latched)
 
   def test_rejects_saturated_distance_and_invalid_source_time(self):
     for update in ({"dist": 255.0}, {"ts": 0.0}, {"ts": 105.0}):
@@ -79,13 +94,13 @@ class TestTrafficLightCAN(unittest.TestCase):
     controller, sm, data = self.make_planner()
     with (patch.object(tesla_tlssc.time, "monotonic", return_value=40.0),
           patch.object(tesla_tlssc, "tlssc_can_time", return_value=100.0)):
-      for _ in range(5):
-        controller.update(sm, 0.0, 0.0, False, tlssc_data={**data, "ts": 100.049})
+      for stamp in (99.75, 100.049):
+        controller.update(sm, 0.0, 0.0, False, tlssc_data={**data, "ts": stamp})
       self.assertTrue(controller.red_latched)
       self.assertEqual(controller.now, 40.0)
       result = controller.update(sm, 0.0, 0.0, False, tlssc_data={**data, "ts": 100.051})
-      self.assertEqual(result, (ACCEL_MAX, False))
-      self.assertFalse(controller.red_latched)
+      self.assertTrue(result[1] and controller.red_latched)
+      self.assertEqual(controller.last_frame_ts, 100.049)
 
   def test_expired_signal_cancels_green_launch(self):
     controller, sm, data = self.make_planner()
@@ -118,7 +133,8 @@ class TestTrafficLightCAN(unittest.TestCase):
 
   def latch_red(self, controller, sm, data, v_ego):
     for tick in range(5):
-      controller.update(sm, v_ego, 0.0, False, now=100.0 + tick * 0.05, tlssc_data=data)
+      now = 100.0 + tick * 0.05
+      controller.update(sm, v_ego, 0.0, False, now=now, tlssc_data={**data, "ts": now})
     self.assertTrue(controller.red_latched)
 
   def test_first_moving_green_keeps_brake_until_confirmation(self):

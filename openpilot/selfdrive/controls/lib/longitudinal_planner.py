@@ -13,7 +13,7 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.tesla_custom_config import GAS_COAST_PROFILES, load_config as load_custom_config
-from openpilot.selfdrive.controls.lib.tesla_tlssc import LAUNCH_E2E_ABORT, TeslaTlsscController
+from openpilot.selfdrive.controls.lib.tesla_tlssc import LAUNCH_E2E_ABORT, MODEL_WAIT_S, TeslaTlsscController
 from openpilot.selfdrive.controls.lib.tesla_drive_assist import (
   AutoPersonalityController,
   ConditionalExperimentalController,
@@ -35,6 +35,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import (
   LongitudinalPlanSource as LongitudinalPlanSourceSP,
 )
 
+LAUNCH_GUARD_MAX_V = 7.0  # m/s, covers all Tesla launch profiles through 25 km/h
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
@@ -137,7 +138,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     v_cruise_driver = v_cruise
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
     try:
-      _sla_lim_ms = float(sm['carStateSP'].speedLimit)
+      sla_ts = sm.logMonoTime['carStateSP']
+      fresh = sm.all_checks(['carStateSP']) and 0 < sla_ts <= time.monotonic_ns() <= sla_ts + 150_000_000
+      _sla_lim_ms = float(sm['carStateSP'].speedLimit) if fresh else 0.0
     except KeyError:
       _sla_lim_ms = 0.0
     v_cruise = self.tesla_sla.update(
@@ -212,51 +215,101 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_cruise = LongitudinalPlannerSP.update_cruise_accel(self, self.a_cruise)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
-    a_tlssc, should_stop_tlssc = self.tesla_tlssc.update(sm, v_ego, a_prev, reset_state)
     _lead_one = sm['radarState'].leadOne
     model_action = sm['modelV2'].action
     # Match the monotonic timestamps from messaging.new_message for these Python services.
     now_ns = time.monotonic_ns()
-    # A second radar target (leadTwo, e.g. adjacent/far vehicle at a wide intersection) should only gate
-    # follow_relax (which relaxes MPC headway), never green-light launch or E2E hesitation lift.
+    # An unmatched second target vetoes a free-road launch and any relaxed MPC headway.
     launch_valid = launch_inputs_valid(sm, now_ns, require_single_lead=False)
     single_lead_valid = launch_valid and not sm['radarState'].leadTwo.present
     model_stop = model_action.shouldStop or output_should_stop_e2e
-    # Read the P4 once, before either launch path. Missing measurements cannot authorise a boost.
+    # Poll once before evaluating either launch path.
     p4 = self.lead_pullaway.p4_radar
     p4_blocked = p4.poll_front_blocked(op_active=bool(sm['selfdriveState'].active or sm['selfdriveState'].enabled))
+    self.tesla_tlssc.p4_enabled = p4.integration_enabled
+    previous_wait = self.tesla_tlssc.launch_wait
+    a_tlssc, should_stop_tlssc = self.tesla_tlssc.update(sm, v_ego, a_prev, reset_state)
     red_light_blocking = (
       self.tesla_tlssc.signal_ambiguous or self.tesla_tlssc.green_pending
       or self.tesla_tlssc.tl_red_visible or self.tesla_tlssc.red_active or self.tesla_tlssc.red_latched
       or self.tesla_tlssc.braking or a_tlssc < ACCEL_MAX or should_stop_tlssc
     )
-    # P4 is optional: when P4 is connected, require p4.launch_clear(); when P4 is absent/disabled,
-    # do not deadlock green/follow launches while still honoring p4_blocked when fresh.
-    p4_ok = (not p4_blocked) and (not p4.p4_ip or p4.launch_clear(time.monotonic()))
-    base_launch_ok = (launch_valid and engaged and not reset_state and self.CP.openpilotLongitudinalControl and sm['carControl'].longActive
-                      and not sm['carState'].gasPressed and not sm['carState'].stockFcw and not sm['carState'].stockAeb
-                      and not self.fcw and not self.mpc.solution_status
-                      and not red_light_blocking and p4_ok
-                      and not cruise_should_stop and self.a_cruise > 0 and not output_should_stop_mpc and output_a_target_mpc > 0)
-    # Green launch assist and lead-pullaway launch exist specifically to overcome E2E standstill hesitation,
-    # while still aborting if E2E commands emergency braking (<= LAUNCH_E2E_ABORT).
-    tl_launch_ok = (base_launch_ok
-                    and output_a_target_e2e > LAUNCH_E2E_ABORT
-                    and model_action.desiredAcceleration > LAUNCH_E2E_ABORT)
+    # Far back in a queue (>25 m from the stop line), distant arrow/head flips (signal_ambiguous alone,
+    # with no red/brake/latch) should not stall follow-launch behind a moving lead.
+    far_queue_ambiguous_relax = (
+      _lead_one.present and self.tesla_tlssc.last_dist > 25.0
+      and not (self.tesla_tlssc.green_pending or self.tesla_tlssc.tl_red_visible
+               or self.tesla_tlssc.red_active or self.tesla_tlssc.red_latched
+               or self.tesla_tlssc.braking or a_tlssc < ACCEL_MAX or should_stop_tlssc)
+    )
+    lead_signal_blocking = False if far_queue_ambiguous_relax else red_light_blocking
+    p4_ok = not p4_blocked and p4.launch_permitted(time.monotonic())
+    if p4_ok and engaged and v_ego < LAUNCH_GUARD_MAX_V and p4.integration_enabled:
+      p4_ok = not self.tesla_tlssc.p4_blocks_launch(v_ego)
+    # Hard vetoes take precedence over a temporary stop requested by the model.
+    def _launch_block(signal_blocking: bool) -> str | None:
+      if not launch_valid:
+        return "sensors"
+      if not engaged or reset_state or not self.CP.openpilotLongitudinalControl or not sm['carControl'].longActive:
+        return "inactive"
+      if sm['carState'].gasPressed or sm['carState'].brakePressed:
+        return "driver"
+      if sm['carState'].stockFcw or sm['carState'].stockAeb or self.fcw:
+        return "collision"
+      if signal_blocking:
+        return "signal"
+      if not p4_ok:
+        return "p4"
+      if self.mpc.solution_status or output_should_stop_mpc or not output_a_target_mpc > 0:
+        return "mpc"
+      if cruise_should_stop or not self.a_cruise > 0:
+        return "cruise"
+      if not (output_a_target_e2e > LAUNCH_E2E_ABORT and model_action.desiredAcceleration > LAUNCH_E2E_ABORT):
+        return "model_brake"
+      if not single_lead_valid:
+        return "second_target"
+      return None
+
+    block = _launch_block(red_light_blocking)
+    tl_launch_ok = block is None and not model_stop
+    green_block = block or ("lead" if _lead_one.present or self.tesla_tlssc.near_lead_blocked else None)
+    green_requested = self.tesla_tlssc.launch_active
     launch_active, a_launch = self.tesla_tlssc.launch_assist(
-      v_ego, output_a_target_e2e, allowed=tl_launch_ok and not _lead_one.present, allow_rolling=tl_launch_ok)
+      v_ego, output_a_target_e2e, allowed=green_block is None, allow_rolling=tl_launch_ok,
+      model_stop=model_stop, model_ns=sm.logMonoTime["modelV2"], model_a=float(model_action.desiredAcceleration))
+    waiting = self.tesla_tlssc.launch_wait
+    wait_change = (previous_wait is None) != (waiting is None)
+    if wait_change or (green_requested and not launch_active and not waiting):
+      elapsed = max(0., time.monotonic() - previous_wait[0]) if previous_wait else 0.
+      if waiting:
+        reason = "model_stop"
+      elif launch_active:
+        reason = "resumed"
+      else:
+        reason = green_block or ("timeout" if previous_wait and elapsed >= MODEL_WAIT_S else "cancelled")
+      cloudlog.info(f"green_launch sid={self.tesla_tlssc.session_id} reason={reason} wait_s={elapsed:.3f}")
     if launch_active:
       output_a_target_e2e = max(output_a_target_e2e, a_launch)
-      if not self.tesla_tlssc.launch_rolling:
-        output_should_stop_e2e = False
 
-    lead_ok = tl_launch_ok and self.mpc.source == LongitudinalPlanSource.lead0
+    lead_trend_ready = self.lead_pullaway.observe_lead_trend(
+      v_ego=v_ego,
+      lead_present=_lead_one.present,
+      d_rel=_lead_one.dRel,
+      v_lead=_lead_one.vLead,
+      v_rel=_lead_one.vRel,
+      red_light_blocking=lead_signal_blocking,
+      track_id=_lead_one.radarTrackId,
+      radar_ns=sm.logMonoTime["radarState"],
+    ) if engaged and launch_valid else False
+    lead_launch_allowed = _launch_block(lead_signal_blocking) is None and not model_stop
+    lead_ok = lead_launch_allowed and self.mpc.source == LongitudinalPlanSource.lead0
     lead_launch_active, a_lead_launch = self.lead_pullaway.update(
       v_ego=v_ego,
       engaged=lead_ok,
       sensors_valid=launch_valid,
       track_id=_lead_one.radarTrackId,
-      red_light_blocking=red_light_blocking,
+      radar_ns=sm.logMonoTime["radarState"],
+      red_light_blocking=lead_signal_blocking,
       lead_present=_lead_one.present,
       d_rel=_lead_one.dRel,
       v_lead=_lead_one.vLead,
@@ -269,14 +322,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     )
     if lead_launch_active:
       output_a_target_e2e = max(output_a_target_e2e, a_lead_launch)
-      output_should_stop_e2e = False
 
     # Stop-and-go follow relax: while the lead clearly pulls away, let the model's accel through the lead MPC's
     # long standoff (bounded by a relaxed city gap and a lead-emergency-brake stop check; see tesla_drive_assist).
     relax_active, a_relax = self.lead_pullaway.follow_relax(
       v_ego=v_ego,
       engaged=engaged,
-      red_light_blocking=red_light_blocking,
+      red_light_blocking=lead_signal_blocking,
       lead_present=_lead_one.present,
       d_rel=_lead_one.dRel,
       v_lead=_lead_one.vLead,
@@ -288,11 +340,16 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       a_lead=_lead_one.aLeadK,
       single_lead_valid=lead_launch_active and lead_ok and single_lead_valid,
     )
-    if engaged and _lead_one.present and v_ego < 3.5 and _lead_one.vRel > 0 and now_ns >= self._next_launch_trace_ns:
+    if (engaged and v_ego < 3.5 and now_ns >= self._next_launch_trace_ns
+        and (wait_change or green_requested or self.tesla_tlssc.launch_pending or (_lead_one.present and _lead_one.vRel > 0))):
       self._next_launch_trace_ns = now_ns + 100_000_000
       launch_trace(sm.logMonoTime["modelV2"], p4, p4_ok, p4_blocked, launch_valid, red_light_blocking,
                    not sm['radarState'].leadTwo.present, self.mpc.source, output_a_target_mpc,
-                   output_should_stop_mpc, model_action.desiredAcceleration, lead_launch_active, relax_active)
+                   output_should_stop_mpc, model_action.desiredAcceleration, lead_launch_active, relax_active,
+                   green=launch_active, model_stop=model_stop, sid=self.tesla_tlssc.session_id,
+                   reason=green_block or ("model_stop" if model_stop else "model_recheck" if waiting else None),
+                   wait_s=max(0., now_ns*1e-9 - waiting[0]) if waiting else 0.,
+                   trend=lead_trend_ready)
     if relax_active:
       output_a_target_mpc = a_relax
 
@@ -307,6 +364,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
                   (a_tlssc, LongitudinalPlanSource.cruise, should_stop_tlssc)]
+    if model_stop and self.CP.brand == "tesla" and self.CP.openpilotLongitudinalControl and v_ego < LAUNCH_GUARD_MAX_V:
+      output_should_stop_e2e = True
+      output_a_target_e2e = min(0.0, output_a_target_e2e, float(model_action.desiredAcceleration))
+      _use_e2e = True
     if _use_e2e:
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
     _l0_prob = float(sm['modelV2'].leadsV3[0].prob) if len(sm['modelV2'].leadsV3) > 0 else 0.0

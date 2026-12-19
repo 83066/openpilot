@@ -152,6 +152,27 @@ class TestLeadPullawayLaunch(unittest.TestCase):
       c.update(4.6, True, True, False, True, 7.9, 5.5, .9, .59, False, .96)
     self.assertFalse(self._relax(c)[0])
 
+  def test_independent_departure_then_ego_motion(self):
+    c = self._make_ctrl(2)
+    def step(t, v=0., lead=1.8):
+      return c.update(v, True, True, False, True, 7.9, lead, lead-v, .59, False, .12,
+                      radar_ns=1_000_000_000 + t*50_000_000)
+    self.assertFalse(step(0)[0])
+    self.assertFalse(step(0)[0])
+    first = step(1)
+    self.assertEqual(first, (True, c._profile["a_start"]))
+    for t in range(2, 7):
+      self.assertEqual(step(t), first)
+      self.assertFalse(self._relax(c, v_ego=0.)[0])
+    moving = step(7, .4)
+    self.assertGreater(moving[1], first[1])
+    self.assertEqual(step(7, .4), moving)
+    self.assertEqual(step(8, .4, .1), (False, 0.))
+    self.assertFalse(step(9)[0])
+    self.assertFalse(step(14)[0])  # source gap
+    self.assertFalse(step(15)[0])
+    self.assertFalse(step(13)[0])  # time reversal
+
   def test_queue_restart_rearms_from_zero(self):
     for level, frames in ((0, 6), (1, 3), (2, 1)):
       c = self._started(level)
@@ -674,6 +695,128 @@ class TestRadarFrames(unittest.TestCase):
       (b'P4_HELLO 192.168.43.77', "192.168.43.11"), BlockingIOError()]):
       self.r.poll_front_blocked(now=10.)
     self.assertEqual(self.r.p4_ip, "192.168.43.10")
+
+
+class TestOptionalP4AndLimits(unittest.TestCase):
+  def test_absent_disabled_lost_and_recovered(self):
+    from json import dumps
+    r = P4RadarUdpClient(enabled=False)
+    r._is_active = lambda now: r._runtime_enabled
+    r.poll_front_blocked(now=10.)
+    self.assertTrue(r.launch_permitted(10.))
+    for frame, distance, t in [(1, 55, 11.), (2, 500, 18.)]:
+      payload = dict(ok=True, front_frames=frame, front_age_ms=10, front=[distance]*6, front_min_cm=distance)
+      self.assertTrue(r.ingest_payload(dumps(payload).encode(), now=t, sender_ip="192.168.43.131"))
+      self.assertEqual(r.launch_permitted(t), frame == 2)
+      for elapsed in (.7, 6.1):
+        r.poll_front_blocked(now=t+elapsed)
+        self.assertFalse(r.launch_permitted(t+elapsed))
+    r._runtime_enabled = False
+    r.poll_front_blocked(now=25.)
+    self.assertTrue(r.launch_permitted(25.))
+
+  def test_limit_spike_or_gap_keeps_prior_cap(self):
+    from openpilot.selfdrive.controls.lib.tesla_drive_assist import TeslaSpeedLimitAssist
+    c = TeslaSpeedLimitAssist()
+    c._refresh_config = lambda: None
+    c._mode = 1
+    for kph in (50, 100, 50, 0, 100, 0, 50):
+      self.assertAlmostEqual(c.update(50/3.6, 100/3.6, kph/3.6, True, False)*3.6, 50.)
+    for _ in range(12):
+      cap = c.update(50/3.6, 100/3.6, 90/3.6, True, False)
+    self.assertAlmostEqual(cap*3.6, 90.)
+
+
+class TestLeadTrendAndThreeTierReplay(unittest.TestCase):
+  def _make(self, level: int) -> LeadPullawayLaunchController:
+    c = LeadPullawayLaunchController(p4_radar=P4RadarUdpClient(enabled=False))
+    c._level = level
+    c._profile = cfg_mod.LEAD_LAUNCH_PROFILES[level]
+    c._refresh_config = lambda: None
+    return c
+
+  def test_trend_pre_observation_never_fires_while_blocked_and_trims_post_release_delay(self):
+    # Lead pulls away for 0.30s while model_stop holds (engaged=False); cached frames & red lights cannot arm trend
+    c = self._make(1)  # 标准: normal confirm 0.15s (3 frames), trend_confirm 0.10s (2 frames)
+    ns = 1_000_000_000
+    d = 4.5
+    # Red light blocks trend completely
+    for i in range(4):
+      ns += 50_000_000
+      d += 0.12
+      self.assertFalse(c.observe_lead_trend(v_ego=0.0, lead_present=True, d_rel=d, v_lead=1.5, v_rel=1.5,
+                                            red_light_blocking=True, track_id=7, radar_ns=ns))
+    # Clear red: need >= 3 fresh frames and >= 0.25m opening; duplicate radar_ns does not advance
+    d = 4.5
+    self.assertFalse(c.observe_lead_trend(v_ego=0.0, lead_present=True, d_rel=d, v_lead=1.4, v_rel=1.4,
+                                          red_light_blocking=False, track_id=7, radar_ns=ns + 50_000_000))
+    ns += 50_000_000
+    self.assertFalse(c.observe_lead_trend(v_ego=0.0, lead_present=True, d_rel=d + 0.15, v_lead=1.4, v_rel=1.4,
+                                          red_light_blocking=False, track_id=7, radar_ns=ns))  # cached
+    for _ in range(3):
+      ns += 50_000_000
+      d += 0.12
+      ready = c.observe_lead_trend(v_ego=0.0, lead_present=True, d_rel=d, v_lead=1.5, v_rel=1.5,
+                                   red_light_blocking=False, track_id=7, radar_ns=ns)
+      # While model_stop holds (engaged=False), update() MUST remain inactive
+      self.assertEqual(c.update(0.0, False, True, False, True, d, 1.5, 1.5, 0.8, False, 0.1,
+                                dt=0.05, track_id=7, radar_ns=ns), (False, 0.0))
+    self.assertTrue(ready)
+
+    # Once all gates open (engaged=True), still requires >= 2 fresh frames from rest, then fires on frame 2 (0.10s)
+    ns += 50_000_000
+    d += 0.12
+    a1 = c.update(0.0, True, True, False, True, d, 1.5, 1.5, 0.8, False, 0.1, dt=0.05, track_id=7, radar_ns=ns)
+    self.assertEqual(a1, (False, 0.0))
+    ns += 50_000_000
+    d += 0.12
+    active, accel = c.update(0.0, True, True, False, True, d, 1.5, 1.5, 0.8, False, 0.1, dt=0.05, track_id=7, radar_ns=ns)
+    self.assertTrue(active)
+    self.assertAlmostEqual(accel, cfg_mod.LEAD_LAUNCH_PROFILES[1]["a_start"], places=3)
+
+  def test_three_tier_queue_departure_replay_ordering(self):
+    # Closed-loop replay of all 3 tiers (0=保守, 1=标准, 2=迅捷) after 0.25s lead trend pre-observation
+    first_ticks, peaks = [], []
+    for level in (0, 1, 2):
+      c = self._make(level)
+      ns = 2_000_000_000
+      d, v_ego, v_lead = 5.2, 0.0, 1.8
+      for _ in range(5):
+        ns += 50_000_000
+        d += v_lead * 0.05
+        c.observe_lead_trend(v_ego=0.0, lead_present=True, d_rel=d, v_lead=v_lead, v_rel=v_lead,
+                             red_light_blocking=False, track_id=9, radar_ns=ns)
+      self.assertTrue(c.trend_ready)
+      first_tick, peak_a = None, 0.0
+      for tick in range(1, 45):
+        ns += 50_000_000
+        v_lead = min(8.0, v_lead + 1.5 * 0.05)
+        d += (v_lead - v_ego) * 0.05
+        active, a = c.update(v_ego, True, True, False, True, d, v_lead, v_lead - v_ego,
+                             1.5, False, 0.1, dt=0.05, track_id=9, radar_ns=ns)
+        if active:
+          if first_tick is None:
+            first_tick = tick
+          peak_a = max(peak_a, a)
+          v_ego += a * 0.05
+      first_ticks.append(first_tick)
+      peaks.append(peak_a)
+    # 迅捷(2) & 标准(1) react in 2 ticks (0.10s) after trend, 保守(0) in 4 ticks (0.20s); peaks strictly ordered
+    self.assertEqual(first_ticks, [4, 2, 2])
+    self.assertLess(peaks[0], peaks[1])
+    self.assertLess(peaks[1], peaks[2])
+
+  def test_standard_tier_covers_real_4_14m_queue_gap_and_rejects_too_close(self):
+    std = self._make(1)
+    # 3.8 m (< 3.9 m) stays inactive
+    for _ in range(4):
+      active, _ = std.update(0.0, True, True, False, True, 3.8, 1.3, 0.5, 0.8, False, 0.05, dt=0.05)
+      self.assertFalse(active)
+    # 4.14 m (observed in route 000000f3) triggers cleanly on 3rd tick
+    for tick in range(1, 4):
+      active, accel = std.update(0.0, True, True, False, True, 4.14, 1.3, 0.5, 0.8, False, 0.05, dt=0.05)
+      self.assertEqual(active, tick >= 3)
+    self.assertAlmostEqual(accel, cfg_mod.LEAD_LAUNCH_PROFILES[1]["a_start"], places=3)
 
 
 if __name__ == "__main__":

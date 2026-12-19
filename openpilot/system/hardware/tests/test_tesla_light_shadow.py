@@ -45,6 +45,30 @@ class TestLightReview(unittest.TestCase):
     self.assertIsNone(self.tick(11.3))
     json.dumps(r, allow_nan=False)
 
+  def test_model_action_is_separate_from_light_and_queue_motion(self):
+    for i in range(8):
+      row = self.tick(1.+i*.1, lead=(4., 0.))
+    self.assertEqual(row["action_conflict"], "red_model_accel")
+    row = self.tick(1.8, color=2, lead=(4.1, 1.), model=(True, -.2))
+    self.assertEqual(row["action_conflict"], "green_model_stop")
+    self.assertEqual(row["lead_move_t"], 1.8)
+    self.assertIsNone(row["ego_move_t"])
+    self.assertEqual(row["can_ts"], 1.8)
+
+  def test_annotated_arrow_conflicts_only_for_same_lane_and_direction(self):
+    from openpilot.tools.tesla_arrow_review import review_head
+    def result(rgb=(0,230,0), **kw):
+      crop = [[rgb if (x <= 10 and abs(y-10) <= x) or (x > 10 and 8 <= y <= 12) else (0,0,0)
+               for x in range(21)] for y in range(21)]
+      data = dict(can_color="red", can_ts=10., image_ts=10.01, lane="A", ego_lane="A", movement="left")
+      return review_head(crop, **{**data, **kw})
+    self.assertEqual(result()["comparison"], "conflict")
+    self.assertEqual(result((230,0,0))["comparison"], "match")
+    self.assertEqual(result(lane="B")["association"], "other_lane")
+    self.assertEqual(result(movement="straight")["association"], "other_direction")
+    self.assertEqual(result(lane=None)["comparison"], "unknown")
+    self.assertEqual(result(image_ts=9.)["comparison"], "unaligned")
+
   def test_only_explicit_off_for_shadow_flash(self):
     for dark in (0, 4):
       self.cam = LightReview()

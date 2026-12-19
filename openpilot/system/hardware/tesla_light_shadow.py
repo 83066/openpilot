@@ -68,6 +68,22 @@ class LightReview:
     session = self.track.session or before
     row.update(session_ns=getattr(session, "uid", None), raw_color=color, ctype=kind, v=v, a=a,
                model=model, radar=radar, p4=p4, delay=self.delay)
+    # Action disagreement is not a visual colour classification. Keep both
+    # signals so a later camera annotation can be joined on the CAN timestamp.
+    row["can_ts"] = ts
+    row["action_conflict"] = None
+    if model and valid:
+      if observed == 2 and model[0]:
+        row["action_conflict"] = "green_model_stop"
+      elif observed == 1 and not model[0] and model[1] > .15:
+        row["action_conflict"] = "red_model_accel"
+    if session:
+      if not hasattr(session, "lead_move_t") and lead and lead[1] < .3 and v < .3:
+        session.waiting_lead = self.lead_since
+      if (lead and lead[1] >= .7 and getattr(session, "waiting_lead", None) == self.lead_since
+          and not hasattr(session, "lead_move_t")):
+        session.lead_move_t = t
+      row.update(green_t=session.green_t, lead_move_t=getattr(session, "lead_move_t", None), ego_move_t=session.go_t)
     rem = row["fused"]
     onset = required_stop_distance(v, a, self.delay, -self.profile["a_onset"], self.profile["j_comfort"])
     target = rem-2.5 if rem is not None else None

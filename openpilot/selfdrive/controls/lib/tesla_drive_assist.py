@@ -44,7 +44,7 @@ PERS_HWY_EXIT_KPH = 97.0
 # 2. Tesla Visual Speed Limit Assist (SLA)
 SLA_MIN_VALID_KPH = 30.0
 SLA_MAX_VALID_KPH = 130.0
-SLA_DROP_DEBOUNCE_S = 0.5
+SLA_CHANGE_DEBOUNCE_S = 0.5
 SLA_DECEL_RAMP_MS2 = 1.2  # smooth downward ramp rate on v_cruise cap
 
 # 4. Cut-in Pre-Decel parameters
@@ -127,6 +127,7 @@ class TeslaSpeedLimitAssist:
 
   def reset(self):
     self._v_cap = None
+    self._confirmed_lim_kph = self._pending_lim_kph = 0.0
     self._pending_timer = 0.0
     self._prev_v_cruise = None
     self._override_lim_kph = 0.0
@@ -150,8 +151,10 @@ class TeslaSpeedLimitAssist:
 
     lim_kph = float(lim_ms) * CV.MS_TO_KPH
     if not (SLA_MIN_VALID_KPH <= lim_kph <= SLA_MAX_VALID_KPH):
-      self.reset()
-      return v_cruise
+      self._pending_timer = 0.0
+      self._pending_lim_kph = 0.0
+      # A missing sample cannot lift a previously established cap.
+      return min(v_cruise, self._v_cap) if self._v_cap is not None else v_cruise
 
     # Use the raw driver set speed (before curve speed reduction) to detect manual scroll-up
     # so exiting a curve and restoring cruise speed never falsely overrides the road speed limit.
@@ -160,22 +163,20 @@ class TeslaSpeedLimitAssist:
       self._override_lim_kph = self._confirmed_lim_kph
     self._prev_v_cruise = driver_v_cruise
 
-    # Immediate upward update, debounced downward update (avoids exit-ramp sign false reads)
-    if self._confirmed_lim_kph <= 0.0 or lim_kph >= self._confirmed_lim_kph:
-      if abs(lim_kph - self._confirmed_lim_kph) >= 1.0:
-        self._override_lim_kph = 0.0
-      self._confirmed_lim_kph = lim_kph
-      self._pending_lim_kph = lim_kph
-      self._pending_timer = 0.0
+    # Both increases and decreases must persist. Keep the current cap
+    # throughout a transient sign/map change, including a one-frame increase.
+    if self._confirmed_lim_kph <= 0.0 or abs(lim_kph - self._confirmed_lim_kph) < 1.0:
+      if self._confirmed_lim_kph <= 0.0:
+        self._confirmed_lim_kph = lim_kph
+      self._pending_lim_kph = self._pending_timer = 0.0
     else:
-      if abs(lim_kph - self._pending_lim_kph) < 1.0:
-        self._pending_timer += dt
-        if self._pending_timer >= SLA_DROP_DEBOUNCE_S:
-          self._confirmed_lim_kph = lim_kph
-          self._override_lim_kph = 0.0
-          self._pending_timer = 0.0
-      else:
+      if abs(lim_kph - self._pending_lim_kph) >= 1.0:
         self._pending_lim_kph = lim_kph
+        self._pending_timer = 0.0
+      self._pending_timer += dt
+      if self._pending_timer >= SLA_CHANGE_DEBOUNCE_S - 1e-6:
+        self._confirmed_lim_kph = lim_kph
+        self._override_lim_kph = 0.0
         self._pending_timer = 0.0
 
     if self._override_lim_kph > 0.0 and abs(self._confirmed_lim_kph - self._override_lim_kph) < 1.0:
@@ -575,12 +576,11 @@ class SideAvoidanceOffsetController:
     return curv if escape_left else -curv
 
   def _read_p4_peer_cached(self, now: float) -> dict | None:
-    if not get_p4_enabled():
-      self._p4_cache = None
-      return None
     if not 0 <= now - self._p4_last_read < 0.2:
       self._p4_last_read = now
       self._p4_cache = None
+      if not get_p4_enabled():
+        return None
       try:
         with open(P4_PEER_SHM_PATH, "r", encoding="utf-8") as f:
           d = json.load(f)
@@ -789,6 +789,7 @@ class P4RadarUdpClient:
     self._hard_brake_active = False
     self._last_brake_tx_ts = 0.0
     self.front_ts = self.front_rx_ts = self.gap_ms = 0.0
+    self._seen_radar = False
     self._boot = None
     self._reset_measurements()
     self.last_rx_ts = 0.0
@@ -825,6 +826,15 @@ class P4RadarUdpClient:
     self.shadow_near_pair = False
     self._clear_probes = False
     self.front_blocked = self.corner_close = False
+
+  @property
+  def integration_enabled(self):
+    return self._runtime_enabled
+
+  def launch_permitted(self, now):
+    # A car without a P4 never waits for UDP. Peer expiry alone cannot turn
+    # an interrupted measurement stream into evidence of a clear bumper.
+    return not self._runtime_enabled or not self._seen_radar or self.launch_clear(now)
 
   def launch_clear(self, now):
     return self._clear_probes and self._front_fresh(now) and not self.front_blocked
@@ -938,6 +948,7 @@ class P4RadarUdpClient:
         self._last_op_sent = None
       self.gap_ms = round((ts - self.last_rx_ts) * 1000) if self.last_rx_ts and ts > self.last_rx_ts else self.gap_ms
       self.last_rx_ts = ts
+      self._seen_radar = True
       if frame is not None and self.front_frame is not None:
         delta = (frame - self.front_frame) & 0xffffffff
         if delta == 0 or (delta >= 2**31 and ts - self.front_rx_ts <= P4_PEER_EXPIRE_S):
@@ -1065,6 +1076,7 @@ class P4RadarUdpClient:
     ts = time.monotonic() if now is None else now
     if not self._is_active(ts):
       self._close_socket()
+      self._seen_radar = False
       self._clear_offline_peer()
       return False
     self._ensure_socket(ts)
@@ -1189,8 +1201,54 @@ class LeadPullawayLaunchController:
     self._profile = LEAD_LAUNCH_PROFILES[self._level]
     self._cfg_cnt = 0
     self._p4_blocked = False
+    self._reset_trend()
     self.reset()
     self.p4_radar = p4_radar if p4_radar is not None else P4RadarUdpClient()
+
+  def _reset_trend(self):
+    self._trend_track_id: int | None = None
+    self._trend_radar_ns: int | None = None
+    self._trend_d0 = 0.0
+    self._trend_last_d = 0.0
+    self._trend_frames = 0
+    self.trend_ready = False
+
+  def observe_lead_trend(self, *, v_ego: float, lead_present: bool, d_rel: float, v_lead: float, v_rel: float,
+                         red_light_blocking: bool, track_id: int = -1, radar_ns: int | None = None) -> bool:
+    """Passively observe sustained lead departure while stopped (even while model_stop holds).
+    Never triggers acceleration on its own; only trims post-release confirm delay once all hard gates open."""
+    if (red_light_blocking or not lead_present or not (0.0 <= v_ego < 0.3)
+        or not all(map(math.isfinite, (v_ego, d_rel, v_lead, v_rel)))
+        or d_rel <= 0.0 or v_lead < 0.35 or v_rel < 0.15):
+      self._reset_trend()
+      return False
+    if radar_ns is not None:
+      if radar_ns <= 0:
+        self._reset_trend()
+        return False
+      if self._trend_radar_ns is not None:
+        dt_ns = radar_ns - self._trend_radar_ns
+        if dt_ns == 0:
+          return self.trend_ready  # ignore cached radar frame
+        if not 0 < dt_ns <= 150_000_000:
+          self._reset_trend()
+          return False
+    if self._trend_track_id != track_id or self._trend_frames == 0:
+      self._trend_track_id = track_id
+      self._trend_radar_ns = radar_ns
+      self._trend_d0 = d_rel
+      self._trend_last_d = d_rel
+      self._trend_frames = 1
+      self.trend_ready = False
+      return False
+    if d_rel < self._trend_last_d - 0.05 or d_rel - self._trend_last_d > 1.5:
+      self._reset_trend()
+      return False
+    self._trend_radar_ns = radar_ns
+    self._trend_last_d = d_rel
+    self._trend_frames += 1
+    self.trend_ready = (self._trend_frames >= 3 and (d_rel - self._trend_d0) >= 0.25)
+    return self.trend_ready
 
   def _refresh_config(self):
     if self._cfg_cnt % 20 == 0:
@@ -1201,6 +1259,8 @@ class LeadPullawayLaunchController:
   def reset(self):
     self._relax_a = None
     self._from_stop = False
+    self._radar_ns = None
+    self._cached_lead = False
     self._track = None
     self._confirm_s = 0.0
     self._active = False
@@ -1210,7 +1270,8 @@ class LeadPullawayLaunchController:
   def update(self, v_ego: float, engaged: bool, sensors_valid: bool, red_light_blocking: bool,
              lead_present: bool, d_rel: float, v_lead: float, v_rel: float,
              mpc_a: float, mpc_should_stop: bool, e2e_a: float, dt: float = DT_MDL,
-             op_active: bool | None = None, track_id: int = -1, p4_blocked: bool | None = None) -> tuple[bool, float]:
+             op_active: bool | None = None, track_id: int = -1, p4_blocked: bool | None = None,
+             radar_ns: int | None = None) -> tuple[bool, float]:
     self._refresh_config()
     p = self._profile
     if p4_blocked is None:
@@ -1230,6 +1291,15 @@ class LeadPullawayLaunchController:
       self.reset()
       return False, 0.0
 
+    # A cached target cannot establish motion or build a larger launch ramp.
+    if radar_ns is not None:
+      if radar_ns <= 0 or (self._radar_ns is not None and not 0 <= radar_ns - self._radar_ns <= 150_000_000):
+        self.reset()
+        return False, 0.0
+      self._cached_lead = self._radar_ns == radar_ns
+      if self._cached_lead and not self._active:
+        return False, 0.
+      self._radar_ns = radar_ns
     self._track = (track_id, d_rel, v_rel)
     if not self._active:
       if (v_ego <= LEAD_LAUNCH_TRIGGER_MAX_V
@@ -1239,10 +1309,16 @@ class LeadPullawayLaunchController:
         if not self._confirm_s:
           self._from_stop = 0 <= v_ego < 0.3
         self._confirm_s += dt
-        if self._confirm_s >= p["confirm_s"]:
+        # Even the fastest preset needs a second fresh radar observation from rest.
+        # If passive pre-observation already confirmed sustained lead opening of this track, use trend_confirm_s.
+        trend_ok = self.trend_ready and self._trend_track_id == track_id
+        base_confirm = p.get("trend_confirm_s", p["confirm_s"]) if trend_ok else p["confirm_s"]
+        minimum = max(base_confirm, 2 * dt) if radar_ns is not None and self._from_stop else base_confirm
+        if self._confirm_s >= minimum:
           self._active = True
           self._elapsed_s = 0.0
-          self._a_cmd = max(p["a_start"], e2e_a)
+          self._reset_trend()
+          self._a_cmd = p["a_start"] if self._from_stop and radar_ns is not None else max(p["a_start"], e2e_a)
           return True, self._a_cmd
       else:
         self._confirm_s = 0.0
@@ -1255,7 +1331,12 @@ class LeadPullawayLaunchController:
       self.reset()
       return False, 0.0
 
-    self._a_cmd = min(p["a_max"], self._a_cmd + p["jerk"] * dt)
+    # Until actual ego movement, hold the initial assist. Never accumulate
+    # acceleration while waiting for the vehicle to respond.
+    if self._from_stop and self._radar_ns is not None and v_ego < .3:
+      self._a_cmd = p["a_start"]
+    elif not self._cached_lead:
+      self._a_cmd = min(p["a_max"], self._a_cmd + p["jerk"] * dt)
     return True, self._a_cmd
 
   def follow_relax(self, v_ego: float, engaged: bool, red_light_blocking: bool, lead_present: bool,
@@ -1267,6 +1348,7 @@ class LeadPullawayLaunchController:
     it is withdrawn at once (back to MPC) when the lead stops pulling away or the stop check fails."""
     p = self._profile
     off = (not self._active or not self._from_stop or not single_lead_valid
+           or (self._radar_ns is not None and v_ego < .3)
            or not all(map(math.isfinite, (v_ego, d_rel, v_lead, v_rel, mpc_a, e2e_a, a_lead, dt)))
            or not 0 < dt <= 0.15 or mpc_a < LEAD_LAUNCH_MPC_MIN_A
            or not engaged or red_light_blocking or self._p4_blocked or not lead_present or mpc_should_stop
@@ -1283,7 +1365,7 @@ class LeadPullawayLaunchController:
     gap = LEAD_RELAX_STANDOFF + LEAD_RELAX_TGAP[self._level] * v_ego
     target = min(LEAD_RELAX_KP_GAP * (d_rel - gap) + LEAD_RELAX_KP_VREL * v_rel, e2e_a, p["a_max"])
     start = mpc_a if self._relax_a is None else self._relax_a
-    self._relax_a = min(target, start + p["jerk"] * dt)
+    self._relax_a = min(target, start if self._cached_lead else start + p["jerk"] * dt)
     if self._relax_a <= mpc_a:
       self._relax_a = mpc_a
       return False, mpc_a

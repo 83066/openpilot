@@ -1,4 +1,4 @@
-"""Offline shape check for one tightly cropped illuminated arrow. No lane association."""
+"""Offline shape check for one tightly cropped illuminated arrow. Compare with CAN only for annotated lanes and aligned timestamps (seconds)."""
 
 
 def direction(rgb):
@@ -42,11 +42,59 @@ def direction(rgb):
   return best if best != "down" and scores[best] >= .72 and scores[best]-scores[second] >= .15 else "unknown"
 
 
+def review_head(rgb, *, can_color, can_ts, image_ts, lane=None, ego_lane=None, movement=None):
+  """Offline only. Lane IDs must come from a verified annotation, never from lamp position."""
+  import math
+  arrow = direction(rgb)
+  pixels = [(r, g) for row in rgb for r, g, b in row if max(r, g) >= 100 and max(r, g) > b + 50]
+  color = "unknown"
+  if len(pixels) >= 30:
+    votes = {"red": sum(r > 2*g for r, g in pixels), "green": sum(g > 2*r for r, g in pixels),
+             "yellow": sum(.7*r <= g <= 1.2*r for r, g in pixels)}
+    best = max(votes, key=votes.get)
+    if votes[best] >= .9 * len(pixels):
+      color = best
+  result = dict(arrow=arrow, color=color, association="unknown", comparison="unknown")
+  if not all(math.isfinite(t) and t > 0 for t in (can_ts, image_ts)) or abs(can_ts-image_ts) > .15:
+    result["comparison"] = "unaligned"
+    return result
+  if lane in (None, "", "unknown") or ego_lane in (None, "", "unknown"):
+    return result
+  if lane != ego_lane:
+    result["association"] = "other_lane"
+    return result
+  if movement not in ("straight", "left", "right") or arrow == "unknown":
+    return result
+  if arrow != movement:
+    result["association"] = "other_direction"
+    return result
+  result["association"] = "ego"
+  if color != "unknown" and can_color in ("red", "green", "yellow"):
+    result["comparison"] = "match" if color == can_color else "conflict"
+  return result
+
+
 if __name__ == "__main__":
-  import sys
+  import argparse
+  import json
   from PIL import Image
-  for filename in sys.argv[1:]:
+
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("files", nargs="+")
+  parser.add_argument("--lane")
+  parser.add_argument("--ego-lane")
+  parser.add_argument("--movement", choices=["left", "right", "straight"])
+  parser.add_argument("--can-color", default="unknown")
+  parser.add_argument("--can-ts", type=float, default=0.)
+  parser.add_argument("--image-ts", type=float, default=0.)
+  args = parser.parse_args()
+  for filename in args.files:
     with Image.open(filename) as image:
       image = image.convert("RGB")
       image.thumbnail((128, 128))
-      print(filename, direction([[image.getpixel((x, y)) for x in range(image.width)] for y in range(image.height)]))
+      rgb = [[image.getpixel((x, y)) for x in range(image.width)] for y in range(image.height)]
+      if not (args.can_ts or args.image_ts):
+        print(filename, direction(rgb))
+      else:
+        print(json.dumps(dict(file=filename, **review_head(rgb, can_color=args.can_color, can_ts=args.can_ts,
+                         image_ts=args.image_ts, lane=args.lane, ego_lane=args.ego_lane, movement=args.movement))))

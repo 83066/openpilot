@@ -47,13 +47,15 @@ def brake_trace(radar, candidates, corner, center, hybrid, target, model_ns):
     pass
 
 
-def launch_trace(model_ns, radar, p4_ok, blocked, valid, signal, single, source, mpc_a, mpc_stop, model_a, launch, relax):
+def launch_trace(model_ns, radar, p4_ok, blocked, valid, signal, single, source, mpc_a, mpc_stop, model_a, launch, relax,
+                 *, green=False, model_stop=False, sid=0, reason=None, wait_s=0., trend=False):
   """Record simultaneous gates, without treating any one as the sole cause."""
   try:
     trace = dict(model_ns=int(model_ns), front_frames=radar.front_frame, p4_ok=bool(p4_ok),
                  blocked=bool(blocked), sensors_ok=bool(valid), signal=bool(signal), single=bool(single),
                  source=str(source), mpc_a=float(mpc_a), mpc_stop=bool(mpc_stop), model_a=float(model_a),
-                 launch=bool(launch), relax=bool(relax))
+                 launch=bool(launch), relax=bool(relax), green=bool(green), model_stop=bool(model_stop),
+                 sid=int(sid), green_block=reason, wait_s=round(wait_s, 3), trend=bool(trend))
     mirror(json.dumps({"launch": trace}, allow_nan=False, separators=(",", ":")).encode(), "0.0.0.0")
   except (TypeError, AttributeError, ValueError, OverflowError):
     pass

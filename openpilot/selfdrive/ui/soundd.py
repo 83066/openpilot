@@ -160,11 +160,13 @@ class Soundd(QuietMode):
     current_alert_played_once = self.current_alert == AudibleAlert.none or self.current_sound_frame >= len(self.loaded_sounds[self.current_sound])
     # let looping sounds finish the current loop instead of cutting off mid tone
     if new_alert == AudibleAlert.none and self.current_alert != AudibleAlert.none and sound_list[self.current_alert][1] is None:
-      if current_alert_played_once:
-        self.pending_stop = True
-      else:
+      # A short warning may clear before the first audio callback. Finish
+      # the current tone once, allowing a new warning to preempt it.
+      if self.current_sound_frame > 0 and self.current_sound_frame % len(self.loaded_sounds[self.current_sound]) == 0:
         self.current_alert = AudibleAlert.none
-        self.current_sound_frame = 0
+        self.pending_stop = False
+      else:
+        self.pending_stop = True
       return
     self.pending_stop = False
     if self.current_alert != new_alert and (new_alert != AudibleAlert.none or current_alert_played_once):

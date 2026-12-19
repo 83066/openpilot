@@ -51,6 +51,32 @@ class TestStopProfile(unittest.TestCase):
     # The constant-decel onset alone (a_onset -0.75) gave 60.6 m here; with aEgo +1.0 and the delay it is ~66 m.
     self.assertGreater(run("red_accelerating_30kph")["brake_start_m"], 64.0)
 
+  def test_late_steady_red_stops_before_line(self):
+    r = run("late_steady_red_54m")
+    self.assertFalse(r["crossed_red"])
+    self.assertGreater(r["stop_margin_m"], 0.)
+    self.assertGreaterEqual(r["min_cmd"], -2.6)
+
+  def test_d1_late_approach_requests_braking_before_sixty_seconds(self):
+    out, _ = replay_window("d1_late_red_stop")
+    self.assertTrue(any(59.86 < t < 60 and a < 0 for t, a, _, _ in out))
+    # Do not count the earlier brief reversal followed by 2 s of green.
+    r = run("d1_late_red_stop")
+    self.assertEqual(r["brake_start_m"], r["last_brake_m"])
+    self.assertGreater(r["last_brake_m"], 18.)
+
+  def test_passed_line_does_not_replay_recorded_distance(self):
+    sc = sim.Scenario("passed", 10., 10., .5, [sim.Frame(.1, sim.RED, -5., raw=20)])
+    r = sim.run(sc, TeslaTlsscController, trace=True)
+    self.assertIn("light=0 d=254.0", r["rows"][-1])
+
+  def test_fast_confirmation_requires_independent_consistent_frames(self):
+    for ts, dist, armed in [(100., 40., False), (100.05, 25., False), (100.05, 39., True)]:
+      c, sm = make_controller()
+      c.update(sm, 14., 0., False, now=100., tlssc_data=tl(100., sim.RED, 40.))
+      c.update(sm, 14., 0., False, now=100.05, tlssc_data=dict(tl(ts, sim.RED, dist), ts=ts))
+      self.assertEqual(c.red_active, armed)
+
   def test_recorded_red_at_line_is_unchanged(self):
     r = run("d1_red_at_line_crossing")
     self.assertGreater(r["min_a"], -1.7)  # the signal-history refactor alone gives -1.62 here, the port adds nothing
@@ -98,6 +124,40 @@ class TestSessions(unittest.TestCase):
     self.assertEqual(ctl.launch_session, 1)
     hold_at_red(ctl, sm, t)
     self.assertEqual(ctl.session_id, 2)
+    self.assertEqual(ctl.approach_id, 1)
+    self.assertEqual(ctl.launch_session, 1)
+
+  def test_integrated_motion_and_missing_snapshot(self):
+    c, sm = make_controller()
+    for i in range(6):
+      t = 100. + i*.05
+      c.update(sm, 10., 0., False, now=t, tlssc_data=dict(frame(t, sim.RED, 40.-.5*i), ts=t))
+    self.assertTrue(c.braking)
+    initial = c._dist_now(10., t)
+    for j, speed in enumerate((9., 8., 7.), 1):
+      a, _ = c.update(sm, speed, 0., False, now=t+j*.1, tlssc_data={})
+      self.assertLess(a, 0.)
+    self.assertAlmostEqual(c._dist_now(7., t+.3), initial - 2.55)
+    c.update(sm, 7., 0., False, now=t+.61, tlssc_data={})
+    self.assertFalse(c.red_active)
+
+  def test_dark_outlier_cannot_replace_or_ratchet_line(self):
+    c, sm = make_controller()
+    t = hold_at_red(c, sm)
+    for i, dist in enumerate([18., 0., 0., 0., 0.], 1):
+      ts = t + i*.05
+      _, stop = c.update(sm, 0., -1.5, False, now=ts, tlssc_data=dict(frame(ts, sim.NONE, dist), ts=ts))
+      self.assertTrue(stop)
+      self.assertTrue(2. <= c._dist_now(0., ts) <= 3.)
+
+  def test_different_intersection_after_green_has_new_approach(self):
+    c, sm = make_controller()
+    t = hold_at_red(c, sm)
+    for i in range(1, 22):
+      ts = t + .05*i
+      light, d = (sim.GREEN, 3.) if i <= 10 else (sim.RED, 50.)
+      c.update(sm, 0., 0., False, now=ts, tlssc_data=dict(frame(ts, light, d), ts=ts))
+    self.assertEqual(c.approach_id, 2)
 
   def test_dropout_inside_one_stop_keeps_the_session(self):
     ctl, sm = make_controller()
@@ -125,6 +185,43 @@ class TestQueue(unittest.TestCase):
 
 
 class TestLaunchHold(unittest.TestCase):
+  def test_near_lead_lost_on_confirmed_green(self):
+    for key in ("leadOne", "leadTwo"):
+      ctl, sm = make_controller()
+      lead = getattr(sm["radarState"], key)
+      lead.dRel, lead.vLead = 4., 0.
+      for i in range(24):
+        t = 100. + i * .05
+        sm.stamp(t)
+        lead.present = i < 15
+        data = dict(frame(t, sim.RED if i < 10 else sim.GREEN, 3.), ts=t)
+        _, stop = ctl.update(sm, 0., 0., False, now=t, tlssc_data=data)
+        if i >= 15:
+          self.assertFalse(stop)  # confirmed green, base planner still owns motion
+          self.assertEqual(ctl.launch_assist(0., .1, allowed=True)[0], i == 23)
+
+  def test_radar_clear_requires_continuous_source_frames(self):
+    for fault in ("cached", "error", "gap", "return", "backwards"):
+      ctl, sm = make_controller()
+      radar = sm["radarState"]
+      radar.leadOne.dRel = 4.
+      for i in range(11):
+        t = 100. + i * .05
+        ctl.now = t
+        sm.stamp(t)
+        radar.leadOne.present = i == 0 or (fault == "return" and i == 7)
+        radar.radarErrors.canError = fault == "error" and i == 7
+        if fault == "cached" and i > 0:
+          sm.logMonoTime["radarState"] = 100_040_000_000
+        if fault == "gap" and 5 <= i <= 7:
+          continue
+        if fault == "backwards" and i == 7:
+          sm.logMonoTime["radarState"] -= 100_000_000
+        ctl._update_near_lead(sm)
+        self.assertTrue(ctl.near_lead_blocked, fault)
+      ctl.reset()
+      self.assertFalse(ctl.near_lead_blocked)
+
   def test_green_with_nobody_ahead_launches_at_once(self):
     self.assertLessEqual(run("green_no_lead")["launch_t"], 0.35)
 
@@ -139,14 +236,15 @@ class TestLaunchHold(unittest.TestCase):
     self.assertLessEqual(r["launch_t"], 2.8)
 
 
-def replay_window(name, model=None):
+def replay_window(name, model=None, sensors=None):
   """Open-loop: recorded speed/accel, 0x25D frames and driving-model action into the controller."""
   import json
   from openpilot.selfdrive.controls.lib.tesla_tl_shadow import decode_25d
-  rows = json.loads(sim.FIXTURE.read_text())["windows"][name]
+  rows = sorted(json.loads(sim.FIXTURE.read_text())["windows"][name], key=lambda r: r["t"])
   ctl, sm = make_controller()
   act = SimpleNamespace(shouldStop=False, desiredAcceleration=0.0)
-  sm["modelV2"] = SimpleNamespace(action=act)
+  if "ma" in rows[0]:
+    sm["modelV2"] = SimpleNamespace(action=act)
   lead = sm["radarState"].leadOne
   data, out, first_green = None, [], None
   for r in rows:
@@ -156,9 +254,14 @@ def replay_window(name, model=None):
               "vL": f["v_light"]}
       if first_green is None and f["light"] == sim.GREEN and f["dist"] < 240:
         first_green = r["t"]
+    sm.stamp(r["t"])
     m = model(r) if model else r
-    act.shouldStop, act.desiredAcceleration = bool(m["mstop"]), m["ma"]
-    lead.present, lead.dRel, lead.vLead = r["ld"] > 0, r["ld"], r["lv"]
+    if "ma" in m:
+      act.shouldStop, act.desiredAcceleration = bool(m["mstop"]), m["ma"]
+    if "ld" in r:
+      lead.present, lead.dRel, lead.vLead = r["ld"] > 0, r["ld"], r["lv"]
+    if sensors:
+      sensors(sm, r)
     sm["carState"].aEgo = r["a"]
     if data is not None:
       accel, _ = ctl.update(sm, r["v"], 0.0, False, now=r["t"], tlssc_data=data)
@@ -169,12 +272,40 @@ def replay_window(name, model=None):
 class TestGreenReversal(unittest.TestCase):
   WINDOW = "d3_follow_launch_red_flicker"  # 000000d3: queue at red, GREEN at 12 m, RED frames at 10-8 m 2.3 s later
 
-  def test_real_red_flicker_after_green_does_not_brake_the_follow_launch(self):
+  def test_d3_single_reversal_debounced_but_sustained_red_rearms(self):
     out, green = replay_window(self.WINDOW)
     after = [x for x in out if x[0] > green]
     self.assertTrue(any(x[2] for x in after))
-    self.assertGreaterEqual(min(x[1] for x in after), 0.0)
+    self.assertTrue(all(x[1] >= 0 for x in after if x[2]))
+    self.assertTrue(any(x[1] < 0 and x[3] for x in after if x[0] >= 528.44))
     self.assertTrue(any(x[1] < 0 for x in out if x[0] < green))  # the red stop before it is still braked
+
+  def test_d3_only_eases_braking_during_corroborated_green(self):
+    def commands(**kwargs):
+      out, _ = replay_window(self.WINDOW, **kwargs)
+      return {t: a for t, a, _, _ in out if 529.56 <= t < 530.0}
+
+    normal = commands()
+    self.assertTrue(all(a < 0 for a in normal.values()))
+    self.assertGreater(normal[529.971], -1.0)
+    for fault in ("model_stop", "second", "radar", "stale", "no_lead"):
+      def inhibit(sm, row):
+        if row["t"] < 529.56:
+          return
+        if fault == "model_stop":
+          sm["modelV2"].action.shouldStop = True
+        elif fault == "second":
+          sm["radarState"].leadTwo.present = True
+        elif fault == "radar":
+          sm["radarState"].radarErrors.canError = True
+        elif fault == "stale":
+          sm.logMonoTime["radarState"] = 0
+        else:
+          sm["radarState"].leadOne.present = False
+
+      blocked = commands(sensors=inhibit)
+      self.assertEqual(normal[529.561], blocked[529.561])
+      self.assertLess(blocked[529.971], -1.2, fault)
 
   def test_the_same_red_counts_when_the_model_also_stops(self):
     out, green = replay_window(self.WINDOW, model=lambda r: {**r, "mstop": 1, "ma": -0.5} if r["t"] > 528.0 else r)
@@ -408,6 +539,7 @@ class TestAntiStallReleases(unittest.TestCase):
     # Lead pulls away while red is still shown at 9 m -> TLSSC must not drag at -0.35 m/s^2
     sm["radarState"].leadOne = SimpleNamespace(present=True, dRel=5.0, vLead=1.2)
     t += 0.05
+    sm.stamp(t)
     accel, stop = ctl.update(sm, 0.0, -0.35, False, now=t, tlssc_data=frame(t, sim.RED, 9.0))
     self.assertEqual((accel, stop), (2.0, False))
     self.assertTrue(ctl.red_active)  # stays armed for the stop line ahead
@@ -423,6 +555,140 @@ class TestAntiStallReleases(unittest.TestCase):
     self.assertGreaterEqual(a_cmd, 0.5)
     ok_abort, _ = ctl.launch_assist(0.0, -0.7, allowed=True)
     self.assertFalse(ok_abort)
+
+
+class TestGreenModelWait(unittest.TestCase):
+  def start(self, level=1):
+    from openpilot.selfdrive.controls.lib.tesla_custom_config import LAUNCH_PROFILES
+    c, sm = make_controller()
+    c.launch_profile = LAUNCH_PROFILES[level]
+    t = hold_at_red(c, sm)
+    for i in range(1, 8):
+      now = t + .05*i
+      sm.stamp(now)
+      c.update(sm, 0., 0., False, now=now, tlssc_data=dict(frame(now, sim.GREEN, 3.), ts=now))
+      self.assertEqual(c.launch_assist(0., -.1, allowed=True, model_stop=True, model_ns=i, model_a=-.1), (False, 0.))
+    self.assertIsNotNone(c.launch_wait)
+    self.assertEqual(c.launch_accel, 0.)
+    self.assertEqual(c._ui_chime_seq, 0)
+    return c, sm, now
+
+  def test_wait_then_ramp_only_after_motion(self):
+    for level in range(3):
+      c, sm, t = self.start(level)
+      a0 = c.launch_profile["a_start"]
+      for stamp, a, expected in [(7, .2, False), (8, -.1, False), (9, .2, True), (10, .2, True)]:
+        t += .05
+        sm.stamp(t)
+        c.update(sm, 0., 0., False, now=t, tlssc_data=dict(frame(t, sim.GREEN, 3.), ts=t))
+        self.assertEqual(c.launch_assist(0., a, allowed=True, model_ns=stamp, model_a=a), (expected, a0 if expected else 0.))
+      self.assertEqual(c._ui_chime_seq, 1)
+      self.assertGreater(c.launch_assist(.4, .2, allowed=True)[1], a0)
+      self.assertFalse(c.launch_assist(.4, .2, allowed=True, model_stop=True, model_ns=11)[0])
+      self.assertFalse(c.launch_assist(0., .2, allowed=True, model_ns=12, model_a=.2)[0])
+
+  def test_wait_cancellation_is_terminal(self):
+    for case in ("timeout", "stop_return", "dark", "driver", "veto", "near", "p4", "session", "old_model",
+                 "cached_green", "moving", "hard_brake", "missing"):
+      c, sm, t = self.start()
+      for i in range(1, 24):
+        t += .05
+        sm.stamp(t)
+        sm["carState"].gasPressed = case == "driver"
+        light = {"stop_return": sim.RED, "dark": sim.NONE}.get(case, sim.GREEN)
+        ts = t-i*.05 if case == "cached_green" else t
+        data = dict(frame(ts, light, 3.), ts=ts)
+        v = .4 if case == "moving" else 0.
+        c.update(sm, v, 0., False, now=t, tlssc_data={} if case == "missing" else data)
+        if case == "session":
+          c.session_id += 1
+        if case == "p4":
+          c.p4_lead = SimpleNamespace(get=lambda: (3., 0.))
+        if case == "near":
+          c.near_lead_blocked = True
+        stop = (case == "timeout" and i < 22) or (case == "cached_green" and i < 14)
+        ok, _ = c.launch_assist(v, .1, allowed=case != "veto", model_stop=stop,
+                                model_ns=6 if case == "old_model" else 7+i, model_a=-.8 if case == "hard_brake" else .1)
+        self.assertFalse(ok, case)
+      self.assertIsNone(c.launch_wait)
+      self.assertFalse(c.launch_active)
+      self.assertEqual(c._ui_chime_seq, 0)
+
+
+class TestLaunchAndSignalIntegrity(unittest.TestCase):
+  def test_cached_red_and_repeated_time_cannot_arm(self):
+    c, sm = make_controller()
+    data = frame(100., sim.RED, 20.)
+    for i in range(20):
+      c.update(sm, 8., 0., False, now=100+i*.05, tlssc_data=data)
+      self.assertFalse(c.red_active)
+    c.update(sm, 8., 0., False, now=101., tlssc_data=frame(101., sim.RED, 12.))
+    self.assertTrue(c.red_active)
+
+  def test_unconfirmed_green_never_shields_following_red(self):
+    for valid in (0, 1):
+      c, sm = make_controller()
+      sm["modelV2"] = SimpleNamespace(action=SimpleNamespace(shouldStop=False, desiredAcceleration=.5))
+      c.update(sm, 8., 0., False, now=100., tlssc_data=dict(frame(100., sim.GREEN, 42.), vL=valid))
+      for i in range(1, 21):
+        t = 100. + i*.05
+        sm.stamp(t)
+        a, _ = c.update(sm, 8., 0., False, now=t, tlssc_data=frame(t, sim.RED, 42-2*(i//5)))
+        self.assertFalse(c.red_reversal_ignored)
+      self.assertTrue(c.red_active)
+      self.assertLess(a, 0.)
+
+  def test_loss_and_stale_map_preserve_stop_until_confirmed_green(self):
+    c, sm = make_controller()
+    t = hold_at_red(c, sm)
+    sm["liveMapDataSP"] = SimpleNamespace(speedLimitValid=True, speedLimit=30.)
+    for data in ({}, frame(90., sim.RED, 3.), dict(frame(t+.75, sim.RED, 3.), ctrl_access=1, map_ts=70., fused_lim_kph=110.)):
+      t += .25
+      self.assertEqual(c.update(sm, 0., -1.5, False, now=t, tlssc_data=data), (-1.5, True))
+      self.assertTrue(c.red_latched)
+    for i in range(1, 5):
+      c.update(sm, 0., -1.5, False, now=t+i*.25, tlssc_data=frame(t+i*.25, sim.GREEN, 3.))
+    self.assertFalse(c.red_latched)
+
+  def test_cached_queue_cannot_suppress_red(self):
+    for fault in ("age", "invalid", "canError"):
+      c, sm = make_controller()
+      sm["radarState"].leadOne = SimpleNamespace(present=True, dRel=9., vLead=0.)
+      sm["radarState"].radarErrors.canError = fault == "canError"
+      sm.healthy = fault != "invalid"
+      for i in range(20):
+        t = 100. + i*.05
+        sm.stamp(t-1 if fault == "age" else t)
+        a, _ = c.update(sm, 8., 0., False, now=t, tlssc_data=frame(t, sim.RED, 40.-2*(i//5)))
+      self.assertFalse(c.queue_owned)
+      self.assertLess(a, 0.)
+
+  def test_cached_jump_projects_once_and_never_becomes_confirmed(self):
+    c, sm = make_controller()
+    for t, d in [(100., 32.), (100.25, 30.)]:
+      c.update(sm, 8., 0., False, now=t, tlssc_data=frame(t, sim.RED, d))
+    for i in range(1, 22):
+      c.update(sm, 8., 0., False, now=100.25+i*.05, tlssc_data=dict(frame(100.3, sim.RED, 110.), ts=100.3))
+      self.assertAlmostEqual(c.last_dist, 30.-.4*i)
+
+  def test_moving_latch_rejects_single_cached_far_jump(self):
+    c, sm = make_controller()
+    for t in (100., 100.25):
+      c.update(sm, 5., 0., False, now=t, tlssc_data=frame(t, sim.RED, 16.))
+    for i in range(20):
+      c.update(sm, 5., 0., False, now=100.5+i*.05, tlssc_data=blind(100.5, 85.))
+      self.assertTrue(c.red_latched)
+
+  def test_new_5d9_target_vetoes_running_assist(self):
+    c, sm = make_controller()
+    t = hold_at_red(c, sm)
+    for i in range(1, 5):
+      c.update(sm, 0., 0., False, now=t+.25*i, tlssc_data=frame(t+.25*i, sim.GREEN, 3.))
+    self.assertTrue(c.launch_assist(0., .2, allowed=True)[0])
+    c.p4_lead = SimpleNamespace(get=lambda: (3., 0.))
+    self.assertFalse(c.launch_assist(0., .2, allowed=True)[0])
+    c.p4_enabled = False
+    self.assertFalse(c.p4_blocks_launch(0.))
 
 
 class TestP4LeadRelay(unittest.TestCase):

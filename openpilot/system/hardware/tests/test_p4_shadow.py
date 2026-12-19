@@ -104,10 +104,13 @@ class TestP4Shadow(unittest.TestCase):
   def test_launch_trace(self):
     with patch.object(p4_diag, "mirror") as send:
       p4_diag.launch_trace(99, SimpleNamespace(front_frame=45), False, True, True, False,
-                           False, "lead1", .07, False, .46, False, False)
+                           False, "lead1", .07, False, .46, False, False, model_stop=True, reason="p4", wait_s=.1234)
       buf = p4_diag.HEADER.pack(100, 0, bytes(4)) + send.call_args.args[0]
       row = p4_diag.Tracker().packet(buf)[0]
       self.assertEqual(row["event"], "p4_launch")
       self.assertTrue(row["launch"]["blocked"])
       self.assertFalse(row["launch"]["single"])
       self.assertEqual(row["launch"]["mpc_a"], .07)
+      self.assertEqual(row["launch"]["green_block"], "p4")
+      self.assertTrue(row["launch"]["model_stop"])
+      self.assertEqual(row["launch"]["wait_s"], .123)

@@ -64,3 +64,11 @@ class TestMadsChime(unittest.TestCase):
     self.tick(A.none, True)
     self.assertEqual(self.sound.current_sound_frame, 4096)
     self.assertFalse(self.sound._mads_chime_active)
+
+  def test_short_warning_survives_until_audio_callback(self):
+    self.tick(A.warningImmediateSystem, False)
+    self.tick(A.none, False)
+    size = len(self.sound.loaded_sounds[A.warningImmediateSystem])
+    self.assertTrue(self.sound.get_sound_data(size).any())
+    self.assertEqual(self.sound.current_alert, A.none)
+    self.assertFalse(self.sound.get_sound_data(4096).any())

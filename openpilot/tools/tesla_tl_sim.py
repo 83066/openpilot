@@ -116,7 +116,8 @@ def _decode(hex_payload):
 
 
 def recorded(name: str, fixture: Path = FIXTURE) -> Scenario:
-  rows = json.loads(fixture.read_text())["windows"][name]
+  # Interleaved CAN/carState events in the fixture can be a few ms out of order.
+  rows = sorted(json.loads(fixture.read_text())["windows"][name], key=lambda r: r["t"])
   t0, x, last_t, frames, vmax = rows[0]["t"], 0.0, rows[0]["t"], [], 0.0
   green_t = None
   for r in rows:
@@ -156,6 +157,9 @@ def flashing(t_from: float, t_to: float, period: float = 1.0, dark: int = OFF):
 def scenarios() -> dict[str, Scenario]:
   kph = 1 / 3.6
   s = {name: recorded(name) for name in json.loads(FIXTURE.read_text())["windows"]}
+  # Counterfactual: steady red rather than the real window's contradictory green.
+  s["late_steady_red_54m"] = Scenario("late_steady_red_54m", 14.44, 14.44, 15.0,
+                                      synthetic_frames([(0.0, RED)], 54.0, 15.0, hz=20.0))
   # Steady 50 km/h, red seen at 130 m and held: coast first, then brake.
   s["red_50kph_from_130m"] = Scenario("red_50kph_from_130m", 50 * kph, 50 * kph, 25.0,
                                       synthetic_frames([(0.0, RED)], 130.0, 25.0))
@@ -219,8 +223,13 @@ def run(sc: Scenario, controller_cls, trace: bool = False) -> dict:
     ctl.p4_lead = p4
   cs = SimpleNamespace(gasPressed=False, brakePressed=False, aEgo=sc.a0, vEgo=sc.v0)
   lead_ns = SimpleNamespace(present=False, dRel=0.0, vLead=0.0, aLeadK=0.0)
-  sm = {"carState": cs, "selfdriveState": SimpleNamespace(enabled=True),
-        "controlsState": SimpleNamespace(forceDecel=False), "radarState": SimpleNamespace(leadOne=lead_ns)}
+  class SimInputs(dict):
+    def all_checks(self, keys):
+      return all(k in self.logMonoTime for k in keys)
+
+  errors = SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False)
+  sm = SimInputs({"carState": cs, "selfdriveState": SimpleNamespace(enabled=True),
+        "controlsState": SimpleNamespace(forceDecel=False), "radarState": SimpleNamespace(leadOne=lead_ns, radarErrors=errors)})
 
   x, v, a_act, a_plan = 0.0, sc.v0, sc.a0, sc.a0
   pipe = deque([sc.a0] * int(round(ACT_DELAY_S / DT)))
@@ -229,9 +238,11 @@ def run(sc: Scenario, controller_cls, trace: bool = False) -> dict:
   fi, data, p4_next = 0, None, 0.0
   out = {"min_a": 0.0, "min_cmd": 0.0, "max_jerk": 0.0, "coast_s": 0.0, "coast_start_m": None, "brake_start_m": None,
          "stop_margin_m": None, "launch_t": None, "move_t": None, "queue_owned_s": 0.0, "gap_min_m": None,
-         "crossed_red": False, "max_v_kph": v * 3.6, "max_jerk_t": None,
+         "crossed_red": False, "crossing_kph": None, "max_v_kph": v * 3.6, "max_jerk_t": None,
          "coast_min_cmd": None}
   rows, jerk_hist, t, active_line = [], deque(maxlen=5), 0.0, None
+  was_braking = False
+  out["last_brake_m"] = None
   steps = int(round(sc.duration / DT))
   for _ in range(steps):
     t = round(t + DT, 6)
@@ -261,12 +272,16 @@ def run(sc: Scenario, controller_cls, trace: bool = False) -> dict:
       fi += 1
       # Past a line by more than a car length Tesla stops reporting it (the next point or nothing follows).
       passed = f.line is not None and f.line - x < -2.0
-      dist = f.raw if f.line is None or passed else int(min(max(round(f.line - x), 0), 239))
-      if f.line is not None and not passed:
+      if passed:
+        data = {"ts": f.t, "sm": 0, "ctype": 0, "dist": 254., "light": NONE, "vL": 0}
+        continue
+      dist = f.raw if f.line is None else int(min(max(round(f.line - x), 0), 239))
+      if f.line is not None:
         active_line = f.line
       data = {"ts": f.t, "sm": f.sm, "ctype": f.ctype, "dist": float(dist), "light": f.light, "vL": f.v_light,
               "ctrl_access": 0, "road_class": 0, "fused_lim_kph": 50.0}
 
+    sm.logMonoTime = {"radarState": int((t-.01)*1e9)}
     cs.vEgo, cs.aEgo = v, a_act
     a_prev = a_plan
     if data is None:
@@ -320,14 +335,20 @@ def run(sc: Scenario, controller_cls, trace: bool = False) -> dict:
       out["coast_min_cmd"] = a_tl if out["coast_min_cmd"] is None else min(out["coast_min_cmd"], a_tl)
       if out["coast_start_m"] is None and active_line is not None:
         out["coast_start_m"] = active_line - x
-    if ctl.braking and out["brake_start_m"] is None and active_line is not None:
-      out["brake_start_m"] = active_line - x
+    if ctl.braking and not was_braking and active_line is not None:
+      out["last_brake_m"] = active_line - x
+      if out["brake_start_m"] is None:
+        out["brake_start_m"] = active_line - x
+    was_braking = ctl.braking
     if getattr(ctl, "queue_owned", False):
       out["queue_owned_s"] += DT
     if v < 0.05 and out["stop_margin_m"] is None and active_line is not None and t > 0.5 and ctl.red_active:
       out["stop_margin_m"] = active_line - x
-    if active_line is not None and x_prev <= active_line < x and data and data["light"] == RED:
-      out["crossed_red"] = True
+    if active_line is not None and x_prev <= active_line < x and data:
+      if data["light"] == RED:
+        out["crossed_red"] = True
+      if ctl.red_active and out["crossing_kph"] is None:
+        out["crossing_kph"] = v * 3.6
     if sc.green_t is not None and t >= sc.green_t and v > 0.5 and out["move_t"] is None:
       out["move_t"] = t
     if trace:
@@ -350,7 +371,7 @@ def fmt(v, nd=2):
 def compare(base_source="HEAD"):
   new_cls, old_cls = load_controller(), load_controller(base_source)
   cols = ("min_a", "max_jerk", "coast_s", "coast_start_m", "brake_start_m", "stop_margin_m", "queue_owned_s",
-          "gap_min_m", "launch_t", "move_t", "crossed_red")
+          "gap_min_m", "launch_t", "move_t", "crossed_red", "crossing_kph", "last_brake_m")
   print(f"{'scenario':32s} {'ctl':4s} " + " ".join(f"{c:>13s}" for c in cols))
   results = {}
   for name, sc in scenarios().items():

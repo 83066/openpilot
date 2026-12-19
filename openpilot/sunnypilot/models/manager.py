@@ -8,6 +8,7 @@ See the LICENSE.md file in the root directory for more details.
 import asyncio
 import os
 import re
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -103,35 +104,16 @@ def _probe_size(url: str, timeout: tuple[float, float] | float = DOWNLOAD_TIMEOU
     return int(response.headers.get("Content-Length", 0)), False
 
 
-def _probe_size_with_fallback(url: str) -> tuple[str, int, bool, bool]:
-  candidates = candidate_download_urls(url)
-  last_err: Exception | None = None
-  for pos, (idx, candidate_url) in enumerate(candidates):
-    timeout: tuple[float, float] | float = (5, 10) if len(candidates) > 1 and pos == 0 else DOWNLOAD_TIMEOUT
-    try:
-      total, ranged = _probe_size(candidate_url, timeout=timeout, use_doh=False)
-      if len(candidates) > 1:
-        mark_preferred("hf", idx)
-      if candidate_url != url:
-        cloudlog.info(f"Model download resolved via mirror: {candidate_url}")
-      return candidate_url, total, ranged, False
-    except requests.RequestException as e:
-      last_err = e
-      # If system UDP-53 DNS is polluted for a mirror host, retry via AliDNS/DNSPod DoH before giving up
-      if idx != 0:
-        try:
-          total, ranged = _probe_size(candidate_url, timeout=timeout, use_doh=True)
-          mark_preferred("hf", idx)
-          cloudlog.info(f"Model download resolved via mirror+DoH: {candidate_url}")
-          return candidate_url, total, ranged, True
-        except requests.RequestException as doh_err:
-          last_err = doh_err
-      if len(candidates) > 1 and pos < len(candidates) - 1:
-        cloudlog.warning(f"Model probe failed for {candidate_url} ({type(e).__name__}), trying next mirror")
-        continue
+def _probe_source(url: str, idx: int, short_timeout: bool) -> tuple[int, bool, bool]:
+  timeout = (5, 10) if short_timeout else DOWNLOAD_TIMEOUT
+  try:
+    total, ranged = _probe_size(url, timeout=timeout)
+    return total, ranged, False
+  except requests.RequestException:
+    if idx == 0:
       raise
-  assert last_err is not None
-  raise last_err
+    total, ranged = _probe_size(url, timeout=timeout, use_doh=True)
+    return total, ranged, True
 
 
 def _fetch_piece(url: str, path: str, index: int, start: int, end: int | None, progress: _Progress,
@@ -277,11 +259,11 @@ class ModelManagerSP:
       last_time, last_bytes = now, done_bytes
       self._publish_progress(artifact, done_bytes, total, speed)
 
-  async def _download_file(self, url: str, path: str, artifact) -> None:
+  async def _download_file(self, url: str, path: str, artifact, *, idx=0, short_timeout=False) -> None:
     self._download_start_times[artifact.fileName] = time.monotonic()
     loop = asyncio.get_running_loop()
 
-    resolved_url, total, ranged, use_doh = await loop.run_in_executor(None, _probe_size_with_fallback, url)
+    total, ranged, use_doh = await loop.run_in_executor(None, _probe_source, url, idx, short_timeout)
     pieces: list[tuple[int, int | None]] = list(_piece_ranges(total, PIECE_SIZE)) if ranged else [(0, None)]
     await loop.run_in_executor(None, _prepare_target, path, total)
     progress = _Progress()
@@ -289,7 +271,7 @@ class ModelManagerSP:
     started = progress.snapshot(), time.monotonic()  # before any worker can land bytes
 
     with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_PIECES) as pool:
-      tasks = [loop.run_in_executor(pool, lambda i=i, s=start, e=end: _fetch_piece(resolved_url, path, i, s, e, progress, cancel, self._block_size, use_doh=use_doh))
+      tasks = [loop.run_in_executor(pool, lambda i=i, s=start, e=end: _fetch_piece(url, path, i, s, e, progress, cancel, self._block_size, use_doh=use_doh))
                for i, (start, end) in enumerate(pieces)]
       try:
         await self._report_until_done(tasks, artifact, progress, total, started)
@@ -323,11 +305,31 @@ class ModelManagerSP:
         self._set_progress(artifact, status.cached, 100)
         return
 
-      self._set_progress(artifact, status.downloading, 0)
-      await self._download_file(url, full_path, artifact)
-      self._set_progress(artifact, status.verifying, 99)
-      if not await verify_file(full_path, expected_hash):
-        raise ValueError(f"Hash validation failed for {filename}")
+      # Keep partial files out of the active slot. Every source starts from
+      # byte zero and earns preference only after full manifest verification.
+      candidates = candidate_download_urls(url)
+      with tempfile.TemporaryDirectory(dir=destination_path, prefix=".model-") as staging:
+        partial = os.path.join(staging, "artifact")
+        for pos, (idx, source) in enumerate(candidates):
+          if self._download_interrupted():
+            raise DownloadCancelled("Download cancelled")
+          self._set_progress(artifact, status.downloading, 0)
+          try:
+            await self._download_file(source, partial, artifact, idx=idx, short_timeout=pos == 0 and len(candidates) > 1)
+            self._set_progress(artifact, status.verifying, 99)
+            if not await verify_file(partial, expected_hash):
+              raise ValueError(f"Hash validation failed for {filename}")
+          except (requests.RequestException, ValueError) as exc:
+            if pos + 1 == len(candidates):
+              raise
+            cloudlog.warning(f"Model source {idx} failed for {filename} ({type(exc).__name__}), trying next source")
+            continue
+          if self._download_interrupted():
+            raise DownloadCancelled("Download cancelled")
+          os.replace(partial, full_path)
+          if len(candidates) > 1:
+            mark_preferred("hf", idx)
+          break
 
       self._set_progress(artifact, status.downloaded, 100)
 
@@ -344,8 +346,6 @@ class ModelManagerSP:
 
     except Exception as e:
       cloudlog.error(f"Error downloading {filename}: {str(e)}")
-      if os.path.isfile(full_path):  # noqa: ASYNC240
-        os.remove(full_path)
       artifact.downloadProgress.status = status.failed
       artifact.downloadProgress.eta = 0
       artifact.downloadProgress.speed = 0

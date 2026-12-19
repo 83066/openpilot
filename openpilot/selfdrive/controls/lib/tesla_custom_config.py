@@ -53,12 +53,12 @@ GAS_COAST_PROFILES = {
 
 # 0=保守, 1=标准, 2=迅捷 (stop-and-go traffic jam lead pull-away launch assist)
 LEAD_LAUNCH_PROFILES = {
-  0: {"v_lead_min": 1.6, "v_rel_min": 0.60, "d_rel_min": 5.0, "confirm_s": 0.30,
-      "a_start": 0.40, "a_max": 1.00, "jerk": 1.2, "v_end": 16.0 / 3.6},
-  1: {"v_lead_min": 1.1, "v_rel_min": 0.40, "d_rel_min": 4.2, "confirm_s": 0.15,
-      "a_start": 0.55, "a_max": 1.40, "jerk": 1.7, "v_end": 20.0 / 3.6},
-  2: {"v_lead_min": 0.7, "v_rel_min": 0.25, "d_rel_min": 3.6, "confirm_s": 0.05,
-      "a_start": 0.75, "a_max": 1.85, "jerk": 2.3, "v_end": 25.0 / 3.6},
+  0: {"v_lead_min": 1.6, "v_rel_min": 0.60, "d_rel_min": 5.0, "confirm_s": 0.30, "trend_confirm_s": 0.20,
+      "a_start": 0.40, "a_max": 1.05, "jerk": 1.20, "v_end": 16.0 / 3.6},
+  1: {"v_lead_min": 1.1, "v_rel_min": 0.40, "d_rel_min": 3.9, "confirm_s": 0.15, "trend_confirm_s": 0.10,
+      "a_start": 0.55, "a_max": 1.45, "jerk": 1.80, "v_end": 21.0 / 3.6},
+  2: {"v_lead_min": 0.7, "v_rel_min": 0.25, "d_rel_min": 3.6, "confirm_s": 0.05, "trend_confirm_s": 0.10,
+      "a_start": 0.75, "a_max": 1.85, "jerk": 2.35, "v_end": 25.0 / 3.6},
 }
 
 DEFAULT_CONFIG = {

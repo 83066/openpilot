@@ -344,6 +344,30 @@ class TestManagerDownload(ManagerDownloadTestBase):
 
 
 class TestProcessArtifact(ManagerDownloadTestBase):
+  def test_switch_source_only_after_verified_body(self):
+    class BadSource(DownloadHandler):
+      state = ServerState()
+
+    with threaded_server(BadSource) as bad_url:
+      for corrupt in (True, False):
+        BadSource.state = ServerState(corrupt=corrupt, fail_ranges={} if corrupt else {piece_range(1): 404})
+        sources = [(0, bad_url + "/" + FILE_NAME), (1, self.base_url + "/" + FILE_NAME)]
+        with mock.patch.object(manager_module, "candidate_download_urls", return_value=sources), \
+             mock.patch.object(manager_module, "mark_preferred") as preferred:
+          self.process_artifact()
+          preferred.assert_called_once_with("hf", 1)
+          self.assertEqual(self.read_path(), WHOLE_BODY)
+          os.remove(self.path)
+
+  def test_failed_replacement_keeps_prior_file(self):
+    self.server.corrupt = True
+    with open(self.path, "wb") as f:
+      f.write(b"prior")
+    with self.assertRaises(ValueError):
+      self.process_artifact()
+    self.assertEqual(self.read_path(), b"prior")
+    self.assertEqual(os.listdir(self.dest), [FILE_NAME])
+
   def test_download_writes_only_its_slot(self):
     ds = custom.ModelManagerSP.DownloadStatus
     for source, other in (("qcom", "chestnut"), ("chestnut", "qcom")): # bernoulli

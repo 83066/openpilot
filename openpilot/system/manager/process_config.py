@@ -198,6 +198,9 @@ procs += [
 
   # locationd
   NativeProcess("locationd_llk", "openpilot/sunnypilot/selfdrive/locationd", ["./locationd"], only_onroad),
+
+  # LAN Companion API + iOS PWA + Dashcam HLS/MP4
+  PythonProcess("c4_companion", "openpilot.sunnypilot.c4_companion.server", always_run),
 ]
 procs = extend_procs(procs)
 

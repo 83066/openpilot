@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="C4 助手">
+<title>C4 助手</title>
+<style>
+:root{--bg:#0b0d12;--card:#151922;--card2:#1c2230;--text:#f1f5f9;--sub:#94a3b8;--acc:#22c55e;--blue:#3b82f6;--warn:#f59e0b;--red:#ef4444;--bd:#262f40}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;padding-bottom:78px}
+header{position:sticky;top:0;z-index:10;background:rgba(11,13,18,.9);backdrop-filter:blur(12px);padding:14px 16px 10px;border-bottom:1px solid var(--bd);display:flex;align-items:center;justify-content:space-between}
+header h1{margin:0;font-size:18px;font-weight:700}
+.pill{font-size:12px;padding:3px 9px;border-radius:999px;background:var(--card2);color:var(--sub)}
+.pill.ok{background:rgba(34,197,94,.16);color:var(--acc)}
+.pill.warn{background:rgba(245,158,11,.16);color:var(--warn)}
+main{padding:12px;max-width:680px;margin:0 auto}
+.page{display:none}.page.active{display:block}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:14px;margin-bottom:12px}
+.card h2{margin:0 0 10px;font-size:14px;color:var(--sub);font-weight:600;display:flex;justify-content:space-between;align-items:center}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.metric{background:var(--card2);border-radius:10px;padding:10px 12px}
+.metric .k{font-size:12px;color:var(--sub)}.metric .v{font-size:18px;font-weight:700;margin-top:3px}
+.row{display:flex;align-items:center;justify-content:space-between;padding:10px 0;border-bottom:1px solid var(--bd)}
+.row:last-child{border-bottom:none;padding-bottom:0}
+.row .label{font-size:15px}.row .desc{font-size:12px;color:var(--sub);margin-top:2px}
+.seg{display:flex;gap:4px;background:var(--bg);padding:3px;border-radius:9px}
+.seg button{border:none;background:transparent;color:var(--sub);padding:6px 10px;border-radius:7px;font-size:13px;cursor:pointer}
+.seg button.on{background:var(--blue);color:#fff;font-weight:600}
+.sw{position:relative;width:48px;height:28px;border-radius:999px;background:#334155;border:none;cursor:pointer;transition:.2s;flex-shrink:0}
+.sw::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:.2s}
+.sw.on{background:var(--acc)}.sw.on::after{transform:translateX(20px)}
+.btn{border:none;border-radius:10px;padding:10px 14px;font-size:14px;font-weight:600;cursor:pointer;background:var(--blue);color:#fff}
+.btn.sec{background:var(--card2);color:var(--text);border:1px solid var(--bd)}
+.btn.danger{background:rgba(239,68,68,.18);color:var(--red);border:1px solid rgba(239,68,68,.35)}
+.btn:disabled{opacity:.45}
+.btn-row{display:flex;gap:8px;flex-wrap:wrap}
+video{width:100%;border-radius:12px;background:#000;max-height:260px}
+.route-item{background:var(--card2);border-radius:10px;padding:11px 12px;margin-bottom:8px;cursor:pointer}
+.route-item .t{font-size:14px;font-weight:600}.route-item .s{font-size:12px;color:var(--sub);margin-top:3px}
+.seg-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.seg-chip{background:var(--bg);border:1px solid var(--bd);color:var(--text);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer}
+.seg-chip.on{border-color:var(--blue);background:rgba(59,130,246,.2)}
+nav{position:fixed;bottom:0;left:0;right:0;background:rgba(11,13,18,.95);backdrop-filter:blur(12px);border-top:1px solid var(--bd);display:flex;padding:6px 0 calc(6px + env(safe-area-inset-bottom))}
+nav button{flex:1;background:none;border:none;color:var(--sub);font-size:12px;padding:6px 0;display:flex;flex-direction:column;align-items:center;gap:3px;cursor:pointer}
+nav button.active{color:var(--acc);font-weight:700}
+.toast{position:fixed;top:64px;left:50%;transform:translateX(-50%);background:#1e293b;color:#fff;padding:8px 14px;border-radius:999px;font-size:13px;z-index:99;display:none;border:1px solid var(--bd)}
+select{background:var(--card2);color:var(--text);border:1px solid var(--bd);border-radius:8px;padding:7px 10px;font-size:13px;max-width:210px}
+</style>
+</head>
+<body>
+<header>
+  <h1>C4 助手</h1>
+  <span id="connPill" class="pill">连接中...</span>
+</header>
+<div id="toast" class="toast"></div>
+
+<main>
+  <!-- STATUS -->
+  <section id="p-status" class="page active">
+    <div class="card">
+      <h2>系统状态 <span id="driveState" class="pill">--</span></h2>
+      <div class="grid">
+        <div class="metric"><div class="k">CPU / GPU 温度</div><div class="v" id="mTemp">--</div></div>
+        <div class="metric"><div class="k">内存 / 剩余空间</div><div class="v" id="mMem">--</div></div>
+        <div class="metric"><div class="k">Chestnut 大模型</div><div class="v" id="mGpu">--</div></div>
+        <div class="metric"><div class="k">当前大模型</div><div class="v" id="mBigModel" style="font-size:13px">--</div></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>P4 雷达 & 电池预热 <span id="p4Pill" class="pill">--</span></h2>
+      <div class="grid">
+        <div class="metric"><div class="k">前 / 后最近距离</div><div class="v" id="mRadar">--</div></div>
+        <div class="metric"><div class="k">电池 / 车外温度</div><div class="v" id="mBatt">--</div></div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <div><div class="label">一键电池预热</div><div class="desc" id="mPreheatDesc">需 P4 在线</div></div>
+        <button id="swPreheat" class="sw" onclick="togglePreheat()"></button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>快捷操作</h2>
+      <div class="btn-row">
+        <button class="btn sec" onclick="loadAll()">刷新状态</button>
+        <button class="btn sec" onclick="sysAction('onroad_cycle','重新加载模型与驾驶进程？')">重载模型</button>
+        <button class="btn danger" onclick="sysAction('reboot','确定重启 c4 设备？')">重启 C4</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- CONFIG -->
+  <section id="p-config" class="page">
+    <div class="card">
+      <h2>特斯拉驾驶预设</h2>
+      <div class="row">
+        <div class="label">驾驶模式</div>
+        <div class="seg" id="segControl"></div>
+      </div>
+      <div class="row">
+        <div class="label">一键预设</div>
+        <div class="seg" id="segPreset"></div>
+      </div>
+      <div class="row"><div class="label">堵车跟车起步</div><div class="seg" id="segLeadLaunch"></div></div>
+      <div class="row"><div class="label">绿灯头车起步</div><div class="seg" id="segLaunch"></div></div>
+      <div class="row"><div class="label">红绿灯刹停风格</div><div class="seg" id="segBrake"></div></div>
+      <div class="row"><div class="label">低速防加塞</div><div class="seg" id="segFollow"></div></div>
+      <div class="row"><div class="label">松油滑行</div><div class="seg" id="segCoast"></div></div>
+    </div>
+    <div class="card">
+      <h2>功能开关</h2>
+      <div id="flagList"></div>
+    </div>
+    <div class="card">
+      <h2>模型切换（已下载）</h2>
+      <div class="row">
+        <div><div class="label">Chestnut 大模型</div><div class="desc">切换后下次进入驾驶模式生效</div></div>
+        <select id="selBigModel" onchange="selectModel('chestnut', this.value)"></select>
+      </div>
+      <div class="row">
+        <div><div class="label">QCOM 备胎小模型</div><div class="desc">本机回退模型</div></div>
+        <select id="selSmallModel" onchange="selectModel('qcom', this.value)"></select>
+      </div>
+    </div>
+  </section>
+
+  <!-- DASHCAM -->
+  <section id="p-dashcam" class="page">
+    <div class="card">
+      <h2>预览播放 <span id="camTitle" class="pill">选择行程</span></h2>
+      <video id="player" controls playsinline webkit-playsinline></video>
+      <div id="dlBar" class="btn-row" style="margin-top:10px;display:none">
+        <a id="dlFront" class="btn" download>下载高清前摄 MP4</a>
+        <a id="dlWide" class="btn sec" download>下载广角 MP4</a>
+        <a id="dlDriver" class="btn sec" download>下载车内 MP4</a>
+      </div>
+      <div id="segChips" class="seg-list"></div>
+    </div>
+    <div class="card">
+      <h2>行车记录列表 <button class="btn sec" style="padding:4px 10px;font-size:12px" onclick="loadRoutes()">刷新</button></h2>
+      <div id="routeList">加载中...</div>
+    </div>
+  </section>
+</main>
+
+<nav>
+  <button class="active" onclick="goTab('status',this)"><span>📊</span>状态</button>
+  <button onclick="goTab('config',this)"><span>⚙️</span>配置</button>
+  <button onclick="goTab('dashcam',this)"><span>🎬</span>记录仪</button>
+</nav>
+
+<script>
+let cfgState = null, routesCache = [], curRoute = null;
+function toast(msg){const el=document.getElementById('toast');el.textContent=msg;el.style.display='block';clearTimeout(el._t);el._t=setTimeout(()=>el.style.display='none',2200);}
+function goTab(id,btn){document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));document.getElementById('p-'+id).classList.add('active');document.querySelectorAll('nav button').forEach(b=>b.classList.remove('active'));btn.classList.add('active');if(id==='dashcam'&&!routesCache.length)loadRoutes();if(id==='config')loadModels();}
+async function api(path,opt){const r=await fetch(path,opt);if(!r.ok)throw new Error(await r.text());return r.json();}
+
+async function loadStatus(){
+  try{
+    const s = await api('/api/status');
+    document.getElementById('connPill').textContent = '已连接';
+    document.getElementById('connPill').className = 'pill ok';
+    const ds = document.getElementById('driveState');
+    ds.textContent = s.is_offroad ? '停车待机' : '驾驶中';
+    ds.className = 'pill ' + (s.is_offroad ? '' : 'ok');
+    document.getElementById('mTemp').textContent = `${s.cpu_temp_c ?? '--'}° / ${s.gpu_temp_c ?? '--'}°`;
+    document.getElementById('mMem').textContent = `${s.mem_used_pct}% / ${s.disk_free_gb}G`;
+    document.getElementById('mGpu').textContent = s.chestnut_active ? '运行中' : (s.chestnut_loading ? '加载中' : (s.chestnut_present ? '已连接' : '未连接'));
+    document.getElementById('mBigModel').textContent = s.active_big_model || '未选择';
+    const p4 = s.p4 || {};
+    const p4p = document.getElementById('p4Pill');
+    p4p.textContent = p4.online ? '在线' : (p4.enabled ? '离线' : '已关闭');
+    p4p.className = 'pill ' + (p4.online ? 'ok' : '');
+    document.getElementById('mRadar').textContent = p4.online ? `${p4.front_min_cm} / ${p4.rear_min_cm} cm` : '--';
+    document.getElementById('mBatt').textContent = p4.online ? `${p4.pack_temp_c}° / ${p4.ambient_temp_c}°` : '--';
+    document.getElementById('swPreheat').className = 'sw' + (p4.preheat_enabled ? ' on' : '');
+    document.getElementById('mPreheatDesc').textContent = p4.online ? `目标 ${p4.preheat_target_c}°C · ${p4.preheat_heating ? '加热中' : '待机'}` : 'P4 未在线';
+  }catch(e){
+    document.getElementById('connPill').textContent = '离线';
+    document.getElementById('connPill').className = 'pill warn';
+  }
+}
+
+function renderSeg(elId, labels, val, key){
+  const el = document.getElementById(elId);
+  el.innerHTML = '';
+  labels.forEach((lb,i)=>{
+    const b = document.createElement('button');
+    b.textContent = lb;
+    if(i===val) b.className='on';
+    b.onclick = ()=>saveConfig({[key]: i});
+    el.appendChild(b);
+  });
+}
+
+async function loadConfig(){
+  cfgState = await api('/api/config');
+  const c = cfgState.levels, f = cfgState.flags;
+  renderSeg('segControl',['全控','混控'],c.control_mode,'control_mode');
+  renderSeg('segPreset',['城区','高速','防塞','自定'],c.preset_mode,'preset_mode');
+  renderSeg('segLeadLaunch',['保守','标准','迅捷'],c.lead_launch_level,'lead_launch_level');
+  renderSeg('segLaunch',['柔和','标准','积极'],c.launch_level,'launch_level');
+  renderSeg('segBrake',['柔和','标准','积极'],c.brake_level,'brake_level');
+  renderSeg('segFollow',['柔和','标准','积极'],c.follow_level,'follow_level');
+  renderSeg('segCoast',['柔和','标准','积极'],c.coast_level,'coast_level');
+  const flagDefs = [
+    ['tlssc','红绿灯自动启停'],
+    ['tlssc_alert','红绿灯语音/弹窗提醒'],
+    ['auto_personality','按车速自动切车距'],
+    ['cutin','近距加塞预减速'],
+    ['side_avoid','大车/窄路轻避让'],
+    ['cem','智能切换端到端 (CEM)'],
+    ['p4_enabled','P4 雷达与电池预热联动'],
+    ['log_upload','行车日志自动上传（默认关，省流量）'],
+  ];
+  const fl = document.getElementById('flagList');
+  fl.innerHTML = '';
+  flagDefs.forEach(([k,name])=>{
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = `<div class="label">${name}</div>`;
+    const sw = document.createElement('button');
+    sw.className = 'sw' + (f[k] ? ' on' : '');
+    sw.onclick = ()=>saveConfig({[k]: !f[k]});
+    row.appendChild(sw);
+    fl.appendChild(row);
+  });
+}
+
+async function saveConfig(patch){
+  await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)});
+  toast('配置已保存');
+  await loadConfig();
+  await loadStatus();
+}
+
+async function togglePreheat(){
+  const on = !document.getElementById('swPreheat').classList.contains('on');
+  await saveConfig({p4_preheat_enabled: on});
+}
+
+async function loadModels(){
+  const m = await api('/api/models');
+  [['selBigModel', m.chestnut, m.active_chestnut], ['selSmallModel', m.qcom, m.active_qcom]].forEach(([id, list, act])=>{
+    const sel = document.getElementById(id);
+    sel.innerHTML = '';
+    list.filter(x=>x.downloaded).forEach(x=>{
+      const o = document.createElement('option');
+      o.value = x.ref;
+      o.textContent = x.display_name;
+      if(x.ref === act) o.selected = true;
+      sel.appendChild(o);
+    });
+  });
+}
+
+async function selectModel(source, ref){
+  await api('/api/models/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source, ref})});
+  toast('已切换模型');
+  loadStatus();
+}
+
+async function sysAction(act, confirmText){
+  if(!confirm(confirmText)) return;
+  await api('/api/system/' + act, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:true})});
+  toast('指令已发送');
+}
+
+async function loadRoutes(){
+  const data = await api('/api/dashcam/routes');
+  routesCache = data.routes || [];
+  const box = document.getElementById('routeList');
+  if(!routesCache.length){box.textContent='暂无行车记录';return;}
+  box.innerHTML = '';
+  routesCache.forEach(r=>{
+    const d = document.createElement('div');
+    d.className = 'route-item';
+    d.innerHTML = `<div class="t">${r.time_str} · ${r.segment_count} 分钟</div><div class="s">${r.route} · ${r.total_mb} MB</div>`;
+    d.onclick = ()=>openRoute(r);
+    box.appendChild(d);
+  });
+}
+
+function openRoute(r){
+  curRoute = r;
+  document.getElementById('camTitle').textContent = r.time_str;
+  const v = document.getElementById('player');
+  v.src = `/api/dashcam/hls/${encodeURIComponent(r.route)}.m3u8`;
+  v.play().catch(()=>{});
+  const chips = document.getElementById('segChips');
+  chips.innerHTML = '';
+  r.segments.forEach((seg, idx)=>{
+    const c = document.createElement('button');
+    c.className = 'seg-chip' + (idx===0?' on':'');
+    c.textContent = `第 ${seg.index} 分`;
+    c.onclick = ()=>{
+      chips.querySelectorAll('.seg-chip').forEach(x=>x.classList.remove('on'));
+      c.classList.add('on');
+      selectSegment(seg);
+    };
+    chips.appendChild(c);
+  });
+  if(r.segments.length) selectSegment(r.segments[0]);
+}
+
+function selectSegment(seg){
+  const v = document.getElementById('player');
+  v.src = `/api/dashcam/hls/${encodeURIComponent(seg.name)}.m3u8`;
+  const bar = document.getElementById('dlBar');
+  bar.style.display = 'flex';
+  const setA = (id, cam, has)=>{
+    const a = document.getElementById(id);
+    a.style.display = has ? 'inline-block' : 'none';
+    a.href = `/api/dashcam/mp4/${encodeURIComponent(seg.name)}/${cam}.mp4`;
+    a.download = `${seg.name}_${cam}.mp4`;
+  };
+  setA('dlFront','fcamera',seg.cameras.includes('fcamera'));
+  setA('dlWide','ecamera',seg.cameras.includes('ecamera'));
+  setA('dlDriver','dcamera',seg.cameras.includes('dcamera'));
+}
+
+async function loadAll(){await Promise.all([loadStatus(), loadConfig()]);}
+loadAll();
+setInterval(loadStatus, 3000);
+</script>
+</body>
+</html>

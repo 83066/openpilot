@@ -18,6 +18,7 @@ SIDE_AVOID_FLAG_PATH = "/data/tesla_side_avoid"
 BLINKER_PAUSE_FLAG_PATH = "/data/tesla_blinker_pause_lat"
 CEM_FLAG_PATH = "/data/tesla_cem"
 P4_ENABLED_FLAG_PATH = "/data/tesla_p4_enabled"
+LOG_UPLOAD_FLAG_PATH = "/data/tesla_log_upload_enabled"
 
 LEVEL_LABELS = ["柔和", "标准", "积极"]
 LEAD_LAUNCH_LABELS = ["保守", "标准", "迅捷"]
@@ -340,6 +341,19 @@ def _write_p4_peer_shm(data: dict) -> None:
       json.dump(data, f)
   except OSError:
     pass
+
+
+def get_log_upload_enabled(path: str = LOG_UPLOAD_FLAG_PATH) -> bool:
+  # Default OFF to prevent burning mobile/portable Wi-Fi data on background log uploads.
+  try:
+    with open(path, "r", encoding="utf-8") as f:
+      return f.read().strip().lower() in ("1", "true", "on", "yes")
+  except OSError:
+    return False
+
+
+def set_log_upload_enabled(enabled: bool, path: str = LOG_UPLOAD_FLAG_PATH) -> None:
+  _set_flag(path, enabled)
 
 
 def get_p4_enabled(path: str = P4_ENABLED_FLAG_PATH) -> bool:

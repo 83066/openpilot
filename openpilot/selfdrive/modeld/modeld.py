@@ -115,6 +115,43 @@ class ChestnutGpuState:
                         'gpuUsagePercent': metrics.AverageGfxActivity,
                         'gpuClockMhz': metrics.AverageGfxclkFrequencyPostDs,
                         'fanSpeedRpm': metrics.AvgFanRpm}
+        try:
+          import json as _json
+          import time as _time
+          adev = getattr(smu, "adev", None)
+          vram_total = int(getattr(adev, "vram_size", 0) or 0)
+          vram_used = 0
+          palloc = getattr(getattr(adev, "mm", None), "palloc", None)
+          if palloc is not None and hasattr(palloc, "lv"):
+            # Fallback to reserved + allocated if allocator exposes free_bytes/size
+            pass
+          if hasattr(Device["AMD"], "allocator") and hasattr(Device["AMD"].allocator, "cache"):
+            vram_used = int(getattr(adev, "reserved_vram_size", 0) or 0)
+          if palloc is not None and hasattr(palloc, "total_size") and hasattr(palloc, "free_size"):
+            vram_used = max(0, int(palloc.total_size) - int(palloc.free_size))
+          elif palloc is not None and hasattr(palloc, "base") and hasattr(palloc, "size"):
+            vram_used = int(getattr(adev, "reserved_vram_size", 0) or 0)
+          info = {
+            "ts": _time.time(),
+            "temp_c": float(self.metrics["tempC"]),
+            "mem_temp_c": float(self.metrics["memoryTempC"]),
+            "power_w": float(self.metrics["powerDrawW"]),
+            "power_limit_w": float(self.metrics["powerLimitW"]),
+            "usage_pct": float(self.metrics["gpuUsagePercent"]),
+            "clock_mhz": float(self.metrics["gpuClockMhz"]),
+            "fan_rpm": int(self.metrics["fanSpeedRpm"]),
+            "vram_total_gb": round(vram_total / (1024 ** 3), 2) if vram_total > 0 else None,
+            "vram_used_gb": round(vram_used / (1024 ** 3), 2) if vram_used > 0 else None,
+          }
+          with open("/dev/shm/chestnut_gpu_info.json.tmp", "w", encoding="utf-8") as _f:
+            _json.dump(info, _f)
+          os.replace("/dev/shm/chestnut_gpu_info.json.tmp", "/dev/shm/chestnut_gpu_info.json")
+          if vram_total > 0 and not getattr(self, "_specs_saved", False):
+            self._specs_saved = True
+            with open("/data/chestnut_gpu_specs.json", "w", encoding="utf-8") as _sf:
+              _json.dump({"vram_total_gb": info["vram_total_gb"], "power_limit_w": info["power_limit_w"]}, _sf)
+        except Exception:
+          pass
         self.valid = True
       except Exception:
         if self.valid:

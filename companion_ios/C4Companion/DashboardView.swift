@@ -1,4 +1,5 @@
 import SwiftUI
+import Charts
 
 struct DashboardView: View {
   @EnvironmentObject var store: C4Store
@@ -9,10 +10,19 @@ struct DashboardView: View {
     ScrollView {
       VStack(spacing: 14) {
         heroCard
+        if store.paused {
+          Text(store.pairingHint)
+          Button("停车后重新连接") { store.reconnect() }
+        }
+        if store.connected {
+          NavigationLink { GPUDiagnostics() } label: {
+            Label("GPU 诊断与最近 30 分钟趋势", systemImage: "chart.xyaxis.line")
+          }
+        }
         gpuDetailCard
         telemetryGrid
-        p4Card
-        quickActionsCard
+        p4Card.disabled(!store.parked)
+        if store.parked { quickActionsCard }
       }
       .padding(.horizontal, 16)
       .padding(.top, 8)
@@ -107,7 +117,8 @@ struct DashboardView: View {
 
   private var gpuLabel: String {
     guard let s = store.status else { return "--" }
-    if s.chestnutActive { return "运行中" }
+    if s.chestnutActive && s.gpu?.online == true { return "运行中" }
+    if s.chestnutPresent && s.gpu?.online != true { return "遥测失效" }
     if s.chestnutLoading { return "加载中" }
     return s.chestnutPresent ? "已就绪" : "未连接"
   }
@@ -121,8 +132,8 @@ struct DashboardView: View {
 
   private var gpuDetailCard: some View {
     let g = store.status?.gpu
-    let used = g?.vramUsedGb ?? 0.0
-    let total = max(g?.vramTotalGb ?? 8.0, 0.1)
+    let used = g?.vramUsedGb ?? g?.estimatedGb ?? 0.0
+    let total = max(g?.vramTotalGb ?? 0, 0.1)
     let ratio = min(1.0, max(0.0, used / total))
 
     return GlassCard {
@@ -145,11 +156,11 @@ struct DashboardView: View {
         // VRAM Usage Bar
         VStack(alignment: .leading, spacing: 6) {
           HStack {
-            Text("显存占用 / 默认总显存")
+            Text(g?.estimatedGb != nil ? "显存占用 · 估算" : "显存占用 · 分配器报告")
               .font(.system(size: 12))
               .foregroundStyle(Theme.textSecondary)
             Spacer()
-            Text(String(format: "%.2f GB / %.1f GB (%.0f%%)", used, total, ratio * 100))
+            Text(g?.vramUsedGb == nil && g?.estimatedGb == nil ? "暂无数据" : String(format: "%.2f GB", used) + (g?.vramTotalGb.map { String(format: " / %.1f GB", $0) } ?? " / 未知"))
               .font(.system(size: 13, weight: .bold).monospacedDigit())
               .foregroundStyle(Theme.textPrimary)
           }
@@ -158,7 +169,7 @@ struct DashboardView: View {
               Capsule().fill(Theme.cardElevated)
               Capsule()
                 .fill(LinearGradient(colors: [Theme.blue, Theme.accent], startPoint: .leading, endPoint: .trailing))
-                .frame(width: max(8, geo.size.width * ratio))
+                .frame(width: g?.vramTotalGb == nil ? 0 : geo.size.width * ratio)
             }
           }
           .frame(height: 8)
@@ -438,5 +449,71 @@ struct DashboardView: View {
       .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(color.opacity(0.14)))
     }
     .buttonStyle(.plain)
+  }
+}
+
+private struct GPUDiagnostics: View {
+  @EnvironmentObject var store: C4Store
+  private let names = ["disconnect": "USB 断开", "timeout": "超时线索（含 -7）", "usb_error": "USB -71",
+                       "load_failed": "模型加载失败", "fallback": "模型回退", "telemetry_lost": "遥测中断"]
+
+  var body: some View {
+    let s = store.status
+    let g = s?.gpu
+    List {
+      Section("Chestnut · 实测") {
+        LabeledContent("状态", value: s?.chestnutActive == true ? "运行中" : (g?.online == true ? "有遥测" : "无有效遥测"))
+        LabeledContent("选定大模型", value: s?.activeBigModel ?? "—")
+        LabeledContent("遥测年龄", value: g?.sampleTs.map { String(format: "%.1f 秒（采样时）", max(0, (s?.ts ?? $0) - $0)) } ?? "失效")
+        metric("推理", g?.modelExecMs, "ms")
+        metric("近 60 秒 P95", g?.p95Ms, "ms")
+        metric("GPU 占用", g?.usagePct, "%")
+        metric("核心温度", g?.tempC, "°C")
+        metric("显存温度", g?.memTempC, "°C")
+        metric("功耗", g?.powerW, "W")
+      }
+      if let report = store.diagnostics {
+        Section("USB 链路") {
+          LabeledContent("协商速率", value: report.usb.mbps.map { String(format: "%.1f Gbps", Double($0)/1000) } ?? "—")
+          LabeledContent("端口错误计数", value: report.usb.errors.map(String.init) ?? "—")
+          LabeledContent("上次断开", value: report.last_drop.map { Date(timeIntervalSince1970: $0).formatted() } ?? "未观察到")
+        }
+        Section("服务启动后 · 消息日志，可能漏报或重复") {
+          ForEach(names.keys.sorted(), id: \.self) { key in
+            LabeledContent(names[key] ?? key, value: String(report.counts[key] ?? 0))
+          }
+          ForEach(report.events.indices.reversed(), id: \.self) { i in
+            let item = report.events[i]
+            LabeledContent(names[item.kind] ?? item.kind, value: Date(timeIntervalSince1970: item.ts).formatted(date: .omitted, time: .standard))
+              .font(.caption)
+          }
+        }
+        Section("最近 30 分钟 · 空白表示无数据") {
+          trend("核心温度 °C", report.history, \.temp, .orange)
+          trend("功耗 W", report.history, \.power, .mint)
+          trend("推理 ms", report.history, \.ms, .blue)
+        }
+      }
+    }
+    .navigationTitle("GPU 诊断")
+    .task { store.showingGPU = true; await store.refreshGPU() }
+    .onDisappear { store.showingGPU = false }
+  }
+
+  private func metric(_ label: String, _ value: Double?, _ unit: String) -> some View {
+    LabeledContent(label, value: value.map { String(format: "%.1f ", $0) + unit } ?? "—")
+  }
+
+  private func trend(_ title: String, _ data: [GPUReport.Sample], _ key: KeyPath<GPUReport.Sample, Double?>, _ color: Color) -> some View {
+    let end = Date(timeIntervalSince1970: store.status?.ts ?? Date().timeIntervalSince1970)
+    return VStack(alignment: .leading) {
+      Text(title).font(.caption)
+      Chart(data, id: \.ts) { point in
+        if let value = point[keyPath: key] {
+          PointMark(x: .value("时间", Date(timeIntervalSince1970: point.ts)), y: .value(title, value))
+            .symbolSize(6).foregroundStyle(color)
+        }
+      }.chartXScale(domain: end.addingTimeInterval(-1800)...end).frame(height: 105)
+    }
   }
 }

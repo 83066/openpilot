@@ -3,6 +3,9 @@ import SwiftUI
 struct ConnectionSheet: View {
   @EnvironmentObject var store: C4Store
   @Environment(\.dismiss) var dismiss
+  @ObservedObject var discovery: BonjourDiscovery
+  @State private var pin = ""
+  @State private var revoke = false
   @State private var customHost = ""
 
   var body: some View {
@@ -13,6 +16,33 @@ struct ConnectionSheet: View {
           VStack(spacing: 14) {
             GlassCard {
               VStack(alignment: .leading, spacing: 12) {
+                Text(store.baseURL).font(.caption)
+                if store.parked {
+                  Toggle("行驶同步", isOn: Binding(get: { store.status?.driveSync == true }, set: { on in
+                    Task { await store.access("drive_sync", ["enabled": on]) }
+                  }))
+                  Text("默认关闭。开启后，所有已配对设备在行驶中只能查看状态和 GPU 诊断。").font(.caption)
+                  Button("解除全部设备配对", role: .destructive) { revoke = true }
+                    .confirmationDialog("同时关闭行驶同步？", isPresented: $revoke) {
+                      Button("全部解除", role: .destructive) { Task { await store.access("unpair") } }
+                    }
+                } else if store.connected {
+                  Text("行驶中只读，停车后可修改同步设置")
+                } else {
+                  Text(store.pairingHint).font(.caption)
+                  Button("停车后重新连接") { store.reconnect() }
+                  Button("让 C4 显示配对码") { Task { await store.access("pair/start") } }
+                  HStack {
+                    SecureField("六位配对码", text: $pin).keyboardType(.numberPad)
+                    Button("配对") { Task { await store.access("pair", ["code": pin]); pin = "" } }
+                      .disabled(pin.count != 6)
+                  }
+                  Text("仅在可信热点配对，局域网传输未加密。").font(.caption)
+                }
+              }
+            }
+            GlassCard {
+              VStack(alignment: .leading, spacing: 12) {
                 HStack {
                   Label("Bonjour 自动发现", systemImage: "bonjour")
                     .font(.system(size: 15, weight: .semibold))
@@ -21,16 +51,16 @@ struct ConnectionSheet: View {
                   ProgressView().tint(Theme.accent).scaleEffect(0.8)
                 }
 
-                if store.bonjour.devices.isEmpty {
+                if discovery.devices.isEmpty {
                   Text("正在搜索局域网内的 c4 设备 (_c4companion._tcp)...")
                     .font(.system(size: 13))
                     .foregroundStyle(Theme.textSecondary)
                 } else {
-                  ForEach(store.bonjour.devices) { dev in
+                  ForEach(discovery.devices) { dev in
                     Button {
                       Task {
                         await store.setHost(dev.baseURL)
-                        dismiss()
+                        if store.connected { dismiss() }
                       }
                     } label: {
                       HStack {
@@ -64,7 +94,7 @@ struct ConnectionSheet: View {
                 Button {
                   Task {
                     await store.setHost("http://192.168.43.1:8088")
-                    dismiss()
+                    if store.connected { dismiss() }
                   }
                 } label: {
                   HStack {
@@ -104,7 +134,7 @@ struct ConnectionSheet: View {
                 Button {
                   Task {
                     await store.setHost(customHost)
-                    dismiss()
+                    if store.connected { dismiss() }
                   }
                 } label: {
                   Text("连接此地址")

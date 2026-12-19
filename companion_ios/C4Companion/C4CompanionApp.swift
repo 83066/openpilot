@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct C4CompanionApp: App {
+  @Environment(\.scenePhase) private var phase
   @StateObject private var store = C4Store()
 
   var body: some Scene {
@@ -9,6 +10,9 @@ struct C4CompanionApp: App {
       RootTabView()
         .environmentObject(store)
         .preferredColorScheme(.dark)
+        .onChange(of: phase) { value in
+          if value == .active { store.start() } else if value == .background { store.stop() }
+        }
         .onAppear {
           store.start()
         }
@@ -43,7 +47,7 @@ struct RootTabView: View {
         NavigationStack {
           ZStack {
             Theme.backgroundGradient
-            ConfigView()
+            if store.parked { ConfigView() } else { Text("停车连接后可更改设置") }
           }
           .navigationTitle("驾驶配置")
           .navigationBarTitleDisplayMode(.inline)
@@ -57,7 +61,7 @@ struct RootTabView: View {
         NavigationStack {
           ZStack {
             Theme.backgroundGradient
-            DashcamView()
+            if store.parked { DashcamView() } else { Text("停车连接后可查看录像") }
           }
           .navigationTitle("行车记录仪")
           .navigationBarTitleDisplayMode(.inline)
@@ -86,8 +90,9 @@ struct RootTabView: View {
           .transition(.move(edge: .top).combined(with: .opacity))
       }
     }
+    .onChange(of: selectedTab) { store.changeTab($0) }
     .sheet(isPresented: $showConnectSheet) {
-      ConnectionSheet()
+      ConnectionSheet(discovery: store.bonjour)
         .environmentObject(store)
     }
   }

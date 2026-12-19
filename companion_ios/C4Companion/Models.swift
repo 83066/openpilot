@@ -3,6 +3,7 @@ import Foundation
 struct C4Status: Codable, Equatable {
   let ok: Bool
   let ts: Double
+  let driveSync: Bool?
   let isOffroad: Bool
   let chestnutPresent: Bool
   let chestnutActive: Bool
@@ -19,6 +20,7 @@ struct C4Status: Codable, Equatable {
 
   enum CodingKeys: String, CodingKey {
     case ok, ts, gpu, p4
+    case driveSync = "drive_sync"
     case isOffroad = "is_offroad"
     case chestnutPresent = "chestnut_present"
     case chestnutActive = "chestnut_active"
@@ -45,6 +47,7 @@ struct GpuTelemetry: Codable, Equatable {
   let vramUsedGb: Double?
   let vramTotalGb: Double?
   let modelExecMs: Double?
+  let estimatedGb, p95Ms, sampleTs: Double?
   let c4FanRpm: Int?
 
   enum CodingKeys: String, CodingKey {
@@ -59,6 +62,7 @@ struct GpuTelemetry: Codable, Equatable {
     case vramUsedGb = "vram_used_gb"
     case vramTotalGb = "vram_total_gb"
     case modelExecMs = "model_exec_ms"
+    case estimatedGb = "estimated_gb", p95Ms = "p95_ms", sampleTs = "sample_ts"
     case c4FanRpm = "c4_fan_rpm"
   }
 }
@@ -233,4 +237,15 @@ struct DiscoveredDevice: Identifiable, Equatable {
   let host: String
   let port: Int
   var baseURL: String { "http://\(host):\(port)" }
+}
+
+struct GPUReport: Decodable {
+  struct USB: Decodable { let mbps, errors: Int? }
+  struct Event: Decodable { let ts: Double; let kind: String }
+  struct Sample: Decodable { let ts: Double; let temp, power, ms: Double? }
+  let history: [Sample]
+  let events: [Event]
+  let usb: USB
+  let counts: [String: Int]
+  let last_drop: Double?
 }

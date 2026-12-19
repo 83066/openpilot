@@ -154,7 +154,17 @@ select{background:var(--card2);color:var(--text);border:1px solid var(--bd);bord
 let cfgState = null, routesCache = [], curRoute = null;
 function toast(msg){const el=document.getElementById('toast');el.textContent=msg;el.style.display='block';clearTimeout(el._t);el._t=setTimeout(()=>el.style.display='none',2200);}
 function goTab(id,btn){document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));document.getElementById('p-'+id).classList.add('active');document.querySelectorAll('nav button').forEach(b=>b.classList.remove('active'));btn.classList.add('active');if(id==='dashcam'&&!routesCache.length)loadRoutes();if(id==='config')loadModels();}
-async function api(path,opt){const r=await fetch(path,opt);if(!r.ok)throw new Error(await r.text());return r.json();}
+let paused=false;
+async function api(path,opt){const r=await fetch(path,opt);
+if(r.status===423 && path==='/api/status') {paused=true; toast("行驶同步关闭，停车后刷新");}
+if(r.status===401 && path==='/api/status'){
+  paused=true;
+  const post=(url,data)=>fetch(url,{method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+  if((await post('/api/pair/start',{})).ok){
+    const code=prompt("请输入 C4 停车主页上的六位配对码");
+    if(code && (await post('/api/pair',{code})).ok) location.reload();
+  }
+}if(!r.ok)throw new Error(await r.text());return r.json();}
 
 async function loadStatus(){
   try{
@@ -320,9 +330,9 @@ function selectSegment(seg){
   setA('dlDriver','dcamera',seg.cameras.includes('dcamera'));
 }
 
-async function loadAll(){await Promise.all([loadStatus(), loadConfig()]);}
+async function loadAll(){paused=false; await loadStatus(); if(!paused) await loadConfig();}
 loadAll();
-setInterval(loadStatus, 3000);
+setInterval(()=>{if(!paused && !document.hidden) loadStatus();}, 3000);
 </script>
 </body>
 </html>

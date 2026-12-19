@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lightweight LAN companion HTTP API + iOS PWA server for comma four (c4).
 
-Zero external dependencies (Python stdlib only), < 25 MB RSS, nice(+10).
+Paired clients only. Driving sync is read-only and disabled by default.
 Provides:
   - GET  /                               -> Mobile Web App (iOS PWA)
   - GET  /api/status                     -> Temps, RAM, disk, Chestnut GPU, active models, P4 radar & battery
@@ -17,6 +17,10 @@ Provides:
 from __future__ import annotations
 
 import datetime
+import hashlib
+import math
+from collections import deque
+from http.cookies import SimpleCookie
 import json
 import os
 import re
@@ -34,7 +38,9 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib import tesla_custom_config as tcfg
-from openpilot.selfdrive.modeld.helpers import chestnut_present
+from openpilot.common.hardware.usb import is_chestnut_usb_id
+from openpilot.sunnypilot.c4_companion.access import Access, byte_range, parked
+from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
 from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_clip_to_mp4, mux_hevc_to_mp4
 from openpilot.sunnypilot.models.fetcher import ModelParser
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_bundle
@@ -53,38 +59,73 @@ _MUX_LOCK = threading.Lock()
 _TELEM_LOCK = threading.Lock()
 _TELEM_CACHE: dict = {
   "c4_fan_rpm": None,
-  "gpu_live": None,
   "model_exec_ms": None,
 }
 
 
+ACCESS = Access()
+DIAG = Diagnostics()
+_STATE = (0., None)
+_IGNITION = (0., None)
+_USB = {}
+_TIMES = deque(maxlen=1200)
+_ROUTES = {}
+_ROUTE_LOCK = threading.Lock()
+_SNAPSHOT = {}
+_DEMAND = 0.
+_WAKE = threading.Event()
+_READY = threading.Event()
+
+
+def _now():
+  return time.clock_gettime(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic()
+
+
+def _parked():
+  ts, ignition = _IGNITION
+  now = _now()
+  return ignition is False and 0 <= now - ts < 1 and parked(CompanionHandler.params, _STATE, now)
+
+
+def _require_parked():
+  if not _parked():
+    raise PermissionError("parking required")
+
+
 def _telemetry_loop() -> None:
+  global _STATE, _USB, _IGNITION
   try:
-    sm = messaging.SubMaster(["chestnutGpuState", "peripheralState", "drivingModelData"])
+    sm = messaging.SubMaster(["deviceState", "pandaStates", "peripheralState", "drivingModelData"])
   except Exception:
+    cloudlog.exception("companion telemetry unavailable")
     return
   while True:
     try:
       sm.update(200)
+      if sm.updated["pandaStates"]:
+        states = sm["pandaStates"]
+        known = sm.valid["pandaStates"] and len(states) and all(str(ps.pandaType) != "unknown" for ps in states)
+        _IGNITION = (sm.logMonoTime["pandaStates"] * 1e-9, any(ps.ignitionCan or ps.ignitionLine for ps in states) if known else None)
+      if sm.updated["deviceState"]:
+        ds = sm["deviceState"]
+        _STATE = (sm.logMonoTime["deviceState"] * 1e-9, bool(ds.started) if sm.valid["deviceState"] else None)
+        if ACCESS.pin and not _parked():
+          ACCESS.cancel()
+        usb = next((d for d in ds.usbState.devices if is_chestnut_usb_id(d.vendorId, d.productId)), None)
+        _USB = {"present": usb is not None, "mbps": int(usb.speedMbps) if usb else None,
+                "errors": int(usb.linkErrorCount) if usb else None}
+        if sm.valid["deviceState"]:
+          DIAG.link(_USB)
       with _TELEM_LOCK:
-        if sm.updated["peripheralState"]:
+        if sm.updated["peripheralState"] and sm.valid["peripheralState"]:
+          _TELEM_CACHE["fan_ts"] = sm.logMonoTime["peripheralState"] * 1e-9
           _TELEM_CACHE["c4_fan_rpm"] = int(sm["peripheralState"].fanSpeedRpm)
-        if sm.updated["drivingModelData"]:
+        if sm.updated["drivingModelData"] and sm.valid["drivingModelData"]:
           mt = float(sm["drivingModelData"].modelExecutionTime)
-          if mt > 0:
+          if mt > 0 and math.isfinite(mt):
+            _TELEM_CACHE["exec_ts"] = sm.logMonoTime["drivingModelData"] * 1e-9
+            _TIMES.append((_TELEM_CACHE["exec_ts"], round(mt * 1000, 1)))
             _TELEM_CACHE["model_exec_ms"] = round(mt * 1000.0, 1)
-        if sm.updated["chestnutGpuState"] and sm.valid["chestnutGpuState"]:
-          g = sm["chestnutGpuState"]
-          _TELEM_CACHE["gpu_live"] = {
-            "ts": time.time(),
-            "temp_c": round(float(g.tempC), 1),
-            "mem_temp_c": round(float(g.memoryTempC), 1),
-            "power_w": round(float(g.powerDrawW), 1),
-            "power_limit_w": round(float(g.powerLimitW), 1),
-            "usage_pct": round(float(g.gpuUsagePercent), 1),
-            "clock_mhz": int(round(float(g.gpuClockMhz))),
-            "fan_rpm": int(round(float(g.fanSpeedRpm))),
-          }
     except Exception:
       time.sleep(1.0)
 
@@ -101,47 +142,49 @@ def _read_gpu_telemetry(params: Params, big_bundle) -> dict:
   try:
     with open("/dev/shm/chestnut_gpu_info.json", "r", encoding="utf-8") as f:
       d = json.load(f)
-      if time.time() - float(d.get("ts", 0)) <= 15.0:
+      # ChestnutGpuState.send repeats cached metrics at 10 Hz. Only the SMU
+      # sidecar timestamps actual hardware reads (every 100 publishes).
+      if 0 <= time.time() - float(d.get("ts", 0)) <= 15 and _USB.get("present"):
         shm_info = d
   except (OSError, ValueError):
     pass
 
   with _TELEM_LOCK:
-    live = dict(_TELEM_CACHE["gpu_live"]) if _TELEM_CACHE["gpu_live"] else None
-    c4_fan_rpm = _TELEM_CACHE["c4_fan_rpm"]
-    model_exec_ms = _TELEM_CACHE["model_exec_ms"]
+    now = _now()
+    fan_ts, exec_ts = _TELEM_CACHE.get("fan_ts"), _TELEM_CACHE.get("exec_ts")
+    c4_fan_rpm = _TELEM_CACHE["c4_fan_rpm"] if 0 <= now - _TELEM_CACHE.get("fan_ts", -10) < 5 else None
+    model_exec_ms = _TELEM_CACHE["model_exec_ms"] if 0 <= now - _TELEM_CACHE.get("exec_ts", -10) < 2 else None
+    times = sorted(v for ts, v in _TIMES if 0 <= now - ts <= 60)
 
-  if live and time.time() - float(live.get("ts", 0)) > 15.0:
-    live = None
-
-  src = live or shm_info or {}
+  src = shm_info or {}
   active = params.get_bool("ChestnutActive")
   model_vram_gb = None
-  if big_bundle and big_bundle.models:
+  if active and src and src.get("vram_used_gb") is None and big_bundle and big_bundle.models:
     pkl_path = os.path.join(Paths.model_root(), big_bundle.models[0].artifact.fileName)
     if os.path.isfile(pkl_path):
       # Weights + runtime activations/KV buffers (~1.35x pkl size when active)
       model_vram_gb = round(os.path.getsize(pkl_path) / (1024 ** 3) * 1.35, 2)
 
-  vram_total_gb = (shm_info or {}).get("vram_total_gb") or specs.get("vram_total_gb") or 8.0
+  vram_total_gb = (shm_info or {}).get("vram_total_gb") or specs.get("vram_total_gb")
   vram_used_gb = (shm_info or {}).get("vram_used_gb")
-  if active and (vram_used_gb is None or vram_used_gb <= 0.1):
-    vram_used_gb = model_vram_gb
-  elif not active:
-    vram_used_gb = 0.0
-
+  active = active and bool(src) and bool(_USB.get("present"))
   return {
-    "online": bool(live or shm_info or active),
+    "online": bool(src),
+    "sample_ts": float(src["ts"]) if src else None,
+    "estimated_gb": model_vram_gb if active and vram_used_gb is None else None,
+    "p95_ms": times[math.ceil(.95 * len(times)) - 1] if active and times and model_exec_ms else None,
     "temp_c": src.get("temp_c"),
     "mem_temp_c": src.get("mem_temp_c"),
     "usage_pct": src.get("usage_pct"),
     "clock_mhz": src.get("clock_mhz"),
     "fan_rpm": src.get("fan_rpm"),
     "power_w": src.get("power_w"),
-    "power_limit_w": src.get("power_limit_w") or specs.get("power_limit_w") or 100.0,
+    "power_limit_w": src.get("power_limit_w") or specs.get("power_limit_w"),
     "vram_used_gb": vram_used_gb,
     "vram_total_gb": vram_total_gb,
     "model_exec_ms": model_exec_ms if active else None,
+    "exec_ts": exec_ts,
+    "fan_ts": fan_ts,
     "c4_fan_rpm": c4_fan_rpm,
   }
 
@@ -213,7 +256,7 @@ def _build_status(params: Params) -> dict:
     "ok": True,
     "ts": time.time(),
     "is_offroad": params.get_bool("IsOffroad"),
-    "chestnut_present": chestnut_present(),
+    "chestnut_present": bool(_USB.get("present")),
     "chestnut_active": params.get_bool("ChestnutActive"),
     "chestnut_loading": params.get_bool("ChestnutLoading"),
     "active_big_model": big_b.displayName if big_b else None,
@@ -374,17 +417,37 @@ def _delete_model(params: Params, source: str, file_name: str) -> dict:
   return {"ok": True, "freed_mb": round(freed / (1024 * 1024), 1)}
 
 
+def _list_routes(limit=30):
+  with _ROUTE_LOCK:
+    if not _ROUTES or time.monotonic() - _ROUTES["ts"] >= 15:
+      _ROUTES.update(rows=_scan_routes(limit), ts=time.monotonic())
+    return _ROUTES["rows"][:limit]
+
+
 def _delete_route(route: str) -> dict:
+  with _MUX_LOCK, _ROUTE_LOCK:
+    _ROUTES.clear()
+    return _remove_segments(route)
+
+
+def _remove_segments(route):
   if not _ROUTE_RE.match(route):
     raise ValueError("invalid route name")
   removed = 0
   freed = 0
-  for entry in list(REALDATA_DIR.glob(f"{route}--*")):
+  entries = list(REALDATA_DIR.glob(f"{route}--*"))
+  current = CompanionHandler.params.get("CurrentRoute") or ""
+  if isinstance(current, bytes):
+    current = current.decode()
+  if route in current or any(any(e.glob("*.lock")) for e in entries):
+    raise PermissionError("current or locked route")
+  for entry in entries:
     if entry.is_dir() and _SEG_RE.match(entry.name):
       for p in entry.rglob("*"):
         if p.is_file():
           freed += p.stat().st_size
-      shutil.rmtree(entry, ignore_errors=True)
+      _require_parked()
+      shutil.rmtree(entry)
       removed += 1
   if removed == 0:
     raise FileNotFoundError("route not found")
@@ -394,25 +457,25 @@ def _delete_route(route: str) -> dict:
 def _get_or_mux_clip(route: str, cam: str, start_seg: int, offset_sec: float, duration_sec: float) -> Path:
   if not _ROUTE_RE.match(route) or cam not in _VALID_CAMS:
     raise FileNotFoundError("invalid route or camera")
-  offset_sec = max(0.0, min(59.0, float(offset_sec)))
-  duration_sec = max(10.0, min(300.0, float(duration_sec)))
-  num_segs = int((offset_sec + duration_sec + 59.99) // 60) + 1
-  hevc_paths: list[str] = []
-  for seg_idx in range(start_seg, start_seg + num_segs):
-    fp = REALDATA_DIR / f"{route}--{seg_idx}" / f"{cam}.hevc"
-    if fp.is_file():
-      hevc_paths.append(str(fp))
-    elif hevc_paths:
-      break
-  if not hevc_paths:
-    raise FileNotFoundError("no camera segments found")
-
+  if start_seg < 0 or not 0 <= offset_sec < 60 or not 10 <= duration_sec <= 300:
+    raise ValueError("invalid clip interval")
+  count = math.ceil((offset_sec + duration_sec) / 60)
+  hevc_paths = []
+  signature = []
+  for idx in range(start_seg, start_seg + count):
+    fp = REALDATA_DIR / f"{route}--{idx}" / f"{cam}.hevc"
+    if not fp.is_file():
+      raise FileNotFoundError(f"missing segment {idx}")
+    st = fp.stat()
+    signature.append((st.st_mtime_ns, st.st_size))
+    hevc_paths.append(str(fp))
+  digest = hashlib.sha256(repr((signature, offset_sec, duration_sec)).encode()).hexdigest()[:20]
   MP4_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-  tag = f"clip_{route}_s{start_seg}_o{int(offset_sec)}_d{int(duration_sec)}_{cam}.mp4"
+  tag = f"clip_{route}_s{start_seg}_{digest}_{cam}.mp4"
   dst = MP4_CACHE_DIR / tag
   with _MUX_LOCK:
     if not dst.is_file():
-      mux_hevc_clip_to_mp4(hevc_paths, str(dst), start_sec=offset_sec, duration_sec=duration_sec, fps=20)
+      mux_hevc_clip_to_mp4(hevc_paths, str(dst), start_sec=offset_sec, duration_sec=duration_sec, fps=20, check=_require_parked)
     cached = sorted(MP4_CACHE_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
     for old in cached[MP4_CACHE_MAX_FILES:]:
       try:
@@ -422,7 +485,7 @@ def _get_or_mux_clip(route: str, cam: str, start_seg: int, offset_sec: float, du
   return dst
 
 
-def _list_routes(limit: int = 30) -> list[dict]:
+def _scan_routes(limit: int = 30) -> list[dict]:
   if not REALDATA_DIR.is_dir():
     return []
   grouped: dict[str, list[dict]] = {}
@@ -480,10 +543,10 @@ def _get_or_mux_mp4(seg_name: str, cam: str) -> Path:
     raise FileNotFoundError(f"missing {src.name}")
 
   MP4_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-  dst = MP4_CACHE_DIR / f"{seg_name}_{cam}.mp4"
+  dst = MP4_CACHE_DIR / f"v2_{seg_name}_{cam}.mp4"
   with _MUX_LOCK:
     if not dst.is_file() or dst.stat().st_mtime < src.stat().st_mtime:
-      mux_hevc_to_mp4(str(src), str(dst), fps=20)
+      mux_hevc_to_mp4(str(src), str(dst), fps=20, check=_require_parked)
     # Trim LRU cache so /tmp never fills up
     cached = sorted(MP4_CACHE_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
     for old in cached[MP4_CACHE_MAX_FILES:]:
@@ -501,24 +564,31 @@ class CompanionHandler(BaseHTTPRequestHandler):
   def log_message(self, format: str, *args) -> None:
     return
 
-  def _send_cors(self) -> None:
-    self.send_header("Access-Control-Allow-Origin", "*")
-    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-    self.send_header("Access-Control-Allow-Headers", "Content-Type, Range")
+  def _authenticated(self):
+    cookies = SimpleCookie()
+    cookies.load(self.headers.get("Cookie", ""))
+    return "c4key" in cookies and ACCESS.valid(cookies["c4key"].value)
+
+  def _headers(self):
+    self.send_header("Cache-Control", "no-store")
+    self.send_header("X-Frame-Options", "DENY")
+    self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+    if getattr(self, "_issued", None):
+      self.send_header("Set-Cookie", f"c4key={self._issued}; HttpOnly; SameSite=Strict; Path=/api/; Max-Age=2592000")
+      self._issued = None
 
   def _send_json(self, payload: dict, status: int = HTTPStatus.OK) -> None:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     self.send_response(status)
-    self._send_cors()
+    self._headers()
     self.send_header("Content-Type", "application/json; charset=utf-8")
     self.send_header("Content-Length", str(len(body)))
-    self.send_header("Cache-Control", "no-store")
     self.end_headers()
     self.wfile.write(body)
 
   def _send_bytes(self, body: bytes, content_type: str, status: int = HTTPStatus.OK) -> None:
     self.send_response(status)
-    self._send_cors()
+    self._headers()
     self.send_header("Content-Type", content_type)
     self.send_header("Content-Length", str(len(body)))
     self.end_headers()
@@ -527,26 +597,20 @@ class CompanionHandler(BaseHTTPRequestHandler):
   def _send_file_range(self, path: Path, content_type: str, download_name: str | None = None) -> None:
     size = path.stat().st_size
     range_hdr = self.headers.get("Range")
-    start, end = 0, size - 1
-    status = HTTPStatus.OK
-    if range_hdr and range_hdr.startswith("bytes="):
-      spec = range_hdr[6:].split(",", 1)[0].strip()
-      s_str, _, e_str = spec.partition("-")
-      if s_str:
-        start = max(0, int(s_str))
-      if e_str:
-        end = min(size - 1, int(e_str))
-      if start > end or start >= size:
-        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-        self.send_header("Content-Range", f"bytes */{size}")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-        return
-      status = HTTPStatus.PARTIAL_CONTENT
+    _require_parked()
+    try:
+      start, end = byte_range(range_hdr, size)
+    except ValueError:
+      self.send_response(416)
+      self.send_header("Content-Range", f"bytes */{size}")
+      self.send_header("Content-Length", "0")
+      self.end_headers()
+      return
+    status = HTTPStatus.PARTIAL_CONTENT if range_hdr else HTTPStatus.OK
 
     length = end - start + 1
     self.send_response(status)
-    self._send_cors()
+    self._headers()
     self.send_header("Content-Type", content_type)
     self.send_header("Accept-Ranges", "bytes")
     self.send_header("Content-Length", str(length))
@@ -560,14 +624,15 @@ class CompanionHandler(BaseHTTPRequestHandler):
       remaining = length
       while remaining > 0:
         chunk = f.read(min(256 * 1024, remaining))
-        if not chunk:
-          break
+        if not chunk or not _parked() or not self._authenticated():
+          self.close_connection = True
+          return
         self.wfile.write(chunk)
         remaining -= len(chunk)
 
   def do_OPTIONS(self) -> None:
     self.send_response(HTTPStatus.NO_CONTENT)
-    self._send_cors()
+    self._headers()
     self.send_header("Content-Length", "0")
     self.end_headers()
 
@@ -579,9 +644,11 @@ class CompanionHandler(BaseHTTPRequestHandler):
       if path in ("/", "/index.html"):
         self._send_bytes(UI_HTML_PATH.read_bytes(), "text/html; charset=utf-8")
         return
-      if path == "/api/status":
-        self._send_json(_build_status(self.params))
-        return
+      if not self._authenticated():
+        return self._send_json({"error": "pair required"}, 401)
+      if path in ("/api/status", "/api/gpu"):
+        return self._send_json(_snapshot(path, query))
+      _require_parked()
       if path == "/api/config":
         self._send_json(_build_config())
         return
@@ -589,7 +656,9 @@ class CompanionHandler(BaseHTTPRequestHandler):
         self._send_json(_list_models(self.params))
         return
       if path == "/api/dashcam/routes":
-        self._send_json({"routes": _list_routes()})
+        rows = _list_routes()
+        _require_parked()
+        self._send_json({"routes": rows})
         return
 
       if path.startswith("/api/dashcam/hls/") and path.endswith(".m3u8"):
@@ -655,6 +724,12 @@ class CompanionHandler(BaseHTTPRequestHandler):
         return
 
       self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+    except (BrokenPipeError, ConnectionResetError):
+      self.close_connection = True
+    except PermissionError as e:
+      self._send_json({"error": str(e)}, 423)
+    except ValueError as e:
+      self._send_json({"error": str(e)}, 422)
     except FileNotFoundError as e:
       self._send_json({"error": str(e)}, HTTPStatus.NOT_FOUND)
     except Exception as e:
@@ -665,45 +740,127 @@ class CompanionHandler(BaseHTTPRequestHandler):
     path = unquote(urlparse(self.path).path)
     try:
       clen = int(self.headers.get("Content-Length", "0"))
-      raw = self.rfile.read(min(clen, 64 * 1024)) if clen > 0 else b"{}"
-      body = json.loads(raw.decode("utf-8") or "{}")
+      if not 0 <= clen <= 65536 or self.headers.get_content_type() != "application/json" or (
+          "Origin" in self.headers and self.headers["Origin"] != "http://" + self.headers.get("Host", "")):
+        self.close_connection = True
+        return self._send_json({"error": "invalid request"}, 400)
+      body = json.loads(self.rfile.read(clen))
       if not isinstance(body, dict):
-        self._send_json({"error": "expected JSON object"}, HTTPStatus.BAD_REQUEST)
-        return
+        raise ValueError("expected object")
+      with ACCESS.lock:
+        _require_parked()
+        if path == "/api/pair/start":
+          ACCESS.issue()
+          result = {"ok": True}
+        elif path == "/api/pair":
+          self._issued = ACCESS.pair(body.get("code"))
+          result = {"ok": True}
+        elif not self._authenticated():
+          result = None
+        else:
+          result = self._write(path, body)
+      self._send_json(result or {"error": "pair required"}, 200 if result is not None else 401)
+    except PermissionError as e:
+      self._send_json({"error": str(e)}, 403 if path.startswith("/api/pair") and _parked() else 423)
+    except (ValueError, FileNotFoundError) as e:
+      self._send_json({"error": str(e)}, 400)
+    except Exception:
+      cloudlog.exception("companion write failed")
+      self._send_json({"error": "write failed"}, 500)
 
-      if path == "/api/config":
-        self._send_json(_apply_config(body))
-        return
-      if path == "/api/models/select":
-        self._send_json(_select_model(self.params, str(body.get("source", "")), str(body.get("ref", ""))))
-        return
-      if path == "/api/models/delete":
-        self._send_json(_delete_model(self.params, str(body.get("source", "")), str(body.get("file_name", ""))))
-        return
-      if path == "/api/dashcam/delete_route":
-        self._send_json(_delete_route(str(body.get("route", ""))))
-        return
-      if path == "/api/system/onroad_cycle":
-        if not body.get("confirm"):
-          self._send_json({"error": "confirm required"}, HTTPStatus.BAD_REQUEST)
-          return
-        self.params.put_bool("OnroadCycleRequested", True)
-        self._send_json({"ok": True})
-        return
-      if path == "/api/system/reboot":
-        if not body.get("confirm"):
-          self._send_json({"error": "confirm required"}, HTTPStatus.BAD_REQUEST)
-          return
-        threading.Timer(0.5, lambda: subprocess.run(["sudo", "reboot"], check=False)).start()
-        self._send_json({"ok": True})
-        return
+  def _write(self, path, body):
+    if path == "/api/drive_sync" and isinstance(body.get("enabled"), bool):
+      ACCESS.save(ACCESS.devices, body["enabled"])
+    elif path == "/api/unpair":
+      ACCESS.cancel()
+      ACCESS.save([], False)
+    elif path == "/api/config":
+      return _apply_config(body)
+    elif path == "/api/models/select":
+      return _select_model(self.params, str(body.get("source", "")), str(body.get("ref", "")))
+    elif path == "/api/models/delete":
+      return _delete_model(self.params, str(body.get("source", "")), str(body.get("file_name", "")))
+    elif path == "/api/dashcam/delete_route":
+      return _delete_route(str(body.get("route", "")))
+    elif path == "/api/system/onroad_cycle" and body.get("confirm") is True:
+      self.params.put_bool("OnroadCycleRequested", True)
+    elif path == "/api/system/reboot" and body.get("confirm") is True:
+      threading.Timer(.5, lambda: _parked() and subprocess.run(["sudo", "reboot"], check=False)).start()
+    else:
+      raise ValueError("unknown operation or missing confirmation")
+    return {"ok": True}
 
-      self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
-    except ValueError as e:
-      self._send_json({"error": str(e)}, HTTPStatus.BAD_REQUEST)
-    except Exception as e:
-      cloudlog.exception(f"c4_companion POST {path} failed: {e}")
-      self._send_json({"error": str(e)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+def _snapshot(path, query):
+  global _DEMAND
+  off = _parked()
+  ts, started = _STATE
+  if not off and not (ACCESS.sync and started is True and 0 <= _now() - ts < 2):
+    raise PermissionError("parking required")
+  base = {"is_offroad": off, "drive_sync": ACCESS.sync}
+  if query.get("fields") == ["access"]:
+    return base
+  if time.monotonic() >= _DEMAND:
+    _READY.clear()
+    _DEMAND = time.monotonic() + 5
+    _WAKE.set()
+  else:
+    _DEMAND = time.monotonic() + 5
+  if not _READY.is_set():
+    _READY.wait(1.5)
+    if _parked() != off or (not off and not (ACCESS.sync and _STATE[1] is True and 0 <= _now() - _STATE[0] < 2)):
+      raise PermissionError("parking state changed")
+  snap = _SNAPSHOT
+  if not snap or time.time() - snap["ts"] > 6:
+    raise ValueError("sampler unavailable")
+  if path == "/api/gpu":
+    return DIAG.details()
+  result = {**snap, **base}
+  gpu = snap["gpu"]
+  if gpu["online"] and (not _USB.get("present") or not 0 <= time.time() - gpu["sample_ts"] <= 15):
+    result.update(gpu={"online": False}, chestnut_active=False)
+  else:
+    result["gpu"] = dict(gpu)
+    if _now() - (gpu.get("exec_ts") or -10) >= 2:
+      result["gpu"].update(model_exec_ms=None, p95_ms=None)
+      result["chestnut_active"] = False
+    if _now() - (gpu.get("fan_ts") or -10) >= 5:
+      result["gpu"]["c4_fan_rpm"] = None
+  return result
+
+
+def _sample_loop():
+  global _SNAPSHOT
+  while True:
+    try:
+      if time.monotonic() < _DEMAND:
+        snap = _build_status(CompanionHandler.params)
+      else:
+        # Keep the flight recorder running without scanning P4/config, disk and thermal zones.
+        params = CompanionHandler.params
+        big = get_active_bundle(params, chestnut=True)
+        idle = {"ts": time.time(), "gpu": _read_gpu_telemetry(params, big),
+                "active_big_model": big.displayName if big else None,
+                "chestnut_active_raw": params.get_bool("ChestnutActive")}
+        DIAG.sample(idle, _USB)
+        _WAKE.wait(5)
+        _WAKE.clear()
+        continue
+      snap["chestnut_active_raw"] = snap["chestnut_active"]
+      snap["chestnut_active"] &= snap["gpu"]["online"] and snap["chestnut_present"] and snap["gpu"]["model_exec_ms"] is not None
+      DIAG.sample(snap, _USB)
+      _SNAPSHOT = snap
+      _READY.set()
+    except Exception:
+      cloudlog.exception("companion sampler failed")
+    time.sleep(1)
+
+
+def _start_logs():
+  sock = messaging.sub_sock("logMessage", conflate=False)
+  while True:
+    for msg in messaging.drain_sock(sock, wait_for_one=True):
+      DIAG.observe(str(msg.logMessage))
 
 
 def _start_bonjour(port: int) -> subprocess.Popen | None:
@@ -726,7 +883,9 @@ def main() -> None:
   except OSError:
     pass
 
-  threading.Thread(target=_telemetry_loop, daemon=True).start()
+  ACCESS.cancel()
+  for worker in (_telemetry_loop, _sample_loop, _start_logs):
+    threading.Thread(target=worker, daemon=True).start()
   avahi = _start_bonjour(PORT)
   server = ThreadingHTTPServer(("0.0.0.0", PORT), CompanionHandler)
   cloudlog.warning(f"c4_companion listening on 0.0.0.0:{PORT}")

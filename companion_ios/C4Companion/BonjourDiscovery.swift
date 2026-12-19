@@ -35,6 +35,7 @@ final class BonjourDiscovery: NSObject, ObservableObject {
     netBrowser = nil
     resolving.forEach { $0.stop() }
     resolving.removeAll()
+    devices.removeAll()
     isSearching = false
   }
 }
@@ -42,9 +43,19 @@ final class BonjourDiscovery: NSObject, ObservableObject {
 extension BonjourDiscovery: NetServiceBrowserDelegate, NetServiceDelegate {
   nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
     Task { @MainActor in
+      guard browser === self.netBrowser else { return }
       service.delegate = self
       self.resolving.append(service)
       service.resolve(withTimeout: 5.0)
+    }
+  }
+
+  nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
+    Task { @MainActor in
+      guard browser === self.netBrowser else { return }
+      self.resolving.filter { $0.name == service.name }.forEach { $0.stop() }
+      self.resolving.removeAll { $0.name == service.name }
+      self.devices.removeAll { $0.name == service.name }
     }
   }
 
@@ -71,6 +82,8 @@ extension BonjourDiscovery: NetServiceBrowserDelegate, NetServiceDelegate {
     guard let finalHost = host, !finalHost.isEmpty else { return }
     let dev = DiscoveredDevice(name: name, host: finalHost, port: port)
     Task { @MainActor in
+      guard self.resolving.contains(where: { $0 === sender }) else { return }
+      self.devices.removeAll { $0.name == name }
       if !self.devices.contains(dev) {
         self.devices.append(dev)
       }

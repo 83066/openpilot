@@ -1,3 +1,4 @@
+import Combine
 import AVKit
 import SwiftUI
 
@@ -66,17 +67,18 @@ struct DashcamView: View {
       await store.refreshRoutes()
     }
     .onAppear {
-      if store.routes.isEmpty {
+      if store.routes.isEmpty && !store.isLoadingRoutes {
         Task { await store.refreshRoutes() }
       }
     }
     .onDisappear {
       player.pause()
+      player.replaceCurrentItem(with: nil)
     }
     .onReceive(timer) { _ in
       let sec = player.currentTime().seconds
       if sec.isFinite && sec >= 0 {
-        currentPlaySec = min(59.0, sec)
+        currentPlaySec = min(59.95, sec)
       }
     }
     .onReceive(playEndPublisher) { note in
@@ -420,7 +422,9 @@ struct DashcamView: View {
     guard let playURL = url else { return }
 
     isSwitchingAngle = true
-    let item = AVPlayerItem(url: playURL)
+    let cookies = HTTPCookieStorage.shared.cookies(for: playURL) ?? []
+    let asset = AVURLAsset(url: playURL, options: [AVURLAssetHTTPCookiesKey: cookies])
+    let item = AVPlayerItem(asset: asset)
     player.replaceCurrentItem(with: item)
     if preserveTime && prevTime.isValid && prevTime.seconds > 0.5 {
       player.seek(to: prevTime, toleranceBefore: .init(seconds: 0.5, preferredTimescale: 600),

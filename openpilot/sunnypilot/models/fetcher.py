@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from requests.exceptions import (SSLError, RequestException, HTTPError)
 from openpilot.common.params import Params
@@ -138,66 +139,103 @@ class ModelFetcher:
   def active_source(chestnut_present: bool) -> str:
     return "chestnut" if chestnut_present else "qcom"
 
+  def _try_fetch_candidate(self, idx: int, candidate_url: str, timeout: tuple[float, float]) -> tuple[dict, list[custom.ModelManagerSP.ModelBundle]] | None:
+    try:
+      response = requests.get(candidate_url, timeout=timeout)
+    except (ConnectionError, SSLError, RequestException):
+      if idx == 0:
+        raise
+      doh_resp = get_via_doh(candidate_url, timeout=(2.5, 5.0))
+      if doh_resp is None:
+        raise
+      response = doh_resp
+
+    if response.status_code == 404:
+      cloudlog.error(f"Models URL returned 404 Not Found: {candidate_url}")
+      raise HTTPError(f"404 Not Found: {candidate_url}", response=response)
+
+    response.raise_for_status()
+
+    if is_html_hijack(response):
+      cloudlog.warning(f"HTML hijack response while fetching models ({candidate_url}), trying next candidate")
+      return None
+
+    json_data = response.json()
+    parsed = self.model_parser.parse_models(json_data)
+    if parsed:
+      return json_data, parsed
+    return None
+
   def _fetch_and_cache_models(self, source: str) -> list[custom.ModelManagerSP.ModelBundle] | None:
     """Fetches fresh model data from remote and updates cache.
+    Tries the preferred/origin source first with a tight timeout, then races China mirrors in parallel
+    so dead or carrier-blocked mirrors never stall model list updates.
     Returns None on transport errors. Raises on 404 and other fatal HTTP errors when all candidates fail.
     """
     model_url, _ = self.MODEL_SOURCES[source]
     candidates = candidate_manifest_urls(model_url)
     last_http_error: HTTPError | None = None
-    for pos, (idx, candidate_url) in enumerate(candidates):
-      timeout = 5 if len(candidates) > 1 and pos == 0 else 10
+
+    def _run_one(idx: int, url: str, timeout: tuple[float, float]):
       try:
-        try:
-          response = requests.get(candidate_url, timeout=timeout)
-        except (ConnectionError, SSLError, RequestException):
-          if idx == 0:
-            raise
-          doh_resp = get_via_doh(candidate_url, timeout=timeout)
-          if doh_resp is None:
-            raise
-          response = doh_resp
-
-        # Explicitly handle 404 differently
-        if response.status_code == 404:
-          cloudlog.error(f"Models URL returned 404 Not Found: {candidate_url}")
-          raise HTTPError(f"404 Not Found: {candidate_url}", response=response)
-
-        # Raise for any other 4xx/5xx
-        response.raise_for_status()
-
-        if is_html_hijack(response):
-          cloudlog.warning(f"HTML hijack response while fetching models ({candidate_url}), trying next candidate")
-          continue
-
-        json_data = response.json()
-        parsed = self.model_parser.parse_models(json_data)
-        if parsed:
-          self.model_caches[source].set(json_data)
-          if len(candidates) > 1:
-            mark_preferred("manifest", idx)
-          cloudlog.debug(f"Successfully updated models cache for {source} via {candidate_url}")
-          return parsed
-        if len(candidates) == 1:
-          return parsed
-        cloudlog.warning(f"Empty/invalid manifest from {candidate_url}, trying next candidate")
-
+        res = self._try_fetch_candidate(idx, url, timeout)
+        if res is None:
+          cloudlog.warning(f"Empty/invalid manifest from {url}, trying next candidate")
+        return idx, url, res, None
       except HTTPError as e:
-        last_http_error = e
-        if pos == len(candidates) - 1:
-          raise
-        cloudlog.warning(f"Manifest HTTP error ({candidate_url}), trying next candidate")
+        cloudlog.warning(f"Manifest HTTP error ({url}), trying next candidate")
+        return idx, url, None, e
       except ValueError as e:
-        cloudlog.warning(f"Invalid JSON manifest ({candidate_url}, possible DNS hijack): {e}")
+        cloudlog.warning(f"Invalid JSON manifest ({url}, possible DNS hijack): {e}")
+        return idx, url, None, None
       except ConnectionError as e:
-        cloudlog.warning(f"DNS/connection error while fetching models ({candidate_url}): {e}")
+        cloudlog.warning(f"DNS/connection error while fetching models ({url}): {e}")
+        return idx, url, None, None
       except SSLError as e:
-        cloudlog.warning(f"SSL error while fetching models ({candidate_url}): {e}")
+        cloudlog.warning(f"SSL error while fetching models ({url}): {e}")
+        return idx, url, None, None
       except RequestException as e:
-        cloudlog.warning(f"Request transport error while fetching models ({candidate_url}): {e}")
+        cloudlog.warning(f"Request transport error while fetching models ({url}): {e}")
+        return idx, url, None, None
       except Exception as e:
-        cloudlog.exception(f"Unexpected error fetching models ({candidate_url}): {e}")
-        return None
+        cloudlog.exception(f"Unexpected error fetching models ({url}): {e}")
+        return idx, url, None, None
+
+    # 1. Try primary (origin or persisted winning mirror) first with tight connect/read timeout
+    first_idx, first_url = candidates[0]
+    first_timeout = (3.0, 5.0) if len(candidates) > 1 else (5.0, 10.0)
+    idx, url, res, http_err = _run_one(first_idx, first_url, first_timeout)
+    if res is not None:
+      json_data, parsed = res
+      self.model_caches[source].set(json_data)
+      if len(candidates) > 1:
+        mark_preferred("manifest", idx)
+      cloudlog.debug(f"Successfully updated models cache for {source} via {url}")
+      return parsed
+    if http_err is not None:
+      last_http_error = http_err
+
+    # 2. Race remaining mirrors in bounded parallel waves (first valid manifest wins immediately)
+    remaining = candidates[1:]
+    if remaining:
+      wave_size = 4
+      for start in range(0, len(remaining), wave_size):
+        wave = remaining[start:start + wave_size]
+        pool = ThreadPoolExecutor(max_workers=len(wave))
+        try:
+          futs = [pool.submit(_run_one, c_idx, c_url, (3.0, 6.0)) for c_idx, c_url in wave]
+          for fut in as_completed(futs):
+            w_idx, w_url, w_res, w_err = fut.result()
+            if w_res is not None:
+              json_data, parsed = w_res
+              self.model_caches[source].set(json_data)
+              mark_preferred("manifest", w_idx)
+              cloudlog.warning(f"Updated models cache for {source} via mirror #{w_idx} ({w_url})")
+              return parsed
+            if w_err is not None:
+              last_http_error = w_err
+        finally:
+          pool.shutdown(wait=False, cancel_futures=True)
 
     if last_http_error is not None:
       raise last_http_error

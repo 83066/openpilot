@@ -13,6 +13,8 @@ All downloaded artifacts still undergo strict SHA256 verification against the ma
 from __future__ import annotations
 
 import ipaddress
+import json
+import os
 import re
 import threading
 import time
@@ -22,8 +24,11 @@ import requests
 from requests.adapters import HTTPAdapter
 
 PREFERRED_TTL_S = 1800.0
+PERSIST_PREFERRED_TTL_S = 86400.0
 DOH_CACHE_TTL_S = 300.0
 CUSTOM_HF_MIRROR_PATH = "/data/model_hf_mirror"
+CUSTOM_MANIFEST_MIRROR_PATH = "/data/model_manifest_mirror"
+PREFERRED_PERSIST_PATH = "/data/model_mirror_pref.json"
 
 DOH_ENDPOINTS = (
   "https://223.5.5.5/resolve",     # AliDNS DoH (direct IP, immune to UDP-53 pollution)
@@ -37,18 +42,60 @@ _HF_PREFIX = "https://huggingface.co/"
 
 _lock = threading.Lock()
 _preferred: dict[str, tuple[int, float]] = {}
+_preferred_loaded = False
 _doh_cache: dict[str, tuple[str, float]] = {}
 
 
 def reset_preferred_cache() -> None:
+  global _preferred_loaded
   with _lock:
     _preferred.clear()
     _doh_cache.clear()
+    _preferred_loaded = True
+
+
+def _load_persisted_preferred(now: float, persist_path: str = PREFERRED_PERSIST_PATH) -> None:
+  global _preferred_loaded
+  if _preferred_loaded:
+    return
+  _preferred_loaded = True
+  try:
+    with open(persist_path, "r", encoding="utf-8") as f:
+      data = json.load(f)
+    if not isinstance(data, dict):
+      return
+    wall_now = time.time()
+    for bucket, item in data.items():
+      if isinstance(item, dict):
+        idx = int(item.get("idx", 0))
+        saved_at = float(item.get("ts", 0.0))
+        if idx > 0 and 0.0 <= (wall_now - saved_at) < PERSIST_PREFERRED_TTL_S:
+          _preferred[bucket] = (idx, now + PREFERRED_TTL_S)
+  except (OSError, ValueError, TypeError):
+    pass
+
+
+def _save_persisted_preferred(bucket: str, idx: int, persist_path: str = PREFERRED_PERSIST_PATH) -> None:
+  try:
+    data: dict = {}
+    if os.path.isfile(persist_path):
+      with open(persist_path, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+        if isinstance(loaded, dict):
+          data = loaded
+    data[bucket] = {"idx": int(idx), "ts": time.time()}
+    tmp = f"{persist_path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+      json.dump(data, f)
+    os.replace(tmp, persist_path)
+  except OSError:
+    pass
 
 
 def _get_preferred(bucket: str, now: float | None = None) -> int:
   ts = time.monotonic() if now is None else now
   with _lock:
+    _load_persisted_preferred(ts)
     entry = _preferred.get(bucket)
     if entry is None:
       return 0
@@ -63,6 +110,7 @@ def mark_preferred(bucket: str, idx: int, now: float | None = None) -> None:
   ts = time.monotonic() if now is None else now
   with _lock:
     _preferred[bucket] = (idx, ts + PREFERRED_TTL_S)
+  _save_persisted_preferred(bucket, idx)
 
 
 def _ordered_indices(count: int, bucket: str, now: float | None = None) -> list[int]:
@@ -83,7 +131,8 @@ def _read_custom_hf_mirror(path: str = CUSTOM_HF_MIRROR_PATH) -> str | None:
   return None
 
 
-def candidate_manifest_urls(url: str, *, now: float | None = None) -> list[tuple[int, str]]:
+def candidate_manifest_urls(url: str, *, now: float | None = None,
+                            custom_mirror_path: str = CUSTOM_MANIFEST_MIRROR_PATH) -> list[tuple[int, str]]:
   """Return ordered (candidate_index, url) pairs for a model manifest URL."""
   m = _RAW_GH_RE.match(url)
   if not m:
@@ -94,8 +143,17 @@ def candidate_manifest_urls(url: str, *, now: float | None = None) -> list[tuple
     f"https://fastly.jsdelivr.net/gh/{owner}/{repo}@{branch}/{rel_path}",
     f"https://gcore.jsdelivr.net/gh/{owner}/{repo}@{branch}/{rel_path}",
     f"https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{rel_path}",
+    f"https://testingcf.jsdelivr.net/gh/{owner}/{repo}@{branch}/{rel_path}",
+    f"https://jsdelivr.b-cdn.net/gh/{owner}/{repo}@{branch}/{rel_path}",
+    f"https://jsd.onmicrosoft.cn/gh/{owner}/{repo}@{branch}/{rel_path}",
+    f"https://gh-proxy.com/{url}",
+    f"https://edgeone.gh-proxy.com/{url}",
+    f"https://hk.gh-proxy.com/{url}",
     f"https://ghfast.top/{url}",
   ]
+  custom = _read_custom_hf_mirror(custom_mirror_path)
+  if custom:
+    urls.append(f"{custom}{url}")
   return [(i, urls[i]) for i in _ordered_indices(len(urls), "manifest", now=now)]
 
 

@@ -122,6 +122,13 @@ class CheckUpdateButton(BigButton):
     failed = int(failed_count) > 0
 
     now = rl.get_time()
+    # Show background work even if the menu was opened after the request.
+    if updater_state in ("", "idle"):
+      self._expired_state = None
+    elif self._state == UpdaterState.IDLE and updater_state != getattr(self, "_expired_state", None):
+      self._waiting_for_updater_t = now
+      self._state = UpdaterState.UPDATER_RESPONDING
+      self.set_enabled(False)
     if self._state != UpdaterState.IDLE:
       elapsed = now - self._waiting_for_updater_t
       busy = updater_state not in ("", "idle")
@@ -143,6 +150,7 @@ class CheckUpdateButton(BigButton):
       self._state = UpdaterState.IDLE
       self._hide_value_t = now
       if not completed:
+        self._expired_state = updater_state
         self.set_value("更新超时，请重试" if busy else "更新器无响应")
         return
       if not failed and not ui_state.params.get_bool("UpdaterFetchAvailable"):
@@ -183,7 +191,7 @@ class InstallUpdateButton(BigButton):
     super()._update_state()
 
     desc = _split_description(ui_state.params.get("UpdaterNewDescription") or "")
-    value = f"{desc[0]} ({desc[1]})" if desc is not None else ""
+    value = f"{desc[1]} · {desc[2]}" if desc is not None else ""
     if self.get_value() != value:
       self.set_value(value)
 

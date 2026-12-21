@@ -26,7 +26,8 @@ class TestTransport(unittest.TestCase):
       gt.remote_heads(".", "opc4")
 
   @patch.object(gt, "command")
-  def test_stale_mirror(self, cmd):
+  @patch.object(gt, "git_endpoint_ready", return_value=True)
+  def test_stale_mirror(self, ready, cmd):
     attempted = []
     cmd.side_effect = ["opc4", gt.ORIGIN, "true", subprocess.TimeoutExpired("git", 300),
                        "", "b" * 40, "", SHA, ""]
@@ -40,3 +41,16 @@ class TestTransport(unittest.TestCase):
     with self.assertRaises(RuntimeError):
       gt.fetch_verified(".", "opc4", SHA, lambda _: None)
     self.assertEqual(cmd.call_count, 5)
+
+  @patch.object(gt, "command")
+  @patch.object(gt, "git_endpoint_ready", side_effect=[False, True])
+  def test_skip_stalled_origin(self, ready, cmd):
+    attempted = []
+    cmd.side_effect = ["opc4", gt.ORIGIN, "true", "", SHA, ""]
+    gt.fetch_verified(".", "opc4", SHA, attempted.append)
+    self.assertEqual(attempted, [0, 1])
+    self.assertIn(gt.MIRRORS[0] + gt.ORIGIN, cmd.call_args_list[3].args[0])
+
+  @patch.object(gt, "command", return_value="text/html")
+  def test_reject_proxy_landing_page(self, cmd):
+    self.assertFalse(gt.git_endpoint_ready(".", gt.ORIGIN))

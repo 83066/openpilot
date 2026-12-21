@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from urllib.parse import quote
 
 ORIGIN = "https://github.com/83066/openpilot.git"
@@ -12,6 +13,10 @@ ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
 
 
 def command(args, cwd, timeout):
+  # A timed-out git process can leave git-remote-https running. On AGNOS
+  # give read-only discovery its own deadline covering the entire child group.
+  if "ls-remote" in args and sys.platform == "linux" and os.path.exists("/usr/bin/timeout"):
+    args = ["/usr/bin/timeout", "-k", "1", str(timeout - 2), *args]
   return subprocess.run(args, cwd=cwd, env={**os.environ, **ENV}, timeout=timeout, check=True,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout.strip()
 
@@ -46,6 +51,16 @@ def remote_heads(cwd, target):
   return {target: sha}
 
 
+def git_endpoint_ready(cwd, url):
+  # git lowSpeedTime does not bound a stalled TCP/TLS handshake.
+  try:
+    kind = command(["curl", "-q", "-fsS", "--connect-timeout", "4", "--max-time", "6",
+                    "-o", os.devnull, "-w", "%{content_type}", url + "/info/refs?service=git-upload-pack"], cwd, 7)
+    return kind.split(";")[0].lower() == "application/x-git-upload-pack-advertisement"
+  except subprocess.SubprocessError:
+    return False
+
+
 def fetch_verified(cwd, branch, expected, progress):
   if not SHA.fullmatch(expected):
     raise ValueError("Missing verified branch head")
@@ -57,6 +72,9 @@ def fetch_verified(cwd, branch, expected, progress):
   failures = []
   for index, source in enumerate(sources):
     progress(index)
+    if len(sources) > 1 and not git_endpoint_ready(cwd, source if index else ORIGIN):
+      failures.append(f"{index}: Git endpoint unavailable")
+      continue
     args = ["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=12",
             "-c", "fetch.fsckObjects=true", "-c", "protocol.version=2"]
     if index:

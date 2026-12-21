@@ -1,6 +1,7 @@
 import json
 import subprocess
 import time
+from dataclasses import replace
 from openpilot.selfdrive.controls.lib.tesla_custom_config import get_tlssc_alert_enabled
 from enum import StrEnum
 from typing import NamedTuple
@@ -71,11 +72,11 @@ ALERT_TEXT_ZH = {
 def _localize_alert(alert: Alert | None) -> Alert | None:
   if alert is None:
     return None
-  t1 = ALERT_TEXT_ZH.get(alert.alert_text_1, alert.alert_text_1)
-  t2 = ALERT_TEXT_ZH.get(alert.alert_text_2, alert.alert_text_2)
-  if t1 == alert.alert_text_1 and t2 == alert.alert_text_2:
+  t1 = ALERT_TEXT_ZH.get(alert.text1, alert.text1)
+  t2 = ALERT_TEXT_ZH.get(alert.text2, alert.text2)
+  if t1 == alert.text1 and t2 == alert.text2:
     return alert
-  return Alert(t1, t2, alert.alert_type, alert.alert_size, alert.alert_status)
+  return replace(alert, text1=t1, text2=t2)
 
 
 class IconSide(StrEnum):
@@ -175,13 +176,17 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     st = d.get("state", "IDLE")
     dist = int(d.get("dist", 0))
     if st == "STOPPING":
-      self._tlssc_cached_alert = Alert(f"红灯减速 {dist}m", "", "tlssc/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+      self._tlssc_cached_alert = Alert(text1=f"红灯减速 {dist}m", text2="", alert_type="tlssc/normal",
+                                       size=log.SelfdriveState.AlertSize.small, status=AlertStatus.normal)
     elif st == "STOPPED_LATCH":
-      self._tlssc_cached_alert = Alert("红灯等待", "绿灯请轻点油门", "tlssc/normal", log.SelfdriveState.AlertSize.mid, AlertStatus.normal)
+      self._tlssc_cached_alert = Alert(text1="红灯等待", text2="绿灯请轻点油门", alert_type="tlssc/normal",
+                                       size=log.SelfdriveState.AlertSize.mid, status=AlertStatus.normal)
     elif st == "STOPPED_RED":
-      self._tlssc_cached_alert = Alert("红灯等待", "", "tlssc/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+      self._tlssc_cached_alert = Alert(text1="红灯等待", text2="", alert_type="tlssc/normal",
+                                       size=log.SelfdriveState.AlertSize.small, status=AlertStatus.normal)
     elif st == "LAUNCH":
-      self._tlssc_cached_alert = Alert("绿灯起步", "", "tlssc/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+      self._tlssc_cached_alert = Alert(text1="绿灯起步", text2="", alert_type="tlssc/normal",
+                                       size=log.SelfdriveState.AlertSize.small, status=AlertStatus.normal)
     else:
       self._tlssc_cached_alert = None
     return self._tlssc_cached_alert
@@ -228,9 +233,11 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
         min_cm = min(min_cm, r_cm)
       title = " · ".join(parts)
       if min_cm <= 40:
-        self._p4_park_cached_alert = Alert(title, "注意近距防剐蹭", "p4park/warning", log.SelfdriveState.AlertSize.mid, AlertStatus.userPrompt)
+        self._p4_park_cached_alert = Alert(text1=title, text2="注意近距防剐蹭", alert_type="p4park/warning",
+                                       size=log.SelfdriveState.AlertSize.mid, status=AlertStatus.userPrompt)
       else:
-        self._p4_park_cached_alert = Alert(title, "P4雷达测距", "p4park/normal", log.SelfdriveState.AlertSize.small, AlertStatus.normal)
+        self._p4_park_cached_alert = Alert(text1=title, text2="P4雷达测距", alert_type="p4park/normal",
+                                       size=log.SelfdriveState.AlertSize.small, status=AlertStatus.normal)
       return self._p4_park_cached_alert
     except Exception:
       self._p4_park_cached_alert = None

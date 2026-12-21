@@ -6,6 +6,7 @@ import threading
 from openpilot.selfdrive.controls.lib import p4_link
 
 CONFIG_PATH = "/data/tesla_custom_config.json"
+CHOICES_DIR = "opc4_tesla_choices"
 TLSSC_FLAG_PATH = "/data/tesla_tlssc"
 COEXIST_FLAG_PATH = "/data/tesla_coexist"
 LC_ABORT_FLAG_PATH = "/data/tesla_lc_abort"
@@ -123,13 +124,23 @@ def load_config(path: str = CONFIG_PATH) -> dict[str, int]:
   return cfg
 
 
-def save_config(cfg: dict[str, int], path: str = CONFIG_PATH) -> None:
+def _remember_choices(path, keys):
+  # Independent markers avoid lost updates between the touchscreen and companion.
+  directory = os.path.join(os.path.dirname(path), CHOICES_DIR)
+  if os.path.isdir(directory):
+    for key in keys:
+      with open(os.path.join(directory, key), "a", encoding="utf-8"):
+        pass
+
+
+def save_config(cfg: dict[str, int], path: str = CONFIG_PATH, *, selected=None) -> None:
   clean = {k: _clamp_level(cfg.get(k, default), default, CONFIG_VALID_RANGES[k]) for k, default in DEFAULT_CONFIG.items()}
   tmp = f"{path}.tmp"
   try:
     with open(tmp, "w", encoding="utf-8") as f:
       json.dump(clean, f, separators=(",", ":"))
     os.replace(tmp, path)
+    _remember_choices(path, clean if selected is None else selected)
   except OSError:
     pass
 
@@ -138,7 +149,7 @@ def set_level(key: str, level: int, path: str = CONFIG_PATH) -> dict[str, int]:
   cfg = load_config(path)
   if key in DEFAULT_CONFIG:
     cfg[key] = _clamp_level(level, DEFAULT_CONFIG[key], CONFIG_VALID_RANGES[key])
-    save_config(cfg, path)
+    save_config(cfg, path, selected=(key,))
   return cfg
 
 
@@ -151,13 +162,7 @@ def get_tlssc_enabled(path: str = TLSSC_FLAG_PATH) -> bool:
 
 
 def set_tlssc_enabled(enabled: bool, path: str = TLSSC_FLAG_PATH) -> None:
-  tmp = f"{path}.tmp"
-  try:
-    with open(tmp, "w", encoding="utf-8") as f:
-      f.write("1" if enabled else "0")
-    os.replace(tmp, path)
-  except OSError:
-    pass
+  _set_flag(path, enabled)
 
 
 def get_coexist_enabled(path: str = COEXIST_FLAG_PATH) -> bool:
@@ -171,6 +176,7 @@ def set_coexist_enabled(enabled: bool, path: str = COEXIST_FLAG_PATH) -> None:
         f.write("1")
     elif os.path.exists(path):
       os.unlink(path)
+    _remember_choices(path, (os.path.basename(path),))
   except OSError:
     pass
 
@@ -185,13 +191,7 @@ def get_lc_abort_enabled(path: str = LC_ABORT_FLAG_PATH) -> bool:
 
 
 def set_lc_abort_enabled(enabled: bool, path: str = LC_ABORT_FLAG_PATH) -> None:
-  tmp = f"{path}.tmp"
-  try:
-    with open(tmp, "w", encoding="utf-8") as f:
-      f.write("1" if enabled else "0")
-    os.replace(tmp, path)
-  except OSError:
-    pass
+  _set_flag(path, enabled)
 
 
 def _get_flag_default_true(path: str) -> bool:
@@ -208,6 +208,8 @@ def _set_flag(path: str, enabled: bool) -> None:
     with open(tmp, "w", encoding="utf-8") as f:
       f.write("1" if enabled else "0")
     os.replace(tmp, path)
+    if path != LOG_UPLOAD_FLAG_PATH:
+      _remember_choices(path, (os.path.basename(path),))
   except OSError:
     pass
 
@@ -308,7 +310,7 @@ def apply_preset(preset_idx: int, path: str = CONFIG_PATH) -> dict[str, int]:
     set_side_avoid_enabled(fl["side_avoid"])
     set_blinker_pause_lat_enabled(fl["blinker_pause"])
     set_cem_enabled(fl["cem"])
-  save_config(cfg, path)
+  save_config(cfg, path, selected=["preset_mode", *(pdef["levels"] if pdef else {})])
   return cfg
 
 

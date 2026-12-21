@@ -55,6 +55,14 @@ def manager_init() -> None:
   if not PC:
     run_migration(params)
     run_migration_zp(params)
+    if HARDWARE.get_device_type() == "mici":
+      try:
+        from openpilot.sunnypilot.system.tesla_defaults import apply_defaults
+        changed = apply_defaults()
+        if changed:
+          cloudlog.info(f"Applied opc4 Tesla defaults: {changed}")
+      except Exception:
+        cloudlog.exception("Could not apply opc4 Tesla defaults")
 
   if params.get_bool("AlwaysOnDMLock"):
     params.put_bool("AlwaysOnDM", True, block=True)

@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "levels": {
+    "preset_mode": 0,
+    "control_mode": 0,
+    "launch_level": 2,
+    "lead_launch_level": 2,
+    "brake_level": 0,
+    "follow_level": 1,
+    "coast_level": 1,
+    "sla_mode": 0,
+    "coop_mode": 3
+  },
+  "flags": {
+    "tlssc": false,
+    "tlssc_alert": true,
+    "auto_personality": true,
+    "auto_lc_smooth": true,
+    "cutin": true,
+    "lc_abort": true,
+    "side_avoid": true,
+    "blinker_pause": true,
+    "cem": true,
+    "coexist": false,
+    "p4_enabled": true
+  }
+}

@@ -66,6 +66,8 @@ class CheckUpdateButton(BigButton):
     ui_state.add_offroad_transition_callback(self.offroad_transition)
 
   def offroad_transition(self):
+    self._state = UpdaterState.IDLE
+    self.set_rotate_icon(False)
     if ui_state.is_offroad():
       self.set_enabled(True)
 
@@ -83,6 +85,11 @@ class CheckUpdateButton(BigButton):
     self._signal_updater(self.CHECK_FOR_UPDATE)
 
   def _signal_updater(self, sig: str):
+    if ui_state.started or self._state != UpdaterState.IDLE:
+      return
+    self._last_check = ui_state.params.get("LastUpdateTime")
+    self._last_failures = ui_state.params.get("UpdateFailedCount") or 0
+    self._waiting_for_updater_t = rl.get_time()
     self.set_enabled(False)
     self._state = UpdaterState.WAITING_FOR_UPDATER
     self._hide_value_t = None
@@ -90,7 +97,7 @@ class CheckUpdateButton(BigButton):
     self.set_icon(self._txt_update_icon)
 
     def run():
-      subprocess.run(f"pkill -{sig} -f {self.UPDATER_PROC}", shell=True)
+      subprocess.run(["pkill", "-" + sig, "-f", "^" + self.UPDATER_PROC.replace(".", r"\.") + "$"], check=False)
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -105,6 +112,8 @@ class CheckUpdateButton(BigButton):
     super()._update_state()
 
     if ui_state.started:
+      self._state = UpdaterState.IDLE
+      self.set_rotate_icon(False)
       self.set_enabled(False)
       return
 
@@ -112,32 +121,35 @@ class CheckUpdateButton(BigButton):
     failed_count = ui_state.params.get("UpdateFailedCount") or 0
     failed = int(failed_count) > 0
 
-    if self._state == UpdaterState.WAITING_FOR_UPDATER:
-      self.set_rotate_icon(True)
-      if updater_state != "idle":
+    now = rl.get_time()
+    if self._state != UpdaterState.IDLE:
+      elapsed = now - self._waiting_for_updater_t
+      busy = updater_state not in ("", "idle")
+      if busy:
         self._state = UpdaterState.UPDATER_RESPONDING
-
-      # Recover from updater not responding (time invalid shortly after boot)
-      if self._waiting_for_updater_t is None:
-        self._waiting_for_updater_t = rl.get_time()
-
-      if self._waiting_for_updater_t is not None and rl.get_time() - self._waiting_for_updater_t > UPDATER_TIMEOUT:
-        self.set_rotate_icon(False)
-        self.set_value("更新器无响应")
-        self._state = UpdaterState.IDLE
-        self._hide_value_t = rl.get_time()
-
-    elif self._state == UpdaterState.UPDATER_RESPONDING:
-      if updater_state == "idle":
-        self.set_rotate_icon(False)
-        self._state = UpdaterState.IDLE
-        self._hide_value_t = rl.get_time()
-      else:
-        if self.get_value() != updater_state:
-          self.set_value(updater_state)
-
-    elif self._state == UpdaterState.IDLE:
+      completed = updater_state == "idle" and (
+        self._state == UpdaterState.UPDATER_RESPONDING or
+        ui_state.params.get("LastUpdateTime") != self._last_check or failed_count != self._last_failures)
+      limit = (35 if updater_state == "checking..." else 1500) if busy else UPDATER_TIMEOUT
+      if not completed and elapsed < limit:
+        self.set_rotate_icon(True)
+        labels = {"checking...": "正在检查", "downloading...": "下载中", "finalizing update...": "正在准备安装"}
+        value = labels.get(updater_state, updater_state) if busy else "正在检查"
+        if self.get_value() != value:
+          self.set_value(value)
+        return
       self.set_rotate_icon(False)
+      self.set_enabled(True)
+      self._state = UpdaterState.IDLE
+      self._hide_value_t = now
+      if not completed:
+        self.set_value("更新超时，请重试" if busy else "更新器无响应")
+        return
+      if not failed and not ui_state.params.get_bool("UpdaterFetchAvailable"):
+        self.set_value("已是最新")
+        self.set_icon(self._txt_up_to_date_icon)
+
+    if self._state == UpdaterState.IDLE:
       if failed:
         self.set_enabled(True)  # allow retry when failure came from updater param
         if self.get_value() != "更新失败":
@@ -150,9 +162,6 @@ class CheckUpdateButton(BigButton):
 
       elif self._hide_value_t is not None:
         self.set_enabled(True)
-        if self.get_value() == "checking...":
-          self.set_value("已是最新")
-          self.set_icon(self._txt_up_to_date_icon)
 
         # Hide previous text after short amount of time (up to date or failed)
         if rl.get_time() - self._hide_value_t > 3.0:
@@ -163,8 +172,6 @@ class CheckUpdateButton(BigButton):
         if self.get_value() != "":
           self.set_value("")
 
-    if self._state != UpdaterState.WAITING_FOR_UPDATER:
-      self._waiting_for_updater_t = None
 
 
 class InstallUpdateButton(BigButton):
@@ -192,6 +199,8 @@ class InstallUpdateButton(BigButton):
 
 
 class BranchSelectPage(NavScroller):
+  keep_software_page = True
+
   def __init__(self, on_select: Callable[[str], None]):
     super().__init__()
 
@@ -245,6 +254,8 @@ class TargetBranchButton(BigButton):
 
 
 class SoftwareLayoutMici(NavScroller):
+  keep_software_page = True
+
   def __init__(self):
     super().__init__()
 

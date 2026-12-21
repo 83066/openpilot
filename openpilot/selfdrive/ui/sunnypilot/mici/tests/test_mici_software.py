@@ -48,7 +48,7 @@ def test_a_downloaded_update_reads_ready_and_a_tap_downloads_again(gui, updater_
   from openpilot.selfdrive.ui.sunnypilot.mici.layouts.software import CheckUpdateButtonSP
   btn = CheckUpdateButtonSP()
   render(btn)
-  assert btn.get_value() == "download update", "upstream's wording while nothing is staged"
+  assert btn.get_value() == "下载更新", "upstream's wording while nothing is staged"
   updater_params.put_bool("UpdateAvailable", True, block=True)
   render(btn)
   render(btn)

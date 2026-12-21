@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import os
-import re
 import datetime
 import subprocess
 import shutil
@@ -18,6 +17,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import AGNOS, HARDWARE
 from openpilot.common.version import SP_BRANCH_MIGRATIONS
+from openpilot.system.updated.git_transport import remote_heads, fetch_verified
 
 LOCK_FILE = os.getenv("UPDATER_LOCK_FILE", "/tmp/safe_staging_overlay.lock")
 STAGING_ROOT = os.getenv("UPDATER_STAGING_ROOT", "/data/safe_staging")
@@ -142,6 +142,11 @@ def init_overlay() -> None:
   params.put_bool("UpdateAvailable", False, block=True)
   set_consistent_flag(False)
   dismount_overlay()
+  # The first update must not destroy a prior installation backup.
+  old = Path(STAGING_ROOT) / "old_openpilot"
+  backup = old.parent.parent / "opc4_previous_install"
+  if old.is_dir() and not backup.exists():
+    old.rename(backup)
   run(["sudo", "rm", "-rf", STAGING_ROOT])
   if os.path.isdir(STAGING_ROOT):
     shutil.rmtree(STAGING_ROOT)
@@ -169,7 +174,7 @@ def init_overlay() -> None:
   run(["sudo"] + mount_cmd)
   run(["sudo", "chmod", "755", os.path.join(OVERLAY_METADATA, "work")])
 
-  git_diff = run(["git", "diff", "--submodule=diff"], OVERLAY_MERGED)
+  git_diff = run(["git", "diff", "--stat"], OVERLAY_MERGED)
   params.put("GitDiff", git_diff, block=True)
   cloudlog.info(f"git diff output:\n{git_diff}")
 
@@ -239,17 +244,19 @@ class Updater:
   def update_ready(self) -> bool:
     consistent_file = Path(os.path.join(FINALIZED, ".overlay_consistent"))
     if consistent_file.is_file():
-      hash_mismatch = self.get_commit_hash(BASEDIR) != self.branches[self.target_branch]
+      staged = self.get_commit_hash(FINALIZED)
+      expected = self.branches.get(self.target_branch)
+      hash_mismatch = self.get_commit_hash(BASEDIR) != staged
       branch_mismatch = self.get_branch(BASEDIR) != self.target_branch
       on_target_branch = self.get_branch(FINALIZED) == self.target_branch
-      return ((hash_mismatch or branch_mismatch) and on_target_branch)
+      return (hash_mismatch or branch_mismatch) and on_target_branch and (not expected or staged == expected)
     return False
 
   @property
   def update_available(self) -> bool:
-    if os.path.isdir(OVERLAY_MERGED) and len(self.branches) > 0:
-      hash_mismatch = self.get_commit_hash(OVERLAY_MERGED) != self.branches[self.target_branch]
-      branch_mismatch = self.get_branch(OVERLAY_MERGED) != self.target_branch
+    if self.branches.get(self.target_branch):
+      hash_mismatch = self.get_commit_hash(BASEDIR) != self.branches[self.target_branch]
+      branch_mismatch = self.get_branch(BASEDIR) != self.target_branch
       return hash_mismatch or branch_mismatch
     return False
 
@@ -327,28 +334,17 @@ class Updater:
   def check_for_update(self) -> None:
     cloudlog.info("checking for updates")
 
-    excluded_branches = ('release2', 'release2-staging')
-
-    try:
-      run(["git", "ls-remote", "origin", "HEAD"], OVERLAY_MERGED)
-      self._has_internet = True
-    except subprocess.CalledProcessError:
-      self._has_internet = False
-
-    setup_git_options(OVERLAY_MERGED)
-    output = run(["git", "ls-remote", "--heads"], OVERLAY_MERGED)
-
+    self._has_internet = False
     self.branches.clear()
-    for line in output.split('\n'):
-      ls_remotes_re = r'(?P<commit_sha>\b[0-9a-f]{5,40}\b)(\s+)(refs\/heads\/)(?P<branch_name>.*$)'
-      x = re.fullmatch(ls_remotes_re, line.strip())
-      if x is not None and x.group('branch_name') not in excluded_branches:
-        self.branches[x.group('branch_name')] = x.group('commit_sha')
-
-    cur_branch = self.get_branch(OVERLAY_MERGED)
-    cur_commit = self.get_commit_hash(OVERLAY_MERGED)
     new_branch = self.target_branch
-    new_commit = self.branches[new_branch]
+    heads = remote_heads(BASEDIR, new_branch)
+    self._has_internet = True
+    self.branches.update({name: sha for name, sha in heads.items() if name not in ("release2", "release2-staging")})
+    new_commit = self.branches.get(new_branch)
+    if not new_commit:
+      raise ValueError("Target branch unavailable")
+    cur_branch = self.get_branch(BASEDIR)
+    cur_commit = self.get_commit_hash(BASEDIR)
     if (cur_branch, cur_commit) != (new_branch, new_commit):
       cloudlog.info(f"update available, {cur_branch} ({str(cur_commit)[:7]}) -> {new_branch} ({str(new_commit)[:7]})")
     else:
@@ -359,7 +355,7 @@ class Updater:
 
     self.params.put("UpdaterState", "downloading...", block=True)
 
-    # TODO: cleanly interrupt this and invalidate old update
+    init_overlay()
     set_consistent_flag(False)
     self.params.put_bool("UpdateAvailable", False, block=True)
 
@@ -368,14 +364,19 @@ class Updater:
     run(["git", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], OVERLAY_MERGED)
 
     branch = self.target_branch
-    git_fetch_output = run(["git", "fetch", "origin", branch], OVERLAY_MERGED)
-    cloudlog.info("git fetch success: %s", git_fetch_output)
+    expected = self.branches.get(branch, "")
+    def progress(index):
+      state = f"镜像 {index} 下载中" if index else "downloading..."
+      self.params.put("UpdaterState", state, block=True)
+    fetch_verified(OVERLAY_MERGED, branch, expected, progress)
+    if self.target_branch != branch:
+      raise RuntimeError("Target branch changed during download")
 
     cloudlog.info("git reset in progress")
     # Check out without running the installed LFS client, the new checkout installs its own below
     nolfs = ["-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-c", "core.hooksPath=/dev/null"]
     cmds = [
-      ["git", *nolfs, "checkout", "--force", "--no-recurse-submodules", "-B", branch, "FETCH_HEAD"],
+      ["git", *nolfs, "checkout", "--force", "--no-recurse-submodules", "-B", branch, expected],
       ["git", "branch", "--set-upstream-to", f"origin/{branch}"],
       ["git", *nolfs, "reset", "--hard"],
       ["git", "clean", "-xdff"],
@@ -397,6 +398,8 @@ class Updater:
 
     # Create the finalized, ready-to-swap update
     self.params.put("UpdaterState", "finalizing update...", block=True)
+    if self.get_commit_hash() != expected or self.target_branch != branch:
+      raise RuntimeError("Staging verification failed")
     finalize_update()
     cloudlog.info("finalize success!")
 
@@ -405,10 +408,6 @@ def main() -> None:
   # own process group, so manager also stops git gc children (#39600)
   os.setpgrp()
   params = Params()
-
-  if params.get_bool("DisableUpdates"):
-    cloudlog.warning("updates are disabled by the DisableUpdates param")
-    exit(0)
 
   with open(LOCK_FILE, 'w') as ov_lock_fd:
     try:
@@ -428,46 +427,44 @@ def main() -> None:
     update_failed_count = 0 # TODO: Load from param?
     wait_helper = WaitTimeHelper()
 
-    # invalidate old finalized update
-    set_consistent_flag(False)
-
-    # set initial state
+    # Manual checks are available even when background updates are disabled.
     params.put("UpdaterState", "idle", block=True)
+    updater.set_params(False, 0, None)
 
     # Run the update loop
     first_run = True
     while True:
       wait_helper.ready_event.clear()
 
-      # Attempt an update
-      exception = None
-      try:
-        # TODO: reuse overlay from previous updated instance if it looks clean
-        init_overlay()
-
-        # ensure we have some params written soon after startup
-        updater.set_params(False, update_failed_count, exception)
-
-        if not system_time_valid() or first_run:
+      if wait_helper.user_request == UserRequest.NONE:
+        if params.get_bool("DisableUpdates"):
+          wait_helper.sleep(60)
+          continue
+        if first_run or not system_time_valid():
           first_run = False
           wait_helper.sleep(60)
           continue
 
-        update_failed_count += 1
-
-        # Consume any pending manual request at the start of handling so requests arriving mid-cycle are not lost
-        current_request = wait_helper.user_request
-        wait_helper.user_request = UserRequest.NONE
-
-        # check for update
+      first_run = False
+      exception = None
+      current_request = wait_helper.user_request
+      wait_helper.user_request = UserRequest.NONE
+      update_failed_count += 1
+      try:
         params.put("UpdaterState", "checking...", block=True)
+        if not system_time_valid():
+          raise RuntimeError("Device clock not synchronized")
         updater.check_for_update()
 
         # download update
         last_fetch = params.get("UpdaterLastFetchTime")
         timed_out = last_fetch is None or (datetime.datetime.now(datetime.UTC).replace(tzinfo=None) - last_fetch > datetime.timedelta(days=3))
         user_requested_fetch = current_request == UserRequest.FETCH
-        if params.get_bool("NetworkMetered") and not timed_out and not user_requested_fetch:
+        if not updater.update_available or updater.update_ready:
+          cloudlog.info("skipping fetch, already installed or staged")
+        elif params.get_bool("DisableUpdates") and not user_requested_fetch:
+          cloudlog.info("manual updates only")
+        elif params.get_bool("NetworkMetered") and not timed_out and not user_requested_fetch:
           cloudlog.info("skipping fetch, connection metered")
         elif current_request == UserRequest.CHECK:
           cloudlog.info("skipping fetch, only checking")
@@ -483,18 +480,22 @@ def main() -> None:
           returncode=e.returncode
         )
         exception = f"command failed: {e.cmd}\n{e.output}"
-        OVERLAY_INIT.unlink(missing_ok=True)
+        if params.get("UpdaterState") != "checking...":
+          OVERLAY_INIT.unlink(missing_ok=True)
       except Exception as e:
         cloudlog.exception("uncaught updated exception, shouldn't happen")
         exception = str(e)
-        OVERLAY_INIT.unlink(missing_ok=True)
+        if params.get("UpdaterState") != "checking...":
+          OVERLAY_INIT.unlink(missing_ok=True)
 
       try:
-        params.put("UpdaterState", "idle", block=True)
         update_successful = (update_failed_count == 0)
         updater.set_params(update_successful, update_failed_count, exception)
       except Exception:
         cloudlog.exception("uncaught updated exception while setting params, shouldn't happen")
+
+      finally:
+        params.put("UpdaterState", "idle", block=True)
 
       # infrequent attempts if we successfully updated recently
       if wait_helper.user_request == UserRequest.NONE:

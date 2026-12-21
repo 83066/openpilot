@@ -124,7 +124,7 @@ class MiciMainLayout(Scroller):
 
     # When car leaves standstill, pop nav stack and scroll to onroad
     CS = ui_state.sm["carState"]
-    if not CS.standstill and self._prev_standstill:
+    if ui_state.started and not CS.standstill and self._prev_standstill:
       gui_app.pop_widgets_to(self, lambda: self._scroll_to(self._onroad_layout))
     self._prev_standstill = CS.standstill
 
@@ -138,6 +138,10 @@ class MiciMainLayout(Scroller):
       if not ui_state.sm["carState"].standstill:
         gui_app.pop_widgets_to(self, lambda: self._scroll_to(self._onroad_layout))
     else:
+      # Keep the software page in the stack while parked. Display sleep and
+      # the explicit onroad/standstill transitions above remain independent.
+      if getattr(gui_app.get_active_widget(), "keep_software_page", False):
+        return
       # Screen turns off on timeout offroad, so pop immediately without animation
       gui_app.pop_widgets_to(self, instant=True)
       self._scroll_to(self._home_layout)

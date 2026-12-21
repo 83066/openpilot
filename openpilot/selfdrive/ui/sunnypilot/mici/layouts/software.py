@@ -31,6 +31,8 @@ def no_notes() -> str:
 
 
 class ReleaseNotesPage(NavRawScrollPanel):
+  keep_software_page = True
+
   """Scrolling page for the notes updated writes to params: the top CHANGELOG.md entry, as html."""
 
   def __init__(self):
@@ -84,21 +86,21 @@ class ReleaseNotesButton(BigButton):
 
 
 class CheckUpdateButtonSP(CheckUpdateButton):
-  """A downloaded update says so. Upstream's button goes back to "download update" once the
+  """A downloaded update says so. Upstream's button goes back to "下载更新" once the
   updater is idle, because UpdaterFetchAvailable (the remote differs from what is installed)
   stays set until the install, and "install now" is the next item down: a user switching
   branches read the download as having failed (2026-10-04). A tap still re-downloads."""
-  READY = "update ready\nscroll to install"
+  READY = "更新已就绪\n下滑安装"
 
   def _update_state(self):
     super()._update_state()
-    if self._state == UpdaterState.IDLE and self.get_value() == "download update" and update_pending():
+    if self._state == UpdaterState.IDLE and self.get_value() == "下载更新" and update_pending():
       self.set_value(self.READY)
       self.set_icon(self._txt_up_to_date_icon)
 
   def _handle_mouse_release(self, mouse_pos):
     if self.get_value() == self.READY:
-      self.set_value("download update")   # what upstream's handler reads to pick the download signal
+      self.set_value("下载更新")   # what upstream's handler reads to pick the download signal
     super()._handle_mouse_release(mouse_pos)
 
 

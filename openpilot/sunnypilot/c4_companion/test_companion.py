@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from openpilot.sunnypilot.c4_companion.access import Access, byte_range
+from openpilot.sunnypilot.c4_companion.access import Access, PairingDisplay, byte_range
 from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
 
 
@@ -65,6 +65,61 @@ class CompanionTest(unittest.TestCase):
     self.assertEqual(self.request("pair", {"code": pin}, False)[0], 403)
     self.assertEqual(self.request("unpair", {})[0], 200)
     self.assertEqual(self.request("status")[0], 401)
+
+  def test_pair_display(self):
+    s = self.s
+    display = PairingDisplay(s.ACCESS.pin_file)
+    now = s._now()
+    with patch.object(s, "_now", return_value=now), patch("time.monotonic", return_value=100.), patch("secrets.randbelow", return_value=72):
+      status, response = self.request("pair/start", {}, False)
+      self.assertEqual(status, 200)
+      self.assertNotIn(b"000072", response)
+      display.poll(100., True)
+      self.assertEqual(display.request[0], "000072")
+      self.assertEqual(s.ACCESS.pin_file.stat().st_mode & 0o777, 0o600)
+      self.assertEqual(self.request("pair", {"code": "000073"}, False)[0], 403)
+      first = display.request
+      s.ACCESS.pin_file.unlink()
+      self.assertEqual(self.request("pair/start", {}, False)[0], 200)
+      display.poll(101., True)
+      self.assertEqual(display.request[0], first[0])
+      self.assertEqual(s.ACCESS.attempts, 4)
+      display.poll(102., False)
+      self.assertIsNone(display.request)
+      self.assertEqual(self.request("pair", {"code": first[0]}, False)[0], 200)
+      display.poll(103., True)
+      self.assertIsNone(display.request)
+
+  def test_pair_expiry(self):
+    s = self.s
+    display = PairingDisplay(s.ACCESS.pin_file)
+    with patch.object(s, "_now", return_value=s._now()), patch("time.monotonic", return_value=100.) as clock:
+      self.assertEqual(self.request("pair/start", {}, False)[0], 200)
+      code = s.ACCESS.pin
+      clock.return_value = 180.
+      status, response = self.request("pair/start", {}, False)
+      self.assertEqual(status, 200)
+      self.assertEqual(json.loads(response.split(b"\r\n\r\n")[1])["expires_in"], 10)
+      display.poll(180., True)
+      self.assertEqual(display.request[0], code)
+      clock.return_value = 190.
+      display.poll(190., True)
+      self.assertIsNone(display.request)
+      self.assertEqual(self.request("pair", {"code": code}, False)[0], 403)
+
+  def test_pair_after_suspend(self):
+    s = self.s
+    with patch.object(s, "_now", return_value=125.), patch("time.monotonic", return_value=100.):
+      s._IGNITION = (124.95, False)
+      s._STATE = (s._device_state_time(99_950_000_000), False)
+      self.assertEqual(self.request("pair/start", {}, False)[0], 200)
+      for source in (97_000_000_000, 101_000_000_000):
+        s._STATE = (s._device_state_time(source), False)
+        self.assertEqual(self.request("pair/start", {}, False)[0], 423)
+      s._STATE = (124.95, False)
+      for ignition in (True, None):
+        s._IGNITION = (124.95, ignition)
+        self.assertEqual(self.request("pair/start", {}, False)[0], 423)
 
   def test_lockout(self):
     a = self.s.ACCESS

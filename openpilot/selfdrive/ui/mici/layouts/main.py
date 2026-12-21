@@ -1,6 +1,7 @@
 import time
 import raylib_nb as rl
 import openpilot.cereal.messaging as messaging
+from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog
 from openpilot.selfdrive.ui.mici.layouts.home import MiciHomeLayout
 from openpilot.selfdrive.ui.mici.layouts.settings.settings import SettingsLayout
 from openpilot.selfdrive.ui.mici.layouts.offroad_alerts import MiciOffroadAlerts
@@ -27,6 +28,8 @@ class MiciMainLayout(Scroller):
 
     self._pm = messaging.PubMaster(['bookmarkButton', 'userBookmark'])
 
+    self._pair_request = None
+    self._pair_dialog = None
     self._prev_onroad = False
     self._prev_standstill = False
     self._onroad_time_delay: float | None = None
@@ -93,6 +96,20 @@ class MiciMainLayout(Scroller):
     layout_x = int(layout.rect.x)
     self._scroller.scroll_to(layout_x, smooth=True)
 
+  def _update_pairing(self):
+    request = None if ui_state.started or ui_state.ignition else device.pairing.request
+    if request == self._pair_request:
+      return
+    if self._pair_dialog is not None and gui_app.widget_in_stack(self._pair_dialog):
+      if gui_app.get_active_widget() is not self._pair_dialog:
+        return
+      gui_app.pop_widget()
+    self._pair_request = request
+    self._pair_dialog = None
+    if request:
+      self._pair_dialog = BigDialog("C4 手机配对码", request[0])
+      gui_app.push_widget(self._pair_dialog)
+
   def _handle_transitions(self):
     # greet when getting in the car after it's been off for a while
     if ui_state.ignition != self._prev_ignition:
@@ -105,6 +122,8 @@ class MiciMainLayout(Scroller):
     # Don't pop if onboarding
     if gui_app.widget_in_stack(self._onboarding_window):
       return
+
+    self._update_pairing()
 
     if ui_state.started != self._prev_onroad:
       self._prev_onroad = ui_state.started
@@ -140,7 +159,8 @@ class MiciMainLayout(Scroller):
     else:
       # Keep the software page in the stack while parked. Display sleep and
       # the explicit onroad/standstill transitions above remain independent.
-      if getattr(gui_app.get_active_widget(), "keep_software_page", False):
+      active = gui_app.get_active_widget()
+      if (self._pair_dialog is not None and active is self._pair_dialog) or getattr(active, "keep_software_page", False):
         return
       # Screen turns off on timeout offroad, so pop immediately without animation
       gui_app.pop_widgets_to(self, instant=True)

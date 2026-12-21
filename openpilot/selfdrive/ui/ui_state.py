@@ -6,6 +6,7 @@ from enum import Enum
 from openpilot.cereal import messaging, log
 from opendbc.car.structs import car
 from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.sunnypilot.c4_companion.access import PairingDisplay
 from openpilot.sunnypilot.common.ignition import get_ignition_state
 from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
@@ -326,6 +327,7 @@ class Device(DeviceSP):
     self._interactive_timeout_callbacks: list[Callable] = []
     self._prev_timed_out = False
     self._awake: bool = True
+    self.pairing = PairingDisplay()
 
     self._offroad_brightness: int = BACKLIGHT_OFFROAD
     self._last_brightness: int = 0
@@ -433,7 +435,12 @@ class Device(DeviceSP):
 
       self._reset_interactive_timeout()
 
-    interaction_timeout = time.monotonic() > self._interaction_time
+    now = time.monotonic()
+    previous_request = self.pairing.request
+    self.pairing.poll(now, not gui_app.big_ui() and not ui_state.started and not ui_state.ignition)
+    if self.pairing.request and self.pairing.request != previous_request:
+      self._interaction_time = max(self._interaction_time, now + 30.)
+    interaction_timeout = now > self._interaction_time
     if interaction_timeout and not self._prev_timed_out:
       for callback in self._interactive_timeout_callbacks:
         callback()

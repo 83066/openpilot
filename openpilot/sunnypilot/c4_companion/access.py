@@ -3,16 +3,46 @@ import hashlib
 import json
 import os
 import secrets
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 
+PIN_FILE = Path("/dev/shm/c4_pair")
+PIN_SECONDS = 90
+
+
+class PairingDisplay:
+  """Poll from the device update loop, which runs even when rendering is asleep."""
+  def __init__(self, pin_file=PIN_FILE):
+    self.path = pin_file
+    self.next_check = 0.
+    self.request = None
+
+  def poll(self, now, offroad):
+    if not offroad:
+      self.request = None
+      return
+    if now < self.next_check:
+      return
+    self.next_check = now + .25
+    self.request = None
+    try:
+      with self.path.open() as f:
+        code, until = f.read(80).split()
+        revision = os.fstat(f.fileno()).st_mtime_ns
+      if len(code) == 6 and code.isascii() and code.isdigit() and 0 < float(until) - now <= PIN_SECONDS:
+        self.request = (code, revision)
+    except (OSError, ValueError):
+      pass
+
+
 class Access:
-  def __init__(self, root=Path("/data/c4_companion"), pin_file=Path("/dev/shm/c4_pair")):
+  def __init__(self, root=Path("/data/c4_companion"), pin_file=PIN_FILE):
     self.root, self.pin_file = root, pin_file
     self.lock = threading.RLock()
-    self.until = self.retry = 0.
+    self.until = self.retry = self.last_display = 0.
     self.pin = None
     self.devices = []
     self.sync = False
@@ -44,12 +74,23 @@ class Access:
       now = time.monotonic()
       if now < self.retry:
         raise PermissionError("pairing cooldown")
-      if self.pin and now < self.until:
+      # A repeated request reopens the prompt without refreshing guesses or expiry.
+      fresh = not self.pin or now >= self.until
+      if not fresh and now - self.last_display < 3 and self.pin_file.exists():
         return
-      self.pin = f"{secrets.randbelow(1000000):06}"
-      self.until, self.attempts = now + 90, 5
-      with os.fdopen(os.open(self.pin_file, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), "w") as f:
-        f.write(f"{self.pin} {self.until}")
+      pin = f"{secrets.randbelow(1000000):06}" if fresh else self.pin
+      until = now + PIN_SECONDS if fresh else self.until
+      with tempfile.NamedTemporaryFile(mode="w", dir=self.pin_file.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+          f.write(f"{pin} {until}")
+          f.flush()
+          tmp.replace(self.pin_file)
+        finally:
+          tmp.unlink(missing_ok=True)
+      self.last_display = now
+      if fresh:
+        self.pin, self.until, self.attempts = pin, until, 5
 
   def pair(self, code):
     with self.lock:

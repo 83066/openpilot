@@ -3,7 +3,6 @@ from __future__ import annotations
 import datetime
 import math
 import time
-from pathlib import Path
 
 from openpilot.cereal import log
 import raylib_nb as rl
@@ -157,8 +156,6 @@ class MiciHomeLayout(Widget):
       self._mic_icon,
     ], spacing=18)
 
-    self._pair_label = UnifiedLabel("", font_size=62, font_weight=FontWeight.ROMAN, max_width=480, wrap_text=False)
-    self._pair_check = self._pair_until = 0.
     self._openpilot_label = UnifiedLabel("openpilot", font_size=96, font_weight=FontWeight.DISPLAY, max_width=480, wrap_text=False)
     self._version_label = UnifiedLabel("", font_size=36, font_weight=FontWeight.ROMAN, max_width=480, wrap_text=False)
     self._large_version_label = UnifiedLabel("", font_size=64, text_color=rl.GRAY, font_weight=FontWeight.ROMAN, max_width=480, wrap_text=False)
@@ -228,18 +225,8 @@ class MiciHomeLayout(Widget):
     text_pos = rl.Vector2(self.rect.x - 2 + HOME_PADDING, self.rect.y - 16)
     title_progress = self._wake_progress(*WAKE_TITLE[:2])
     title_y = text_pos.y + WAKE_TITLE[2] * (1.0 - title_progress) ** 3
-    now = time.monotonic()
-    if now >= self._pair_check:
-      self._pair_check = now + .5
-      try:
-        code, until = Path("/dev/shm/c4_pair").read_text().split()
-        self._pair_until = float(until)
-        self._pair_label.set_text(f"PIN {code}")
-      except (OSError, ValueError):
-        self._pair_until = 0.
-    title = self._pair_label if now < self._pair_until else self._openpilot_label
-    title.set_position(text_pos.x, title_y)
-    title.render()
+    self._openpilot_label.set_position(text_pos.x, title_y)
+    self._openpilot_label.render()
     self._fade_in(rl.Rectangle(self.rect.x, title_y, self.rect.width, self._openpilot_label.font_size + 16), title_progress)
 
     if self._version_text is not None:

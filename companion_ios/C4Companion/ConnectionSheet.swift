@@ -31,11 +31,13 @@ struct ConnectionSheet: View {
                 } else {
                   Text(store.pairingHint).font(.caption)
                   Button("停车后重新连接") { store.reconnect() }
+                    .disabled(store.accessBusy)
                   Button("让 C4 显示配对码") { Task { await store.access("pair/start") } }
+                    .disabled(store.accessBusy)
                   HStack {
                     SecureField("六位配对码", text: $pin).keyboardType(.numberPad)
                     Button("配对") { Task { await store.access("pair", ["code": pin]); pin = "" } }
-                      .disabled(pin.count != 6)
+                      .disabled(store.accessBusy || pin.count != 6)
                   }
                   Text("仅在可信热点配对，局域网传输未加密。").font(.caption)
                 }

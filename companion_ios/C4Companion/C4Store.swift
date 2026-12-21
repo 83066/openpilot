@@ -120,22 +120,36 @@ final class C4Store: ObservableObject {
     return http.statusCode == 200
   }
 
-  private var accessBusy = false
+  @Published private(set) var accessBusy = false
 
   func access(_ action: String, _ body: [String: Any] = [:]) async {
     guard active, !accessBusy, let url = URL(string: "\(baseURL)/api/\(action)") else { return }
     accessBusy = true
     defer { accessBusy = false }
+    if action == "pair/start" || action == "pair" {
+      // A pending unauthenticated poll must not overwrite a fresh pairing response.
+      generation += 1
+      paused = true
+      pollTask?.cancel()
+      pairingHint = action == "pair/start" ? "正在请求 C4 显示配对码…" : "正在验证配对码…"
+    }
     let id = generation
     do {
       var req = URLRequest(url: url)
       req.httpMethod = "POST"
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
       req.httpBody = try JSONSerialization.data(withJSONObject: body)
-      let (_, response) = try await session.data(for: req)
+      let (data, response) = try await session.data(for: req)
       guard id == generation else { return }
+      let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
       guard accept(response) else {
-        if id == generation { pairingHint = "操作失败，请检查配对码或稍后重试" }
+        guard id == generation else { return }
+        switch result?["error"] as? String {
+        case "pairing cooldown": pairingHint = "尝试次数过多，请等 60 秒再请求配对码"
+        case "expired": pairingHint = "配对码已过期，请重新请求"
+        case "invalid code": pairingHint = "配对码不正确，请核对 C4 屏幕"
+        default: pairingHint = "操作失败，请检查 C4 服务或稍后重试"
+        }
         return
       }
       if action == "unpair" {
@@ -144,11 +158,14 @@ final class C4Store: ObservableObject {
         pollTask?.cancel()
         pairingHint = "已解除所有配对"
       } else if action == "pair/start" {
-        pairingHint = "查看 C4 停车主页，配对码 90 秒有效"
+        let seconds = result?["expires_in"] as? Int ?? 90
+        pairingHint = "请查看 C4 屏幕，配对码还剩约 \(seconds) 秒有效"
       } else {
         reconnect()
       }
-    } catch { pairingHint = "连接失败，请检查地址" }
+    } catch {
+      if id == generation { pairingHint = "未收到 C4 响应，请检查局域网权限和设备地址" }
+    }
   }
 
   func showToast(_ msg: String) {

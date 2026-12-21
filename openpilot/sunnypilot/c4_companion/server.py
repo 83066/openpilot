@@ -81,6 +81,13 @@ def _now():
   return time.clock_gettime(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic()
 
 
+def _device_state_time(log_mono_ns):
+  # Python hardwared stamps deviceState with MONOTONIC. C++ pandad uses
+  # BOOTTIME. Translate at receipt, preserving source age across suspend.
+  boot = _now()
+  return boot - (time.monotonic() - log_mono_ns * 1e-9)
+
+
 def _parked():
   ts, ignition = _IGNITION
   now = _now()
@@ -108,9 +115,12 @@ def _telemetry_loop() -> None:
         _IGNITION = (sm.logMonoTime["pandaStates"] * 1e-9, any(ps.ignitionCan or ps.ignitionLine for ps in states) if known else None)
       if sm.updated["deviceState"]:
         ds = sm["deviceState"]
-        _STATE = (sm.logMonoTime["deviceState"] * 1e-9, bool(ds.started) if sm.valid["deviceState"] else None)
-        if ACCESS.pin and not _parked():
-          ACCESS.cancel()
+        _STATE = (_device_state_time(sm.logMonoTime["deviceState"]), bool(ds.started) if sm.valid["deviceState"] else None)
+      if ACCESS.pin and (not _parked() or time.monotonic() >= ACCESS.until):
+        with ACCESS.lock:
+          if not _parked() or time.monotonic() >= ACCESS.until:
+            ACCESS.cancel()
+      if sm.updated["deviceState"]:
         usb = next((d for d in ds.usbState.devices if is_chestnut_usb_id(d.vendorId, d.productId)), None)
         _USB = {"present": usb is not None, "mbps": int(usb.speedMbps) if usb else None,
                 "errors": int(usb.linkErrorCount) if usb else None}
@@ -751,7 +761,7 @@ class CompanionHandler(BaseHTTPRequestHandler):
         _require_parked()
         if path == "/api/pair/start":
           ACCESS.issue()
-          result = {"ok": True}
+          result = {"ok": True, "expires_in": max(0, math.ceil(ACCESS.until - time.monotonic()))}
         elif path == "/api/pair":
           self._issued = ACCESS.pair(body.get("code"))
           result = {"ok": True}

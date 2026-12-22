@@ -737,6 +737,14 @@ LEAD_RELAX_EGO_BRAKE = 3.0        # we can always brake this hard (m/s^2)
 LEAD_RELAX_LEAD_BRAKE = 6.0       # worst-case lead emergency brake (m/s^2)
 LEAD_RELAX_REACTION_S = 0.5
 LEAD_RELAX_MARGIN_M = 2.0
+# A model that hesitates behind a departing lead (2026-12-22 route 00000113: green, lead gone to 10 m, accel -0.01..+0.07
+# for 2 s, which reads as shouldStop, while its path reached 2 m/s in 2.5 s). At a real stop accel rests at -0.08 and the path at 0.
+HESITATE_MIN_A = -0.05            # m/s^2, the model is not holding or braking
+HESITATE_PLAN_IDX = 16            # 2.5 s into the model's path
+HESITATE_PLAN_MIN_V = 1.0         # m/s there: the path drives off
+HESITATE_CONFIRM_S = 0.25         # path and accel must agree this long
+HESITATE_A_MAX = 0.5              # m/s^2, gentle until the model asks for more itself
+HESITATE_OVER_A = 0.3             # m/s^2, the model has made up its mind
 P4_RADAR_UDP_PORT = 19200
 P4_RADAR_STALE_S = 0.50           # ignore P4 UDP data older than 500 ms (graceful fallback if P4 offline)
 P4_RADAR_BLOCK_CM = 50            # <= 50 cm extreme-close physical front bumper obstacle blocks launch
@@ -1201,6 +1209,7 @@ class LeadPullawayLaunchController:
     self._profile = LEAD_LAUNCH_PROFILES[self._level]
     self._cfg_cnt = 0
     self._p4_blocked = False
+    self._go_ns: tuple[int, int] | None = None  # first and last frame of the model's path driving off
     self._reset_trend()
     self.reset()
     self.p4_radar = p4_radar if p4_radar is not None else P4RadarUdpClient()
@@ -1256,8 +1265,40 @@ class LeadPullawayLaunchController:
       self._profile = LEAD_LAUNCH_PROFILES[self._level]
     self._cfg_cnt += 1
 
+  def model_hesitates(self, *, v_ego: float, model_stop: bool, model_a: float, model_v, model_ns: int) -> bool:
+    """The model says stop only because its accel is near zero, while its own path has been driving off for a moment and the
+    lead is seen departing. Grants nothing by itself: update() and every other gate still decide.
+    Call after observe_lead_trend() in the same cycle."""
+    path_v = float(model_v[HESITATE_PLAN_IDX]) if len(model_v) > HESITATE_PLAN_IDX else math.nan
+    if not (0.0 <= max(v_ego, 0.0) < 0.3 and model_a > HESITATE_MIN_A and path_v >= HESITATE_PLAN_MIN_V and model_ns > 0):  # False for NaN
+      self._go_ns = None
+      return False
+    if self._go_ns is None or not 0 <= model_ns - self._go_ns[1] <= 150_000_000:
+      self._go_ns = (model_ns, model_ns)
+    self._go_ns = (self._go_ns[0], model_ns)
+    return (model_stop and self._go_ns[1] - self._go_ns[0] >= HESITATE_CONFIRM_S * 1e9
+            and (self._active or self._confirm_s > 0. or self.trend_ready))
+
+  def limit_hesitant(self, active: bool, a_cmd: float, *, model_hesitates: bool, model_a: float) -> tuple[bool, float]:
+    """Call after update(). A launch the model hesitated on stays gentle until the model wants to go, and ends if it brakes."""
+    if not active:
+      self._hesitant = False
+      return False, 0.0
+    if model_hesitates:
+      self._hesitant = True
+    elif self._hesitant and model_a >= HESITATE_OVER_A:
+      self._hesitant = False
+    if self._hesitant:
+      if not model_a > HESITATE_MIN_A:
+        self.reset()
+        return False, 0.0
+      self._a_cmd = min(self._a_cmd, HESITATE_A_MAX)
+      a_cmd = self._a_cmd
+    return True, a_cmd
+
   def reset(self):
     self._relax_a = None
+    self._hesitant = False
     self._from_stop = False
     self._radar_ns = None
     self._cached_lead = False

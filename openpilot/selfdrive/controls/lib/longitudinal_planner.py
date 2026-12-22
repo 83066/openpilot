@@ -72,8 +72,20 @@ def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, gas_coas
   return target_accel
 
 
-def _is_near_inlane_second_target(lead_two) -> bool:
-  if not getattr(lead_two, "present", False):
+def _is_same_target(lead_one, lead_two) -> bool:
+  """Vision without a radar match reports the car ahead in both lead slots: the same place at the same speed is one
+  car (all but 1 of 18348 slow frames with a near second target, drives 109-113). Two radar tracks are two objects."""
+  if not (getattr(lead_one, "present", False) and getattr(lead_two, "present", False)):
+    return False
+  ids = [int(getattr(lead, "radarTrackId", -1)) for lead in (lead_one, lead_two)]
+  if min(ids) >= 0 and ids[0] != ids[1]:
+    return False
+  return all(abs(float(getattr(lead_one, k)) - float(getattr(lead_two, k))) < limit  # False for NaN
+             for k, limit in (("dRel", 1.0), ("yRel", 0.5), ("vLead", 1.0)))
+
+
+def _is_near_inlane_second_target(lead_one, lead_two) -> bool:
+  if not getattr(lead_two, "present", False) or _is_same_target(lead_one, lead_two):
     return False
   d_rel = float(getattr(lead_two, "dRel", 0.0))
   y_rel = abs(float(getattr(lead_two, "yRel", 0.0)))
@@ -230,7 +242,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # An unmatched second target vetoes relaxed MPC headway; for green-light launch, ignore distant (>15 m) or adjacent-lane (|yRel|>2.2 m) second targets.
     launch_valid = launch_inputs_valid(sm, now_ns, require_single_lead=False)
     single_lead_valid = launch_valid and not sm['radarState'].leadTwo.present
-    launch_second_target_ok = launch_valid and not _is_near_inlane_second_target(sm['radarState'].leadTwo)
+    launch_second_target_ok = launch_valid and not _is_near_inlane_second_target(_lead_one, sm['radarState'].leadTwo)
     model_stop = model_action.shouldStop or output_should_stop_e2e
     # Poll once before evaluating either launch path.
     p4 = self.lead_pullaway.p4_radar
@@ -312,8 +324,18 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       track_id=_lead_one.radarTrackId,
       radar_ns=sm.logMonoTime["radarState"],
     ) if engaged and launch_valid else False
-    lead_launch_allowed = _launch_block(lead_signal_blocking) is None and not model_stop
-    lead_ok = lead_launch_allowed and self.mpc.source == LongitudinalPlanSource.lead0
+    # The model can keep its accel at zero, which reads as a stop, while its own path already drives off behind the lead.
+    model_hesitates = self.lead_pullaway.model_hesitates(
+      v_ego=v_ego,
+      model_stop=bool(model_action.shouldStop),
+      model_a=float(model_action.desiredAcceleration),
+      model_v=sm['modelV2'].velocity.x,
+      model_ns=sm.logMonoTime["modelV2"],
+    )
+    lead_launch_allowed = _launch_block(lead_signal_blocking) is None and (not model_stop or model_hesitates)
+    # with the lead in both slots, the MPC follows now one, now the other
+    lead_ok = lead_launch_allowed and (self.mpc.source == LongitudinalPlanSource.lead0 or (
+      self.mpc.source == LongitudinalPlanSource.lead1 and _is_same_target(_lead_one, sm['radarState'].leadTwo)))
     lead_launch_active, a_lead_launch = self.lead_pullaway.update(
       v_ego=v_ego,
       engaged=lead_ok,
@@ -331,8 +353,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       dt=self.dt,
       p4_blocked=p4_blocked,
     )
+    lead_launch_active, a_lead_launch = self.lead_pullaway.limit_hesitant(
+      lead_launch_active, a_lead_launch, model_hesitates=model_stop and model_hesitates,
+      model_a=float(model_action.desiredAcceleration))
+    model_holds = model_stop and not lead_launch_active  # a launch on a stop is only possible while the model hesitates
     if lead_launch_active:
       output_a_target_e2e = max(output_a_target_e2e, a_lead_launch)
+      output_should_stop_e2e = False
 
     # Stop-and-go follow relax: while the lead clearly pulls away, let the model's accel through the lead MPC's
     # long standoff (bounded by a relaxed city gap and a lead-emergency-brake stop check; see tesla_drive_assist).
@@ -375,7 +402,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
                   (a_tlssc, LongitudinalPlanSource.cruise, should_stop_tlssc)]
-    if model_stop and self.CP.brand == "tesla" and self.CP.openpilotLongitudinalControl and v_ego < LAUNCH_GUARD_MAX_V:
+    if model_holds and self.CP.brand == "tesla" and self.CP.openpilotLongitudinalControl and v_ego < LAUNCH_GUARD_MAX_V:
       output_should_stop_e2e = True
       output_a_target_e2e = min(0.0, output_a_target_e2e, float(model_action.desiredAcceleration))
       _use_e2e = True

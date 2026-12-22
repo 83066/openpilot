@@ -28,6 +28,7 @@ except ImportError:
   sys.modules["openpilot.common.realtime"] = rt_mod
 
 from openpilot.selfdrive.controls.lib import tesla_custom_config as cfg_mod
+from openpilot.selfdrive.controls.lib import tesla_drive_assist as da
 from openpilot.selfdrive.controls.lib.tesla_drive_assist import LeadPullawayLaunchController, P4RadarUdpClient, launch_inputs_valid
 
 
@@ -58,8 +59,8 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     out = [self._relax(ctrl) for _ in range(20)]
     self.assertTrue(all(on for on, _ in out))
     accels = [a for _, a in out]
-    # Relaxed-gap law: 0.35 * (7.9 - (3.5 + 0.9 * 4.6)) + 0.6 * 0.9 = 0.631 -> a modest lift, never a tailgate
-    self.assertAlmostEqual(accels[-1], 0.35 * (7.9 - (3.5 + 0.9 * 4.6)) + 0.6 * 0.9, places=3)
+    # Relaxed-gap law: gap gain * (gap - relaxed gap) + speed gain * opening speed -> a modest lift, never a tailgate
+    self.assertAlmostEqual(accels[-1], da.LEAD_RELAX_KP_GAP * (7.9 - (3.5 + da.LEAD_RELAX_TGAP[2] * 4.6)) + da.LEAD_RELAX_KP_VREL * 0.9, places=3)
     self.assertGreater(accels[-1], 0.59)
     self.assertLessEqual(accels[-1], 0.96)  # never above the model's own request
     steps = [b - a for a, b in zip([0.59] + accels, accels, strict=False)]
@@ -819,6 +820,49 @@ class TestLeadTrendAndThreeTierReplay(unittest.TestCase):
       active, accel = std.update(0.0, True, True, False, True, 4.14, 1.3, 0.5, 0.8, False, 0.05, dt=0.05)
       self.assertEqual(active, tick >= 3)
     self.assertAlmostEqual(accel, cfg_mod.LEAD_LAUNCH_PROFILES[1]["a_start"], places=3)
+
+
+class TestModelHesitation(unittest.TestCase):
+  """2026-12-22 route 00000113: green, the lead drives off, the model's path too, but its accel stays at zero = stop."""
+  GO = [0.05] * 8 + [0.05] * 8 + [1.8] * 17  # 1.8 m/s 2.5 s ahead
+  STAY = [0.01] * 33
+
+  def _run(self, frames=20, *, model_a=0.0, path=None, trend=True, v_ego=0.0, ns_step=50_000_000, ctrl=None):
+    c = ctrl or TestLeadPullawayLaunch()._make_ctrl(2)
+    c.trend_ready = trend
+    return c, [c.model_hesitates(v_ego=v_ego, model_stop=True, model_a=model_a, model_v=self.GO if path is None else path,
+                                 model_ns=10**9 + i * ns_step) for i in range(frames)]
+
+  def test_needs_a_path_that_drives_off_for_a_moment(self):
+    self.assertEqual(self._run()[1], [False] * 5 + [True] * 15)  # 0.25 s
+
+  def test_a_model_that_holds_brakes_or_sees_no_departure_is_obeyed(self):
+    nan = float("nan")
+    for case in (dict(model_a=-0.08), dict(model_a=-0.5), dict(model_a=nan), dict(path=self.STAY), dict(path=[]), dict(path=[nan] * 33),
+                 dict(trend=False), dict(v_ego=0.5), dict(ns_step=200_000_000)):
+      self.assertFalse(any(self._run(**case)[1]), case)
+
+  def test_a_path_that_falls_back_starts_over(self):  # route 00000111, 136 s: 0.9 m/s for a moment, then 0 again
+    c, _ = self._run(5)
+    self.assertFalse(c.model_hesitates(v_ego=0., model_stop=True, model_a=0., model_v=self.STAY, model_ns=10**9 + 250_000_000))
+    self.assertFalse(c.model_hesitates(v_ego=0., model_stop=True, model_a=0., model_v=self.GO, model_ns=10**9 + 300_000_000))
+
+  def test_gentle_until_the_model_wants_to_go_and_over_when_it_brakes(self):
+    c = TestLeadPullawayLaunch()._started(2)
+    self.assertGreater(c._a_cmd, 0.5)
+    self.assertEqual(c.limit_hesitant(True, c._a_cmd, model_hesitates=True, model_a=0.0), (True, 0.5))
+    for v in (0.4, 0.8):  # moving: no longer a stop, still no wish to go
+      _, a = c.update(v, True, True, False, True, 7.9, 1.8, 1.8, .59, False, .1)
+      self.assertEqual(c.limit_hesitant(True, a, model_hesitates=False, model_a=0.1), (True, 0.5))
+    _, a = c.update(0.8, True, True, False, True, 7.9, 1.8, 1.8, .59, False, .4)
+    self.assertGreater(c.limit_hesitant(True, a, model_hesitates=False, model_a=0.4)[1], 0.5)
+    c.limit_hesitant(True, a, model_hesitates=True, model_a=0.0)
+    self.assertEqual(c.limit_hesitant(True, a, model_hesitates=False, model_a=-0.1), (False, 0.0))
+    self.assertFalse(c._active)
+
+  def test_a_launch_the_model_wanted_is_untouched(self):
+    c = TestLeadPullawayLaunch()._started(2)
+    self.assertEqual(c.limit_hesitant(True, 1.2, model_hesitates=False, model_a=-0.1), (True, 1.2))
 
 
 if __name__ == "__main__":

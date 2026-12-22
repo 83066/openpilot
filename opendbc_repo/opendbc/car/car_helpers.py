@@ -6,7 +6,7 @@ from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
 from opendbc.car.carlog import carlog
 from opendbc.car.structs import CarParams, CarParamsT
 from opendbc.car.fingerprints import eliminate_incompatible_cars, all_legacy_fingerprint_cars
-from opendbc.car.fw_versions import ObdCallback, get_fw_versions_ordered, get_present_ecus, match_fw_to_car
+from opendbc.car.fw_versions import ObdCallback, get_fw_versions, get_fw_versions_ordered, get_present_ecus, match_fw_to_car
 from opendbc.car.mock.values import CAR as MOCK
 from opendbc.car.values import BRANDS
 from opendbc.car.vin import get_vin, is_valid_vin, VIN_UNKNOWN
@@ -82,6 +82,18 @@ def can_fingerprint(can_recv: CanRecvCallable) -> tuple[str | None, dict[int, di
   return car_fingerprint, finger
 
 
+def _tesla_cache_matches(cp, platform, vin):
+  from opendbc.car.tesla.fingerprints import FW_VERSIONS
+  if (cp is None or cp.brand != "tesla" or cp.carFingerprint != platform or cp.carVin != vin or
+      not is_valid_vin(vin) or vin[:3] not in ("LRW", "5YJ", "7SA", "XP7") or vin[3] != platform[-1] or
+      len(cp.carFw) != 1):
+    return False
+  fw = cp.carFw[0]
+  key = (CarParams.Ecu.eps, 0x730, None)
+  return (fw.brand == "tesla" and fw.ecu == key[0] and fw.address == key[1] and fw.responseAddress == 0x738 and
+          fw.bus == 0 and not fw.subAddress and not fw.logging and fw.fwVersion in FW_VERSIONS[platform][key])
+
+
 # **** for use live only ****
 def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multiplexing: ObdCallback,
                 cached_params: CarParamsT | None,
@@ -93,7 +105,23 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
 
   start_time = time.monotonic()
   if not skip_fw_query:
-    if cached_params is not None and cached_params.brand != "mock" and len(cached_params.carFw) > 0 and \
+    if fixed_fingerprint in ("TESLA_MODEL_3", "TESLA_MODEL_Y", "TESLA_MODEL_X") and not os.environ.get("REPLAY"):
+      # Fixed Tesla EPS is on party CAN. Do not route the OBD bus through the generic brand scan.
+      set_obd_multiplexing(False)
+      time.sleep(0.1)  # allow sendcan to connect
+      vin_rx_addr, vin_rx_bus, vin = get_vin(can_recv, can_send, (0,), retry=1, standard_only=True)
+      cached = not disable_fw_cache and _tesla_cache_matches(cached_params, fixed_fingerprint, vin)
+      if cached:
+        car_fw = list(cached_params.carFw)
+      else:
+        for _ in range(2):
+          car_fw = [f for f in get_fw_versions(can_recv, can_send, set_obd_multiplexing, query_brand="tesla")
+                    if f.ecu == CarParams.Ecu.eps and f.address == 0x730 and f.responseAddress == 0x738 and f.bus == 0 and f.fwVersion]
+          if car_fw:
+            break
+        if not car_fw:
+          carlog.warning("Tesla EPS did not respond, no cached firmware substituted")
+    elif cached_params is not None and cached_params.brand != "mock" and len(cached_params.carFw) > 0 and \
        (cached_params.carVin != VIN_UNKNOWN or os.environ.get("REPLAY")) and not disable_fw_cache:
       carlog.warning("Using cached CarParams")
       vin_rx_addr, vin_rx_bus, vin = -1, -1, cached_params.carVin

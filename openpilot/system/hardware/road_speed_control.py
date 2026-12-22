@@ -104,7 +104,7 @@ def limit(kph):
 
 
 class TeslaCAN:
-  """tesla_model3_party.dbc DI_state and DAS_status before any P4 substitution."""
+  """tesla_model3_party.dbc DI_state and DAS_status."""
   def __init__(self):
     self.units_ns = self.limit_ns = 0
     self.code = 0
@@ -390,51 +390,6 @@ def sample(sm, gps, now, can, policy, cfg, *, live=None):
              gps_accuracy=loc.horizontalAccuracy if 0 < loc.horizontalAccuracy < 1e5 else None,
              car_ns=can.limit_ns, map_ns=sm.logMonoTime["liveMapDataSP"], gps_ns=sm.logMonoTime[gps])
   return row
-
-
-def p4_review(shadow, now):
-  # Ages refer to C4 receipt of accepted CH frames, not the sensor clock.
-  fields = {"0x238": ("UI_gpsRoadMatch", "UI_roadClass", "UI_controlledAccess"),
-            "0x239": ("DAS_virtualLaneWidth", "DAS_virtualLaneC0", "DAS_virtualLaneViewRange"),
-            "0x247": ("laneChangeState",), "0x24a": ("DAS_plannerState", "DAS_behaviorType", "DAS_offsetSide"),
-            "0x5d9": ("leadTargetDx", "secondLeadTargetDx", "leadTargetVxRel"),
-            "0x2f8": ("UI_gpsVehicleHeading", "UI_gpsVehicleSpeed", "UI_gpsNmeaMIA", "UI_mppSpeedLimit", "UI_mapSpeedLimitUnits"),
-            "0x309": ("accuracy",)}
-  data, ages = {}, {}
-  for key, names in fields.items():
-    values, age = shadow.at(key, now)
-    ages[key] = age
-    if values:
-      data.update({name: values.get(name) for name in names})
-  from opendbc.sunnypilot.car.tesla.map_speed_limit import limit_kph
-  kph = limit_kph(data)
-  matched = data.get("UI_gpsRoadMatch") == 1 and 0 < (data.get("accuracy") or 0) <= 20
-  return {"fields": data, "rx_age_ms": ages, "matched": matched, "map_kph": kph if matched and kph else None}
-
-
-P4 = Path("/dev/shm/road_speed_p4.json")
-
-
-def publish_p4(shadow, stamp):
-  try:
-    now = time.monotonic_ns()
-    if status(now).get("state") not in (None, "off") or recent(now, read(SHADOW_STATUS).get("ns"), 2.):
-      write(P4, dict(p4_review(shadow, stamp), ns=now))
-  except (OSError, ValueError, TypeError, KeyError):
-    # Optional P4 data must never interrupt the chassis logger.
-    pass
-
-
-def p4_sample(now, row):
-  info = read(P4)
-  if not recent(now, info.get("ns"), .35):
-    return None
-  ref = info.get("map_kph")
-  if type(ref) not in (int, float) or not 0 < ref <= 150:
-    ref = None
-  info["comparison"] = ("unknown" if not ref or not row["limit"] else
-                        "agree" if abs(ref-row["limit"]) < 1 else "disagree")
-  return info
 
 
 def segment(route):

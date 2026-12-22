@@ -10,6 +10,7 @@ from datetime import datetime, UTC
 
 from openpilot.cereal import log, messaging
 from openpilot.common.api import Api
+from openpilot.system.ubloxd.recovery import Recovery
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.common.params import Params
 from openpilot.common.serial import Serial
@@ -126,7 +127,7 @@ class TTYPigeon:
         raise TimeoutError('No response from ublox')
       time.sleep(0.001)
 
-def send_time(pigeon: TTYPigeon) -> None:
+def send_time(pigeon: TTYPigeon, *, wait=True) -> None:
   if not system_time_valid():
     return
 
@@ -149,7 +150,10 @@ def send_time(pigeon: TTYPigeon) -> None:
     30,
     0
   ))
-  pigeon.send_with_ack(msg, ack=UBLOX_ASSIST_ACK)
+  if wait:
+    pigeon.send_with_ack(msg, ack=UBLOX_ASSIST_ACK)
+  else:
+    pigeon.send(msg)
 
 def save_almanac(pigeon: TTYPigeon) -> None:
   # store almanac in flash
@@ -178,7 +182,8 @@ def send_position(pigeon: TTYPigeon) -> None:
 
   with log.Event.from_bytes(position) as evt:
     gps = evt.gpsLocationExternal
-    if datetime.now(UTC).timestamp() - gps.unixTimestampMillis / 1000 > 7 * 24 * 3600:
+    age = datetime.now(UTC).timestamp() - gps.unixTimestampMillis / 1000
+    if not gps.hasFix or not 0 <= age <= 7 * 24 * 3600 or not 0 < gps.horizontalAccuracy <= 100:
       return
     cloudlog.warning("Sending last position to ublox")
 
@@ -289,6 +294,9 @@ def run_receiving(duration: int = 0):
 
   start_time = time.monotonic()
   last_almanac_save = time.monotonic()
+  recovery = Recovery(start_time)
+  fixes = messaging.sub_sock("gpsLocationExternal", conflate=True)
+  check_at = start_time
   assist_attempted = False
   assist_messages = None
 
@@ -317,13 +325,29 @@ def run_receiving(duration: int = 0):
         cloudlog.warning("failed to send AssistNow messages")
 
     dat = pigeon.receive()
+    now = time.monotonic()
+    fix = None
+    if now >= check_at:
+      check_at = now + 1.
+      event = messaging.recv_one_or_none(fixes)
+      if event is not None and event.valid and 0 <= now - event.logMonoTime * 1e-9 < 2:
+        fix = event.gpsLocationExternal.hasFix
+    # UART chunks need not start on a frame boundary. A leading zero alone
+    # cannot distinguish a partial UBX frame from a stalled receiver.
+    action = recovery.update(now, bool(dat and dat.count(0) != len(dat)), fix)
+    if action == "reinit":
+      cloudlog.warning("No usable u-blox serial data for 5 seconds, retrying receiver initialization")
+      init(pigeon)
+      assist_attempted = False
+      recovery.last_data = last_almanac_save = time.monotonic()
+      continue
+    if action == "assist":
+      cloudlog.warning("u-blox still searching for a fix, refreshing UTC without a receiver reset")
+      try:
+        send_time(pigeon, wait=False)
+      except Exception:
+        cloudlog.exception("Failed to refresh GNSS time")
     if len(dat) > 0:
-      if dat[0] == 0x00:
-        cloudlog.warning("received invalid data from ublox, re-initing!")
-        init(pigeon)
-        assist_attempted = False
-        continue
-
       # send out to socket
       msg = messaging.new_message('ubloxRaw', len(dat), valid=True)
       msg.ubloxRaw = dat[:]

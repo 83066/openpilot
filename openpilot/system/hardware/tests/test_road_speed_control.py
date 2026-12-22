@@ -30,7 +30,7 @@ class TestRoadControl(unittest.TestCase):
     self.ctrl = RoadSpeed.__new__(RoadSpeed)
     self.ctrl.has_bus = True
     self.ctrl.maps, self.ctrl.gps, self.ctrl.sync = self.sm, "gpsLocation", True
-    self.ctrl.next_map = self.ctrl.last_tx = self.ctrl.next_p4_check = 0
+    self.ctrl.next_map = self.ctrl.last_tx = 0
     self.ctrl.reset()
 
   def tick(self, limit=80, speed=50, tick=0, lateral=False, control=True, confirm=None, stock=None):
@@ -47,18 +47,15 @@ class TestRoadControl(unittest.TestCase):
       self.ctrl.append_tick(sends, self.cs, self.cc)
     return cap, [d[3] for a, d, b in sends if a == 962 and b == 1]
 
-  def test_optional_display_backoff(self):
+  def test_status_without_chassis_speed(self):
     self.tick()
     with (patch.object(road, "config", return_value=self.cfg),
-          patch.object(road, "p4_sample", side_effect=[None, {"comparison": "agree"}, None]) as read,
           patch.object(road, "write") as write):
       for i in range(12):
         with patch("time.monotonic_ns", return_value=self.now + i * 100_000_000):
           self.ctrl.refresh()
-      self.assertEqual(read.call_count, 3)
       self.assertEqual(write.call_count, 12)
-      self.assertEqual(write.call_args_list[10].args[1]["p4"], {"comparison": "agree"})
-      self.assertIsNone(write.call_args_list[11].args[1]["p4"])
+      self.assertTrue(all("p4" not in call.args[1] for call in write.call_args_list))
 
   def test_feedback_and_timeout(self):
     for _ in range(10):
@@ -177,7 +174,7 @@ class TestRoadControl(unittest.TestCase):
           with patch("time.monotonic_ns", return_value=ctrl.now):
             ctrl.ctrl.refresh()
           if write.called:
-            seen.append(write.call_args.args[1]["p4"] is not None)
+            seen.append("p4" in write.call_args.args[1])
           cap, ticks = ctrl.tick(40 if i < 25 else 80, speed=50 if i <= 5 else 49)
           trace.append((cap, ticks, ctrl.ctrl.row["sync_state"]))
       return trace, seen
@@ -185,7 +182,7 @@ class TestRoadControl(unittest.TestCase):
     without, absent = replay(False)
     reconnect, seen = replay(True)
     self.assertFalse(any(absent))
-    self.assertTrue(seen[0] and not seen[20] and seen[-1])
+    self.assertTrue(seen and not any(seen))
     self.assertEqual(without, reconnect)
     self.assertEqual(without[5][:2], (40, [63]))
 

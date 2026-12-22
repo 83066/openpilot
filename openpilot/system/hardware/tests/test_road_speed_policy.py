@@ -5,7 +5,6 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 from openpilot.system.hardware import road_speed_control as r
-from openpilot.system.hardware.p4_shadow import Shadow
 
 
 class TestSpeedPolicy(unittest.TestCase):
@@ -112,20 +111,6 @@ class TestSpeedPolicy(unittest.TestCase):
       sm.logMonoTime["liveMapDataSP"] -= 2*10**9
       self.assertIsNone(sample()["map"])
 
-  def test_chassis(self):
-    shadow = Shadow()
-    self.assertIsNone(r.p4_review(shadow, self.now)["map_kph"])
-    frames = [{"id":"0x238", "values":{"UI_gpsRoadMatch":1}}, {"id":"0x309", "values":{"accuracy":2}},
-              {"id":"0x2f8", "values":{"UI_gpsNmeaMIA":0, "UI_mapSpeedLimitUnits":1, "UI_mppSpeedLimit":60}},
-              {"id":"0x5d9", "mux":4, "values":{"leadTargetDx":12, "secondLeadTargetDx":25}}]
-    shadow.chassis(self.now, frames)
-    row = r.p4_review(shadow, self.now)
-    self.assertEqual(row["map_kph"], 60)
-    self.assertEqual(row["fields"]["secondLeadTargetDx"], 25)
-    self.assertIsNone(r.p4_review(shadow, self.now+2*10**9)["map_kph"])
-    shadow.reset_ch()
-    self.assertFalse(r.p4_review(shadow, self.now)["fields"])
-
   def test_files(self):
     with tempfile.TemporaryDirectory() as d, patch.object(r, "CONFIG", Path(d)/"cfg.json"), patch.object(r, "STATUS", Path(d)/"data.json"):
       r.write(r.CONFIG, {"mode": 90, "enabled": "true", "maximum": 90})
@@ -133,35 +118,6 @@ class TestSpeedPolicy(unittest.TestCase):
       r.write(r.STATUS, {"ns": self.now})
       self.assertTrue(r.status(self.now))
       self.assertFalse(r.status(self.now+2*10**9))
-
-  def test_p4_is_diagnostic_only(self):
-    with (tempfile.TemporaryDirectory() as d, patch.object(r, "STATUS", Path(d)/"data.json"),
-          patch.object(r, "SHADOW_STATUS", Path(d)/"shadow.json"), patch.object(r, "P4", Path(d)/"ch.json")):
-      now = r.time.monotonic_ns()
-      shadow = Shadow()
-      signals = {"0x238": {"UI_gpsRoadMatch": 1, "UI_roadClass": 2}, "0x239": {"DAS_virtualLaneWidth": 3.5},
-                 "0x247": {"laneChangeState": 3}, "0x24a": {"DAS_plannerState": 1}, "0x309": {"accuracy": 3},
-                 "0x2f8": {"UI_gpsNmeaMIA": 0, "UI_mapSpeedLimitUnits": 1, "UI_mppSpeedLimit": 40},
-                 "0x5d9": {"mux": 4, "leadTargetDx": 12, "secondLeadTargetDx": 24}}
-      shadow.chassis(now, [{"id": k, "values": v} for k, v in signals.items()])
-      row = self.tick(n=6)
-      r.write(r.STATUS, {"ns": now, "state": "off"})
-      r.publish_p4(shadow, now)
-      self.assertFalse(r.P4.exists())
-      r.write(r.SHADOW_STATUS, {"ns": now, "state": "running"})
-      r.publish_p4(shadow, now)
-      self.assertTrue(r.P4.exists())
-      r.P4.unlink()
-      r.SHADOW_STATUS.unlink()
-      r.write(r.STATUS, {"ns": now, "state": "waiting"})
-      r.publish_p4(shadow, now)
-      now = r.time.monotonic_ns()
-      data = r.p4_sample(now, row)
-      self.assertEqual(data["comparison"], "disagree")
-      self.assertEqual(set(data["rx_age_ms"]), set(signals))
-      self.assertEqual(row["proposed"], 80)
-      self.assertEqual(row["target"], 50)
-      self.assertIsNone(r.p4_sample(now+400_000_000, row))
 
   def test_ignores_bad_can_and_unrelated_bus(self):
     can = r.TeslaCAN()

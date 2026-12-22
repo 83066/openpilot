@@ -35,7 +35,7 @@ class TestRoadShadow(unittest.TestCase):
     self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
     self.enterContext(patch("time.time", return_value=1700000000.))
     self.enterContext(patch("time.time_ns", return_value=1700000000000000000))
-    for name in ("CONFIG", "CONFIRM", "STATUS", "P4", "SHADOW_DISABLED", "SHADOW_STATUS"):
+    for name in ("CONFIG", "CONFIRM", "STATUS", "SHADOW_DISABLED", "SHADOW_STATUS"):
       self.enterContext(patch.object(shadow.road, name, self.root / name))
     self.enterContext(patch.object(shadow, "ROOT", self.root))
 
@@ -53,7 +53,7 @@ class TestRoadShadow(unittest.TestCase):
       rows.append(self.tick(i))
     self.assertEqual(rows[0]["shadow"], "waiting")
     self.assertEqual(rows[10]["shadow"], "slow")
-    self.assertIsNone(rows[10]["p4_match"])
+    self.assertNotIn("p4_match", rows[10])
     self.assertIsNone(self.tick(29))
     report = summarize(rows)
     self.assertEqual(report["control_modes"], {"manual": 30})
@@ -265,3 +265,110 @@ class TestRoadShadow(unittest.TestCase):
     group = summarize(rows)["driving"]["unknown/30-80/long/manual"]
     self.assertNotIn("steady_gap_s", group)
     self.assertEqual(group["vision_gap_s"]["p50"], 1.5)
+
+  def test_no_fix_and_receiver_recovery(self):
+    from openpilot.system.ubloxd.recovery import Recovery
+    gps = self.sm[self.gps]
+    gps.hasFix, gps.horizontalAccuracy = False, 4294967.
+    row = self.tick(0)
+    self.assertEqual(row["gps_state"], "no_fix")
+    self.assertIsNone(row["accuracy"])
+    gps.hasFix, gps.horizontalAccuracy = True, 5.
+    self.assertEqual(self.tick(1)["gps_state"], "fix")
+    monitor = Recovery(0)
+    actions = [(t, a) for t in range(2100) if (a := monitor.update(t, True, False))]
+    self.assertEqual(actions, [(120, "assist"), (720, "assist")])
+    self.assertIsNone(monitor.update(2100, True, True))
+    self.assertIsNone(monitor.update(2104, False))
+    self.assertEqual(monitor.update(2105, False), "reinit")
+    self.assertIsNone(monitor.update(2134, False))
+    self.assertEqual(monitor.update(2135, False), "reinit")
+    self.assertIsNone(monitor.update(2136, True, True))
+
+  def test_negative_noise_and_gear_break(self):
+    self.cs.vEgo, self.cs.vEgoRaw = -.05, 0.
+    rows = [self.tick(i) for i in range(10)]
+    self.assertTrue(all(r["kph"] == 0 for r in rows))
+    self.cs.vEgoRaw = -.5
+    self.assertIsNone(self.tick(10))
+    self.cs.gearShifter = "reverse"
+    self.assertIsNone(self.tick(11))
+    self.cs.vEgo, self.cs.gearShifter = 1., "drive"
+    row = self.tick(12)
+    self.assertTrue(row["interrupted"])
+    self.assertNotIn("start", [e["kind"] for e in summarize(rows+[row])["driving_events"]])
+
+  def test_legacy_stationary_gap(self):
+    self.cs.vEgo = .01
+    rows = [self.tick(i) for i in range(20) if not 7 <= i <= 11]
+    for r in rows:
+      del r["interrupted"]
+    self.cs.vEgo = 1.
+    rows.append(self.tick(20))
+    self.assertEqual([e["kind"] for e in summarize(rows)["driving_events"]], ["stop","start"])
+
+  def test_visual_motion_and_switch(self):
+    lead = self.sm["radarState"].leadOne
+    lead.present, lead.radarTrackId, lead.modelProb = True, -1, .95
+    rows = []
+    for i in range(14):
+      self.cs.vEgo = float(i == 13)
+      lead.vLead, lead.dRel = float(i>=7), 6 + .1*max(0,i-7)
+      rows.append(self.tick(i))
+    def start():
+      return next(e for e in summarize(rows)["driving_events"] if e["kind"]=="start")
+    self.assertEqual(start()["lead_source"], "vision")
+    self.assertEqual(start()["lead_start_delay_s"], .6)
+    rows[9]["leads"][0]["y"] = 2.
+    self.assertIsNone(start()["lead_start_delay_s"])
+    for row in rows:
+      row["leads"][0]["y"] = 0.
+      row["stamps"]["radarState"] = self.t
+    self.assertIsNone(start()["lead_start_delay_s"])
+
+  def test_legacy_p4_limits_are_ignored(self):
+    rows = [self.tick(i) for i in range(25)]
+    report = summarize(rows)
+    for row in rows:
+      self.assertNotIn("p4_kph", row)
+      row.update(p4_match=True, p4_kph=30, access=1, road_source="p4")
+    self.assertEqual(summarize(rows), report)
+    self.assertFalse(any("p4" in k for k in report))
+
+  def test_manual_profile_and_lift(self):
+    self.cs.vEgo = 10.
+    lead = self.sm["radarState"].leadOne
+    lead.present, lead.radarTrackId, lead.modelProb, lead.dRel = True,-1,.9,15.
+    rows = [dict(self.tick(i),access=1) for i in range(16)]
+    self.assertEqual(summarize(rows)["following_profile"]["controlled_access/30-80/vision"]["p50"],1.5)
+    rows[0].update(gas=True,pedal_pct=20.)
+    for i,row in enumerate(rows[1:]):
+      row.update(pedal_pct=0.,kph=36-.36*i)
+    self.assertEqual(summarize(rows)["coasting"]["controlled_access/30-80"]["p50"],-1.)
+    rows[6]["brake"]=True
+    self.assertFalse(summarize(rows)["coasting"])
+    self.assertFalse(summarize(rows)["following_profile"])
+
+  def test_receiver_serial_loop(self):
+    from openpilot.system.ubloxd import pigeond as pg
+    clock = [0.]
+    receiver = Mock()
+    def receive():
+      clock[0] += 1.
+      return b"" if 130 <= clock[0] <= 142 else b"\x00\x01"
+    receiver.receive.side_effect = receive
+    def gps(_):
+      return NS(valid=True, logMonoTime=int(clock[0]*1e9), gpsLocationExternal=NS(hasFix=clock[0] >= 143))
+    with (patch.object(pg, "TTYPigeon", return_value=receiver),
+          patch.object(pg, "init") as initialize,
+          patch.object(pg, "system_time_valid", return_value=True),
+          patch.object(pg, "threading", Mock()),
+          patch.object(pg, "time", NS(monotonic=lambda:clock[0],sleep=lambda _:None)),
+          patch.object(pg.messaging, "PubMaster", return_value=Mock()) as publisher,
+          patch.object(pg.messaging, "sub_sock", return_value=None),
+          patch.object(pg.messaging, "recv_one_or_none", side_effect=gps)):
+      pg.run_receiving(160)
+    self.assertEqual(initialize.call_count, 2)
+    self.assertEqual(publisher.return_value.send.call_count, 147)
+    receiver.send.assert_called_once()
+    receiver.send_with_ack.assert_not_called()

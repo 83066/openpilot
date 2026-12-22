@@ -18,7 +18,7 @@ class RoadSpeed:
     if self.sync:
       cp_sp.safetyParam |= TeslaSafetyFlagsSP.SPEED_WHEEL
     self.settings = cfg, {}, time.monotonic_ns()
-    self.next_map = self.last_tx = self.next_p4_check = 0
+    self.next_map = self.last_tx = 0
     self.reset()
 
   def reset(self):
@@ -37,7 +37,7 @@ class RoadSpeed:
     self.cap = 0.
 
   def refresh(self):
-    # Only the params thread touches files. Neither STATUS nor the P4 log is a control input.
+    # Only the params thread touches files. STATUS is diagnostic only.
     row = self.row
     cfg = road.config()
     if self.settings[0]["enabled"] and not cfg["enabled"] and road.read(road.CONFIG).get("enabled") is not False:
@@ -45,13 +45,7 @@ class RoadSpeed:
     self.settings = cfg, road.read(road.CONFIRM) if row.get("token") else {}, time.monotonic_ns()
     if row and cfg["enabled"]:
       try:
-        # Optional status only. Avoid a failed file open every 100 ms on cars without a P4.
-        now = time.monotonic_ns()
-        p4 = None
-        if now >= self.next_p4_check:
-          p4 = road.p4_sample(now, row)
-          self.next_p4_check = now if p4 else now + 1_000_000_000
-        road.write(road.STATUS, dict(row, p4=p4))
+        road.write(road.STATUS, row)
       except (OSError, ValueError, TypeError):
         pass
 

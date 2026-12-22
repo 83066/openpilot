@@ -41,7 +41,7 @@ class RoadSpeedLayout(NavScroller):
     self.ceiling = BigButton("提速上限", description="点击以 5 km/h 递增，130 后回到 30。\n只限制提速。")
     self.ceiling.set_click_callback(lambda: self.save("maximum", 30 if self.cfg["maximum"] >= 130 else self.cfg["maximum"]+5))
     self.info = {k: BigButton(title) for k, title in (("limit", "当前限速"), ("source", "限速来源"), ("car", "原车 CAN"),
-                                                    ("map", "地图限速"), ("data", "数据状态"), ("p4", "P4 对照"), ("wheel", "滚轮反馈"),
+                                                    ("map", "地图限速"), ("data", "数据状态"), ("wheel", "滚轮反馈"),
                                                     ("sync", "原车同步状态"), ("ack", "同步反馈"), ("margin", "预告余量"),
                                                     ("ahead", "前方地图限速"), ("distance", "剩余距离"), ("raw", "原始距离"),
                                                     ("match", "路径校验"), ("age", "地图消息年龄"), ("gps", "GPS 水平精度"))}
@@ -49,7 +49,7 @@ class RoadSpeedLayout(NavScroller):
       toggle("enabled", "限速辅助", "全控下实际改变巡航目标，默认关闭。"),
       self.target, self.action, self.confirm, self.resume,
       choice("mode", "控制模式", road.MODES, "仅显示、仅降速、自动升降或确认提速。"),
-      choice("source", "限速来源", road.SOURCES, "比较原车 CAN 与 C4 地图。\nP4 只作对照。"),
+      choice("source", "限速来源", road.SOURCES, "比较原车 CAN 与 C4 地图。"),
       self.verify, self.ceiling,
       toggle("ahead", "前方提前减速", "原车或地图优先时，计算前方降速距离。"),
       toggle("manual", "手动调速优先", "调速后暂停调速，可点恢复。\n支持原车滚轮时，1.5 秒内反向滚动并收到双向反馈也可恢复。"),
@@ -134,8 +134,6 @@ class RoadSpeedLayout(NavScroller):
       self.info["wheel"].set_value(labels.get(data["wheel_status"], "--"))
     else:
       self.info["wheel"].set_value("--")
-    match = data["p4"].get("comparison") if isinstance(data.get("p4"), dict) else None
-    self.info["p4"].set_value({"agree": "一致", "disagree": "不一致", "unknown": "待核对"}.get(match, "无数据·不影响限速"))
 
 
 class DrivingShadowLayout(NavScroller):

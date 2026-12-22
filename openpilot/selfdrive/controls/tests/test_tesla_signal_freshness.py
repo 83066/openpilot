@@ -46,7 +46,8 @@ class TestTrafficLightCAN(unittest.TestCase):
     cp = CarInterface.get_params(CAR.TESLA_MODEL_Y, fp, [], False, False, False)
     cp_sp = CarInterface.get_params_sp(cp, CAR.TESLA_MODEL_Y, fp, [], False, False, False)
     ci = CarInterface(cp, cp_sp)
-    ci.CS.map_limit = Mock(get=Mock(return_value=0.))
+    self.assertFalse(hasattr(ci.CS, "map_limit"))
+    ci.CS.map_limit = Mock(get=Mock(return_value=30.))
     packer = CANPacker("tesla_model3_party")
     with patch.object(carstate, "open", mock_open(), create=True), patch.object(carstate.os, "replace"):
       ci.update([(99_000_000_000, [])])  # Register lazily loaded DI_state and DAS_status.
@@ -56,6 +57,8 @@ class TestTrafficLightCAN(unittest.TestCase):
           frames.append(packer.make_can_msg("DAS_status", CANBUS.autopilot_party, {"DAS_fusedSpeedLimit": limit}))
         _, sp = ci.update([((100+i)*1_000_000_000, frames)])
         self.assertAlmostEqual(sp.speedLimit*3.6, expected, places=3)
+
+    ci.CS.map_limit.get.assert_not_called()
 
   def make_planner(self):
     controller = TeslaTlsscController(dt=0.05)

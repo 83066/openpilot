@@ -44,6 +44,7 @@ class Review:
     self.reader = MapLimitReader()
     self.can = road.TeslaCAN()
     self.last = self.last_tick = 0
+    self.interrupted = False
     self.event = self.previous = None
 
     self.access = self.road_class = None
@@ -75,13 +76,18 @@ class Review:
 
     cs = sm["carState"]
     stamp = sm.logMonoTime["carState"]
-    if not fresh("carState") or stamp <= self.last or not cs.canValid or str(cs.gearShifter) != "drive":
+    if not fresh("carState") or stamp <= self.last:
       return None
-    v = cs.vEgo
+    if not cs.canValid or str(cs.gearShifter) != "drive":
+      self.interrupted = True
+      return None
+    v = 0.0 if -0.1 <= cs.vEgo < 0 and abs(cs.vEgoRaw) < 0.05 else cs.vEgo
     if not 0 <= v < 100 or not math.isfinite(cs.aEgo):
+      self.interrupted = True
       return None
     gap = (stamp - self.last) * 1e-6 if self.last else None
-    if gap is not None and gap > 500:
+    interrupted, self.interrupted = self.interrupted, False
+    if interrupted or (gap is not None and gap > 500):
       self.reader = MapLimitReader()
       self.previous = self.event = None
     self.last = stamp
@@ -148,16 +154,21 @@ class Review:
     gyro = motion.angularVelocityDevice
     pedal = self.pedal if recent(now, self.pedal_ns, 0.2) else None
     gps_ok = sm.valid[self.gps] and recent(now, sm.logMonoTime[self.gps], 2.0)
+    gps_state = "stale" if not gps_ok else "no_fix" if not gps.hasFix else "fix"
+    if gps_state == "fix" and not 0 <= time.time_ns() / 1e6 - gps.unixTimestampMillis <= 3000:
+      gps_state = "bad_time"
     map_ok = sm.valid["liveMapDataSP"] and recent(now, sm.logMonoTime["liveMapDataSP"], 2.0)
-    p4 = road.p4_sample(now, {"limit": current})
     live = road.status(now)
     access, road_class, origin = None, None, None
     if self.access is not None and recent(now, self.access_ns, 1.0):
       access, road_class, origin = self.access, self.road_class, "vehicle"
-    elif p4 and p4.get("matched") and isinstance(p4.get("fields"), dict):
-      access, road_class, origin = p4["fields"].get("UI_controlledAccess"), p4["fields"].get("UI_roadClass"), "p4"
     return {
       "version": 2,
+      "interrupted": interrupted,
+      "raw_speed_ms": number(cs.vEgo, 5),
+      "gps_state": gps_state,
+      "satellites": getattr(gps, "satelliteCount", None) if gps_ok else None,
+      "map_valid": map_ok,
       "pedal_raw": pedal,
       "pedal_pct": round(pedal * 0.4, 1) if pedal is not None else None,
       "pedal_ns": self.pedal_ns,
@@ -207,10 +218,10 @@ class Review:
       "sync": live.get("sync_state"),
       "feedback": live.get("feedback_status"),
       "gps": self.gps,
-      "accuracy": number(gps.horizontalAccuracy) if gps_ok and gps.horizontalAccuracy > 0 else None,
-      "course": number(gps.bearingDeg) if gps_ok else None,
-      "course_error": number(gps.bearingAccuracyDeg) if gps_ok else None,
-      "fix_age_ms": number(time.time_ns() / 1e6 - gps.unixTimestampMillis) if gps_ok else None,
+      "accuracy": number(gps.horizontalAccuracy) if gps_state == "fix" and 0 < gps.horizontalAccuracy < 100000 else None,
+      "course": number(gps.bearingDeg) if gps_state == "fix" else None,
+      "course_error": number(gps.bearingAccuracyDeg) if gps_state == "fix" else None,
+      "fix_age_ms": number(time.time_ns() / 1e6 - gps.unixTimestampMillis) if gps_state == "fix" else None,
       "bearing": number(data.previewBearingDeg) if map_ok and getattr(data, "previewBearingValid", False) else None,
       "raw_ahead": road.limit(data.speedLimitAhead * 3.6) if map_ok and data.speedLimitAheadValid else None,
       "raw_m": number(data.speedLimitAheadDistance) if map_ok and data.speedLimitAheadValid else None,
@@ -224,8 +235,6 @@ class Review:
       "conflict": conflict,
       "needed_m": number(needed),
       "margin_m": number(view.distance - needed) if preview else None,
-      "p4_kph": p4.get("map_kph") if p4 else None,
-      "p4_match": p4.get("matched") if p4 else None,
     }
 
 

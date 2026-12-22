@@ -62,6 +62,8 @@ class CarInterface(CarInterfaceBase):
       stock_cp.dashcamOnly = False
 
     if 0x3DF in fingerprint[1]:
+      if stock_cp.openpilotLongitudinalControl and fingerprint[1].get(0x3C2) == 8:
+        ret.flags |= TeslaFlagsSP.SPEED_WHEEL.value
       ret.flags |= TeslaFlagsSP.HAS_VEHICLE_BUS.value
       ret.safetyParam |= TeslaSafetyFlagsSP.HAS_VEHICLE_BUS
 

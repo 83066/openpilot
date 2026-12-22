@@ -241,6 +241,7 @@ typedef struct {
   compute_checksum_t compute_checksum;
   get_counter_t get_counter;
   get_quality_flag_valid_t get_quality_flag_valid;
+  rx_hook observe_optional;  // nonessential switch inputs only, no control engagement
 } safety_hooks;
 
 bool safety_rx_hook(const CANPacket_t *msg);
@@ -347,6 +348,17 @@ typedef struct {
   // Scheme A OP/EAP coexistence: all mutable state lives in SafetyState for safety_a/safety_b lockstep
   bool tesla_stock_ap_active;
   bool tesla_op_owned;
+  bool tesla_wheel_ready;
+  bool tesla_wheel_sent;
+  uint8_t tesla_wheel_speed;
+  uint8_t tesla_wheel_expected;
+  bool tesla_wheel_cruise;
+  bool tesla_wheel_long;
+  uint8_t tesla_wheel_data[8];
+  uint32_t tesla_wheel_rx_ts;
+  uint32_t tesla_wheel_tx_ts;
+  uint32_t tesla_wheel_di_ts;
+  uint32_t tesla_wheel_long_ts;
   uint32_t tesla_last_op_tx_ts;
   bool tesla_stock_acc_off;
   bool tesla_op_long_standby;
@@ -415,6 +427,7 @@ typedef struct {
   bool subaru_pg_reversed_driver_torque;
 
   bool tesla_longitudinal;
+  bool tesla_wheel_configured;
 
   bool toyota_secoc;
   bool toyota_alt_brake;

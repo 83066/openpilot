@@ -1,4 +1,5 @@
 import json
+from openpilot.system.hardware import road_speed_control as road_speed
 import subprocess
 import time
 from dataclasses import replace
@@ -112,6 +113,8 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._zh_available = gui_app.has_fallback_font("zh-CHS")
     self._prev_alert: Alert | None = None
     self._pending_alert: tuple[Alert | None, bool] | None = None
+    self._speed_check_ns = 0
+    self._speed_status = {}
     self._tlssc_last_read = 0.0
     self._tlssc_cached_alert: Alert | None = None
     self._tlssc_last_chime_seq = 0
@@ -249,12 +252,28 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
       self._p4_park_cached_alert = None
       return None
 
+  def _get_speed_warning(self) -> Alert | None:
+    now = time.monotonic_ns()
+    if now >= self._speed_check_ns:
+      self._speed_status = road_speed.status(now)
+      self._speed_check_ns = now + 200_000_000
+    limit = road_speed.warning_limit(self._speed_status, now)
+    if limit is None:
+      return None
+    title = f"前方限速 {limit} km/h" if self._zh_available else f"Limit ahead: {limit} km/h"
+    subtitle = "距离不足，请减速" if self._zh_available else "Short distance, slow down"
+    if self._speed_status.get("state") == "stable":
+      title = f"地图预告 {limit} km/h" if self._zh_available else f"Map preview: {limit} km/h"
+      subtitle = "距离较短，请核实限速" if self._zh_available else "Check limit ahead"
+    return Alert(text1=title, text2=subtitle, alert_type="roadSpeed/normal",
+                 size=log.SelfdriveState.AlertSize.mid, status=AlertStatus.normal)
+
   def will_render(self) -> tuple[Alert | None, bool]:
     alert = get_alert(ui_state.sm)
     if self._zh_available:
       alert = _localize_alert(alert)
     if alert is None:
-      alert = self._get_tlssc_alert() or self._get_p4_parking_alert()
+      alert = self._get_tlssc_alert() or self._get_p4_parking_alert() or self._get_speed_warning()
       if alert is not None and not self._zh_available:
         # These local overlays have no source-language version in selfdriveState.
         title = alert.text1.replace("红灯减速", "Red light").replace("红灯等待", "Stopped at red").replace("绿灯起步", "Green light")

@@ -50,15 +50,21 @@ class OsmMapData(BaseMapData):
     return str(self.mem_params.get("RoadName") or "")
 
   def get_next_speed_limit_and_distance(self) -> tuple[float, float]:
-    next_speed_limit_section_str = self.mem_params.get("NextMapSpeedLimit")
-    next_speed_limit_section = next_speed_limit_section_str if next_speed_limit_section_str else {}
-    next_speed_limit = next_speed_limit_section.get('speedlimit', 0.0)
-    next_speed_limit_latitude = next_speed_limit_section.get('latitude')
-    next_speed_limit_longitude = next_speed_limit_section.get('longitude')
-    next_speed_limit_distance = 0.0
-
-    if next_speed_limit_latitude and next_speed_limit_longitude:
-      next_speed_limit_coordinates = Coordinate(next_speed_limit_latitude, next_speed_limit_longitude)
-      next_speed_limit_distance = (self.last_position or Coordinate(0, 0)).distance_to(next_speed_limit_coordinates)
-
-    return next_speed_limit, next_speed_limit_distance
+    self.preview_bearing = None
+    section = self.mem_params.get("NextMapSpeedLimit")
+    if not isinstance(section, dict) or not self.localizer_valid or self.last_position is None:
+      return 0., 0.
+    lat, lon, limit = (section.get(key) for key in ("latitude", "longitude", "speedlimit"))
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in (lat, lon, limit)):
+      return 0., 0.
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180 and 0 < limit < 80):
+      return 0., 0.
+    distance = self.last_position.distance_to(Coordinate(lat, lon))
+    if not 0. < distance < 10000.:
+      return 0., 0.
+    lat1, lat2 = math.radians(self.last_position.latitude), math.radians(lat)
+    delta = math.radians(lon - self.last_position.longitude)
+    east = math.sin(delta) * math.cos(lat2)
+    north = math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(delta)
+    self.preview_bearing = math.degrees(math.atan2(east, north)) % 360.
+    return limit, distance

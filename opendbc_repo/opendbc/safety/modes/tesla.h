@@ -18,29 +18,23 @@
 #define TESLA_VEHICLE_BUS_ADDR_CHECK \
   {.msg = {{0x3DF, 1, 8, 2U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},    /* UI_status2 */ \
 
-// Scheme A atomic bus ownership: default STOCK_OWNED (passthrough).
-// If OP stops transmitting 0x488/0x2b9 for > 60ms (3x 50Hz steering frames), panda automatically returns to stock passthrough.
-static const uint32_t TESLA_OP_OWN_TIMEOUT_US = 60000U;
-// Low-speed standstill readiness: if OP stops sending zero-actuation 0x2b9 (25Hz) for > 100ms, return 0x2b9 to stock passthrough.
-static const uint32_t TESLA_OP_LONG_STANDBY_TIMEOUT_US = 100000U;
 static const int TESLA_MAX_STEER_ANGLE = 3600;  // 360 deg (1/10 deg units), EPAS faults above this
 
 static bool tesla_stock_in_control(void) {
   return safety.tesla_autopark || safety.tesla_stock_lkas || safety.tesla_stock_ap_active;
 }
 
+// Stock passthrough resumes after three missed 50 Hz steering periods.
 static bool tesla_is_op_owned(void) {
-  if (tesla_stock_in_control() || !safety.tesla_op_owned) {
-    return false;
-  }
-  return safety_get_ts_elapsed(safety_ts, safety.tesla_last_op_tx_ts) <= TESLA_OP_OWN_TIMEOUT_US;
+  const uint32_t TESLA_OP_OWN_TIMEOUT_US = 60000U;
+  return !tesla_stock_in_control() && safety.tesla_op_owned &&
+         (safety_get_ts_elapsed(safety_ts, safety.tesla_last_op_tx_ts) <= TESLA_OP_OWN_TIMEOUT_US);
 }
 
 static bool tesla_is_op_long_standby(void) {
-  if (tesla_stock_in_control() || safety.tesla_stock_aeb || !safety.tesla_stock_acc_off || !safety.tesla_op_long_standby) {
-    return false;
-  }
-  return safety_get_ts_elapsed(safety_ts, safety.tesla_last_op_long_standby_ts) <= TESLA_OP_LONG_STANDBY_TIMEOUT_US;
+  const uint32_t TESLA_OP_LONG_STANDBY_TIMEOUT_US = 100000U;
+  return !tesla_stock_in_control() && !safety.tesla_stock_aeb && safety.tesla_stock_acc_off && safety.tesla_op_long_standby &&
+         (safety_get_ts_elapsed(safety_ts, safety.tesla_last_op_long_standby_ts) <= TESLA_OP_LONG_STANDBY_TIMEOUT_US);
 }
 
 static void tesla_release_to_stock(void) {
@@ -137,6 +131,21 @@ static void tesla_latch_rising_edge(bool now, bool *prev, bool *latched, bool en
   *prev = now;
 }
 
+// A missing switch pack disables sync via the TX age guard, not the longitudinal watchdog.
+static void tesla_observe_wheel(const CANPacket_t *msg) {
+  if (msg_matches(msg, 0x3C2U, 1U, 8U) && safety_setup.tesla_has_vehicle_bus &&
+      safety_setup.tesla_longitudinal && GET_FLAG(safety_setup.current_safety_param_sp, 1024U) && ((msg->data[0] & 3U) == 1U)) {
+    // Only a neutral switch pack, including left wheel and window buttons.
+    safety.tesla_wheel_ready = ((msg->data[0] & 0x78U) == 0U) && (msg->data[1] == 0U) &&
+                               ((msg->data[2] & 63U) == 0U) && ((msg->data[3] & 63U) == 0U) &&
+                               ((msg->data[4] & 15U) == 0U);
+    for (int i = 0; i < 8; i++) {
+      safety.tesla_wheel_data[i] = msg->data[i];
+    }
+    safety.tesla_wheel_rx_ts = safety_ts;
+  }
+}
+
 static void tesla_rx_hook(const CANPacket_t *msg) {
   // Steering angle: (0.1 * val) - 819.2 in deg.
   if (msg_matches(msg, 0x370U, 0U)) {
@@ -214,6 +223,14 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
                           (cruise_state == 7U);    // PRE_CANCEL
     cruise_engaged = cruise_engaged && !tesla_stock_in_control();
 
+    safety.tesla_wheel_cruise = cruise_engaged && (cruise_state == 2U) && GET_BIT(msg, 24U);
+    safety.tesla_wheel_di_ts = safety_ts;
+    // DI_digitalSpeed is a 9-bit half-unit field starting at bit 15.
+    safety.tesla_wheel_speed = msg->data[2];
+    if (!safety.tesla_wheel_cruise || (safety.tesla_wheel_expected == safety.tesla_wheel_speed)) {
+      safety.tesla_wheel_expected = 0U;
+    }
+    safety.tesla_wheel_cruise = safety.tesla_wheel_cruise && !GET_BIT(msg, 15U);
     pcm_cruise_check(cruise_engaged);
   }
 
@@ -284,6 +301,34 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     violation = true;
   }
 
+  if (msg->addr == 0x3C2U) {
+    const uint8_t tick = msg->data[3] & 63U;
+    if (!safety_setup.tesla_longitudinal || !safety_setup.tesla_has_vehicle_bus || !safety.controls_allowed ||
+        !safety.cruise_engaged_prev || !safety.vehicle_moving || safety.brake_pressed || safety.gas_pressed ||
+        safety.tesla_stock_aeb || !tesla_is_op_owned() || !safety.tesla_wheel_cruise || !safety.tesla_wheel_long ||
+        (safety.tesla_wheel_expected != 0U) || (safety.tesla_wheel_speed < 30U) ||
+        ((tick == 1U) && (safety.tesla_wheel_speed >= 130U)) || ((tick == 63U) && (safety.tesla_wheel_speed <= 30U)) ||
+        !safety.tesla_wheel_ready || ((tick != 1U) && (tick != 63U)) ||
+        (safety_get_ts_elapsed(safety_ts, safety.tesla_wheel_rx_ts) > 250000U) ||
+        (safety_get_ts_elapsed(safety_ts, safety.tesla_wheel_di_ts) > 250000U) ||
+        (safety_get_ts_elapsed(safety_ts, safety.tesla_wheel_long_ts) > 50000U) ||
+        (safety.tesla_wheel_sent && (safety_get_ts_elapsed(safety_ts, safety.tesla_wheel_tx_ts) < 500000U))) {
+      violation = true;
+    }
+    for (int i = 0; i < 8; i++) {
+      const uint8_t mask = (i == 3) ? 0xC0U : 0xFFU;
+      if ((msg->data[i] & mask) != safety.tesla_wheel_data[i]) {
+        violation = true;
+      }
+    }
+    if (!violation) {
+      safety.tesla_wheel_ready = false;
+      safety.tesla_wheel_expected = (tick == 1U) ? (safety.tesla_wheel_speed + 1U) : (safety.tesla_wheel_speed - 1U);
+      safety.tesla_wheel_sent = true;
+      safety.tesla_wheel_tx_ts = safety_ts;
+    }
+  }
+
   // Steering control: (0.1 * val) - 1638.35 in deg.
   if (msg->addr == 0x488U) {
     // We use 1/10 deg as a unit here
@@ -341,6 +386,7 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     uint8_t acc_state = msg->data[1] >> 4;
     const uint32_t inactive_accel = (uint32_t)TESLA_LONG_LIMITS.inactive_accel;
 
+    safety.tesla_wheel_long = false;
     if (safety_setup.tesla_longitudinal) {
       // Prevent both acceleration from being negative, as this could cause the car to reverse after coming to standstill
       if ((raw_accel_max < inactive_accel) && (raw_accel_min < inactive_accel)) {
@@ -366,9 +412,13 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
         safety.tesla_op_long_standby = true;
         safety.tesla_last_op_long_standby_ts = safety_ts;
       } else if (!violation && (acc_state != 13U) && safety.controls_allowed) {
+        safety.tesla_wheel_long = acc_state == 4U;
+        safety.tesla_wheel_long_ts = safety_ts;
         safety.tesla_op_owned = true;
         safety.tesla_op_long_standby = false;
         safety.tesla_last_op_tx_ts = safety_ts;
+      } else {
+        // A cancel or rejected command cannot acquire ownership.
       }
     } else {
       // Can only send cancel longitudinal messages when not controlling longitudinal
@@ -408,6 +458,8 @@ static bool tesla_fwd_hook(int bus_num, int addr) {
       }
     } else if (safety_setup.tesla_longitudinal && (addr == 0x2b9) && tesla_is_op_long_standby()) {
       block_msg = true;
+    } else {
+      // Stock ownership: forward normally.
     }
   }
 
@@ -419,6 +471,13 @@ static safety_config tesla_init(uint16_t param) {
     {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},   // DAS_steeringControl
     {0x2b9, 0, 8, .check_relay = false},                                   // DAS_control (for cancel)
     {0x27D, 0, 3, .check_relay = true, .disable_static_blocking = true},   // APS_eacMonitor
+  };
+
+  static const CanMsg TESLA_M3_Y_WHEEL_TX_MSGS[] = {
+    {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},  // DAS_steeringControl
+    {0x2b9, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_control
+    {0x27D, 0, 3, .check_relay = true, .disable_static_blocking = true},  // APS_eacMonitor
+    {0x3C2, 1, 8, .check_relay = false, .disable_static_blocking = true},
   };
 
   static const CanMsg TESLA_M3_Y_LONG_TX_MSGS[] = {
@@ -467,7 +526,11 @@ static safety_config tesla_init(uint16_t param) {
   };
 
   safety_config ret;
-  if (safety_setup.tesla_longitudinal) {
+  safety_setup.tesla_wheel_configured = safety_setup.tesla_longitudinal && safety_setup.tesla_has_vehicle_bus &&
+                                         GET_FLAG(safety_setup.current_safety_param_sp, 1024U);
+  if (safety_setup.tesla_wheel_configured) {
+    SET_TX_MSGS(TESLA_M3_Y_WHEEL_TX_MSGS, ret);
+  } else if (safety_setup.tesla_longitudinal) {
     SET_TX_MSGS(TESLA_M3_Y_LONG_TX_MSGS, ret);
   } else {
     SET_TX_MSGS(TESLA_M3_Y_TX_MSGS, ret);
@@ -484,6 +547,7 @@ static safety_config tesla_init(uint16_t param) {
 static const safety_hooks tesla_hooks = {
   .init = tesla_init,
   .rx = tesla_rx_hook,
+  .observe_optional = tesla_observe_wheel,
   .tx = tesla_tx_hook,
   .fwd = tesla_fwd_hook,
   .get_counter = tesla_get_counter,

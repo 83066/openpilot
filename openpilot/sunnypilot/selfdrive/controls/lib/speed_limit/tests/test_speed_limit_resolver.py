@@ -28,7 +28,7 @@ def create_mock(properties, mocker):
 
 def setup_sm_mock(mocker):
   cruise_speed_limit = random.uniform(0, 120)
-  live_map_data_limit = random.uniform(0, 120)
+  live_map_data_limit = random.uniform(2, 40)
 
   car_state = create_mock({
     'gasPressed': False,
@@ -46,7 +46,7 @@ def setup_sm_mock(mocker):
     'speedLimitAheadDistance': 0.,
   }, mocker)
   gps_data = create_mock({
-    'unixTimestampMillis': time.monotonic() * 1e3,
+    'unixTimestampMillis': time.time_ns() // 1_000_000, 'horizontalAccuracy': 5., 'hasFix': True,
   }, mocker)
   sm_mock = mocker.MagicMock()
   sm_mock.__getitem__.side_effect = lambda key: {
@@ -55,6 +55,8 @@ def setup_sm_mock(mocker):
     'carStateSP': car_state_sp,
     'gpsLocation': gps_data,
   }[key]
+  sm_mock.valid = dict.fromkeys(("gpsLocation", "liveMapDataSP"), True)
+  sm_mock.logMonoTime = dict.fromkeys(sm_mock.valid, time.monotonic_ns())
   return sm_mock
 
 
@@ -128,8 +130,8 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
   def test_old_map_data_ignored(self, resolver_class, policy, mocker):
     resolver = resolver_class()
     resolver.policy = policy
-    sm_mock = mocker.MagicMock()
-    sm_mock['gpsLocation'].unixTimestampMillis = (time.monotonic() - 2 * LIMIT_MAX_MAP_DATA_AGE) * 1e3
+    sm_mock = setup_sm_mock(mocker)
+    sm_mock['gpsLocation'].unixTimestampMillis = (time.time_ns() / 1e9 - 2 * LIMIT_MAX_MAP_DATA_AGE) * 1e3
     resolver._get_from_map_data(sm_mock)
     assert resolver.limit_solutions[SpeedLimitSource.map] == 0.
     assert resolver.distance_solutions[SpeedLimitSource.map] == 0.

@@ -1,3 +1,4 @@
+#include "board/tesla_capabilities.h"
 #ifndef BOARD_MAIN_COMMS_H
 #define BOARD_MAIN_COMMS_H
 
@@ -58,6 +59,11 @@ static int get_health_pkt(void *dat) {
   health->temperature_pkt = (uint8_t)temperature_encoded;
 
   health->controls_allowed_sp_pkt = (uint8_t)(((safety.controls_allowed || safety.controls_allowed_lateral) ? 1U : 0U) | (safety.controls_allowed ? 2U : 0U));
+
+  // Report the selected whitelist, not merely the flags requested by the host.
+  if (safety_setup.current_safety_mode == SAFETY_TESLA) {
+    health->controls_allowed_sp_pkt |= tesla_capabilities(safety_setup.tesla_longitudinal, safety_setup.tesla_wheel_configured);
+  }
 
   return sizeof(*health);
 }

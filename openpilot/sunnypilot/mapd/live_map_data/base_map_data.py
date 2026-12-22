@@ -23,6 +23,7 @@ class BaseMapData(ABC):
     self.pm = messaging.PubMaster(['liveMapDataSP'])
 
     self.localizer_valid = False
+    self.preview_bearing = None
     self.last_bearing = None
     self.last_position = coordinate_from_param("LastGPSPositionLLK", self.params)
 
@@ -47,7 +48,8 @@ class BaseMapData(ABC):
     next_speed_limit, next_speed_limit_distance = self.get_next_speed_limit_and_distance()
 
     mapd_sp_send = messaging.new_message('liveMapDataSP')
-    mapd_sp_send.valid = self.sm['liveLocationKalman'].gpsOK
+    mapd_sp_send.valid = (self.localizer_valid and self.sm['liveLocationKalman'].gpsOK and
+                          self.sm.valid['liveLocationKalman'] and self.sm.alive['liveLocationKalman'])
     live_map_data = mapd_sp_send.liveMapDataSP
 
     live_map_data.speedLimitValid = bool(MAX_SPEED_LIMIT > speed_limit > 0)
@@ -55,6 +57,9 @@ class BaseMapData(ABC):
     live_map_data.speedLimitAheadValid = bool(MAX_SPEED_LIMIT > next_speed_limit > 0)
     live_map_data.speedLimitAhead = next_speed_limit
     live_map_data.speedLimitAheadDistance = next_speed_limit_distance
+    if self.preview_bearing is not None:
+      live_map_data.previewBearingValid = True
+      live_map_data.previewBearingDeg = self.preview_bearing
     live_map_data.roadName = self.get_current_road_name()
 
     self.pm.send('liveMapDataSP', mapd_sp_send)

@@ -1,3 +1,5 @@
+import time
+
 import numpy as np
 
 from opendbc.car.honda.interface import CarInterface
@@ -9,6 +11,16 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
 from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
+
+
+class SimulationMessages(dict):
+  """One complete simulation frame, with no external P4 or map feed."""
+  def __init__(self, messages):
+    super().__init__(messages)
+    self.logMonoTime = dict.fromkeys(self, time.monotonic_ns())
+
+  def all_checks(self, service_list=None):
+    return all(key in self for key in service_list or self)
 
 
 class Maneuver:
@@ -68,7 +80,7 @@ class Maneuver:
     # Model requests more acceleration so the lead policy must handle slowdowns.
     model = log.ModelDataV2()
     model.action.desiredAcceleration = float(self.a_ego[i] + 0.5)
-    return {
+    return SimulationMessages({
       'radarState': radar,
       'modelV2': model,
       'carState': car.CarState(vEgo=v_ego, standstill=v_ego < 0.01, vCruise=float(self.v_cruise[i] * CV.MS_TO_KPH)),
@@ -79,7 +91,7 @@ class Maneuver:
       'carStateSP': custom.CarStateSP(),
       'liveMapDataSP': custom.LiveMapDataSP(),
       'gpsLocation': log.GpsLocationData(),
-    }
+    })
 
   def _step(self, i):
     self.planner.update(self._make_messages(i))

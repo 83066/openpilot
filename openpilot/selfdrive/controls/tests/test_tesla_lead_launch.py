@@ -643,6 +643,28 @@ class TestRadarFrames(unittest.TestCase):
     self.packet(23, 2, 4, 12.1, 140, near)
     self.assertTrue(self.r.center_aeb_accel(3., True, False, now=12.11)[0])
 
+  def test_expired_peer_keeps_frame_watermark_until_new_boot(self):
+    self.packet(10, 200, 900, 10., 5000, [45]*6)
+    self.r.poll_front_blocked(now=17.)
+    for old in (899, 900):
+      self.assertFalse(self.packet(10, 201, old, 17.1, 5000, [500]*6))
+      self.assertFalse(self.r.launch_permitted(17.1))
+    self.assertTrue(self.packet(10, 202, 910, 17.2, 12100, [500]*6))
+    self.assertTrue(self.r.launch_permitted(17.2))
+    self.assertTrue(self.packet(11, 1, 1, 18., 40, [45]*6))
+    self.assertFalse(self.r.launch_permitted(18.))
+
+  def test_optional_telemetry_cannot_drop_obstacle(self):
+    import json
+    sample = {"ok": True, "front": [45]*6, "front_frames": 1, "front_min_cm": 45, "front_age_ms": 10,
+              "rear_min_cm": None, "heat_kw": "--", "preheat_on": "false", "pack_temp_c": {}, "eff_hz": []}
+    self.assertTrue(self.r.ingest_payload(json.dumps(sample).encode(), 10.))
+    self.assertFalse(self.r.launch_permitted(10.))
+    self.assertTrue(self.r.front_blocked)
+    self.assertFalse(self.r.preheat_on)
+    self.assertIsNone(self.r.pack_temp_c)
+    self.assertEqual(self.r.heat_kw, 0.)
+
   def test_only_consistent_samples_count(self):
     near = [500, 45, 130, 500, 500, 500]
     for t, seq, source, probes in ((10.45, 2, 1450, near), (10., 2, 1100, near),
@@ -698,9 +720,58 @@ class TestRadarFrames(unittest.TestCase):
       (b'P4_HELLO 192.168.43.77', "192.168.43.11"), BlockingIOError()]):
       self.r.poll_front_blocked(now=10.)
     self.assertEqual(self.r.p4_ip, "192.168.43.10")
+    self.assertFalse(self.r.integration_enabled)
+    self.assertTrue(self.r.launch_permitted(10.))
 
 
 class TestOptionalP4AndLimits(unittest.TestCase):
+  def test_status_only_does_not_arm_or_refresh_radar(self):
+    radar = P4RadarUdpClient(enabled=False)
+    ip = "192.168.43.10"
+    status = b'{"ok":true,"p4_ip":"192.168.43.42"}'
+    self.assertFalse(radar.ingest_payload(b'{"ok":true}', 10., ip))
+    self.assertTrue(radar.ingest_payload(status, 11., ip))
+    self.assertTrue(radar.launch_permitted(11.))
+    self.assertTrue(radar.ingest_payload(b'{"ok":true,"front_frames":1,"front":[500,500,500,500,500,500],'
+                                         b'"front_min_cm":500,"front_age_ms":5}', 12., ip))
+    self.assertTrue(radar.integration_enabled)
+    self.assertTrue(radar.launch_permitted(12.))
+    self.assertTrue(radar.ingest_payload(status, 13., ip))
+    self.assertFalse(radar.launch_permitted(13.))
+    self.assertFalse(radar.ingest_payload(status, 13.1, "192.168.43.11"))
+    self.assertEqual(radar.p4_ip, ip)
+
+  def test_missing_socket_and_interface_recovery(self):
+    radar = P4RadarUdpClient()
+    with patch.object(da, "get_p4_enabled", return_value=True), patch.object(da.socket, "socket") as create:
+      sock = create.return_value
+      sock.bind.side_effect = OSError()
+      for t in (10., 11., 14.9):
+        self.assertFalse(radar.poll_front_blocked(t))
+        self.assertTrue(radar.launch_permitted(t))
+      create.assert_called_once()
+      sock.close.assert_called_once()
+      sock.bind.side_effect = None
+      with patch.object(da.p4_link, "receive", side_effect=[OSError(), BlockingIOError()]):
+        self.assertFalse(radar.poll_front_blocked(15.))
+        self.assertIsNone(radar._sock)
+        self.assertFalse(radar.poll_front_blocked(16.))
+        self.assertIs(radar._sock, sock)
+        self.assertTrue(radar.launch_permitted(16.))
+        sock.sendto.assert_not_called()
+
+  def test_no_peer_fast_path(self):
+    radar = P4RadarUdpClient(enabled=False)
+    with patch.object(da, "get_p4_enabled", return_value=True), patch.object(radar, "_reset_measurements") as reset:
+      for i in range(1200):
+        now = 10. + i * .05
+        self.assertFalse(radar.poll_front_blocked(now))
+        self.assertFalse(radar.integration_enabled)
+        self.assertTrue(radar.launch_permitted(now))
+        self.assertEqual(radar.corner_guard_accel(1., True, False, now), (False, 0.))
+        self.assertEqual(radar.center_aeb_accel(1., True, False, now), (False, 0.))
+      reset.assert_not_called()
+
   def test_absent_disabled_lost_and_recovered(self):
     from json import dumps
     r = P4RadarUdpClient(enabled=False)
@@ -776,6 +847,22 @@ class TestLeadTrendAndThreeTierReplay(unittest.TestCase):
     active, accel = c.update(0.0, True, True, False, True, d, 1.5, 1.5, 0.8, False, 0.1, dt=0.05, track_id=7, radar_ns=ns)
     self.assertTrue(active)
     self.assertAlmostEqual(accel, cfg_mod.LEAD_LAUNCH_PROFILES[1]["a_start"], places=3)
+
+  def test_prior_motion_credit_requires_continuity_and_current_permission(self):
+    def run(*, age=50, track=7, gap=5.3, speed=1.5, stopped=False, mpc=.12, blocked=False, level=2):
+      controller = self._make(level)
+      for i in range(6):
+        ns = 1_000_000_000 + 50_000_000 * i
+        controller.observe_lead_trend(v_ego=0., lead_present=True, d_rel=5. + i * .075, v_lead=1.5, v_rel=1.5,
+                                      red_light_blocking=False, track_id=7, radar_ns=ns)
+      prior = (ns - age * 1_000_000, track, gap, speed, speed)
+      return controller.update(0., True, True, False, True, 5.375, 1.5, 1.5, mpc, stopped, 0., dt=.05,
+                               track_id=7, radar_ns=ns, prior_motion=prior, p4_blocked=blocked)[0]
+
+    self.assertTrue(run())
+    for case in ({"age": 0}, {"age": 160}, {"track": 8}, {"gap": 4.}, {"speed": .2},
+                 {"stopped": True}, {"mpc": -.1}, {"blocked": True}, {"level": 0}, {"level": 1}):
+      self.assertFalse(run(**case), case)
 
   def test_three_tier_queue_departure_replay_ordering(self):
     # Closed-loop replay of all 3 tiers (0=保守, 1=标准, 2=迅捷) after 0.25s lead trend pre-observation

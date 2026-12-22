@@ -170,6 +170,10 @@ class Car:
 
     # Write CarParamsSP for controls
     # convert to pycapnp representation for caching and logging
+    self.road_speed = None
+    if self.CP.brand == "tesla" and self.CP.openpilotLongitudinalControl and controller_available:
+      from openpilot.selfdrive.car.tesla_road_speed import RoadSpeed
+      self.road_speed = RoadSpeed(self.CP_SP, self.params)
     self.CP_SP_capnp = convert_to_capnp(self.CP_SP)
     cp_sp_bytes = self.CP_SP_capnp.to_bytes()
     self.params.put("CarParamsSP", cp_sp_bytes, block=True)
@@ -220,6 +224,10 @@ class Car:
     CS.vCruise = float(self.v_cruise_helper.v_cruise_kph)
     CS.vCruiseCluster = float(self.v_cruise_helper.v_cruise_cluster_kph)
 
+    if self.road_speed is not None:
+      CS_SP.roadSpeedCapKph = self.road_speed.update(can_list, CS, self.sm, self.CI.CC._lat_only_mode)
+      CS_SP.roadSpeedAheadDistance = self.road_speed.ahead_distance()
+      CS_SP.roadSpeedSyncActive = self.road_speed.automatic_setting
     return CS, CS_SP, RD
 
   def state_publish(self, CS: car.CarState, CS_SP: custom.CarStateSP, RD: structs.RadarDataT | None):
@@ -279,6 +287,8 @@ class Car:
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       self.last_actuators_output, can_sends = self.CI.apply(CC, self.card_ext.controls_update(CS, CC, convert_carControlSP(CC_SP)), now_nanos)
+      if self.road_speed is not None and not self.CI.CC._lat_only_mode:
+        self.road_speed.append_tick(can_sends, CS, CC)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
@@ -305,6 +315,8 @@ class Car:
       # sunnypilot
       self.v_cruise_helper.read_custom_set_speed_params()
       self.card_ext.update_params()
+      if self.road_speed is not None:
+        self.road_speed.refresh()
 
       time.sleep(0.1)
 

@@ -12,8 +12,9 @@ from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
+from openpilot.common.road_limits import MapLimitReader
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_ADAPT_ACC
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_ADAPT_ACC
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.limits import COMMIT_FRAC, OP_LONG_COAST_A, get_planning_limits
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.source_auto import AutoSource, CarLimitHold, car_shows_limit, is_auto
@@ -38,6 +39,7 @@ class SpeedLimitResolver:
   def __init__(self, CP=None, CP_SP=None):
     self.params = Params()
     self.frame = -1
+    self.v_ego = 0.
     # swap to the upcoming lower limit once we are inside the braking distance the
     # platform can actually deliver (openpilot long coasts to it); the fixed LIMIT_ADAPT_ACC remains the no-CP fallback
     if CP is None:
@@ -49,6 +51,7 @@ class SpeedLimitResolver:
     self._car_reports = car_shows_limit(CP, CP_SP)
     self._car_hold = CarLimitHold()
     self._auto = AutoSource()
+    self._map_reader = MapLimitReader()
 
     self._gps_location_service = get_gps_location_service(self.params)
     self.limit_solutions = {}  # Store for speed limit solutions from different sources
@@ -133,36 +136,14 @@ class SpeedLimitResolver:
     self._process_map_data(sm)
 
   def _process_map_data(self, sm: messaging.SubMaster) -> None:
-    gps_data = sm[self._gps_location_service]
-    map_data = sm['liveMapDataSP']
-
-    gps_fix_age = time.monotonic() - gps_data.unixTimestampMillis * 1e-3
-    if gps_fix_age > LIMIT_MAX_MAP_DATA_AGE:
-      return
-
-    speed_limit = map_data.speedLimit if map_data.speedLimitValid else 0.
-    next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
-
-    self._calculate_map_data_limits(sm, speed_limit, next_speed_limit)
-
-  def _calculate_map_data_limits(self, sm: messaging.SubMaster, speed_limit: float, next_speed_limit: float) -> None:
-    gps_data = sm[self._gps_location_service]
-    map_data = sm['liveMapDataSP']
-
-    distance_since_fix = self.v_ego * (time.monotonic() - gps_data.unixTimestampMillis * 1e-3)
-    distance_to_speed_limit_ahead = max(0., map_data.speedLimitAheadDistance - distance_since_fix)
-
-    self.limit_solutions[SpeedLimitSource.map] = speed_limit
-    self.distance_solutions[SpeedLimitSource.map] = 0.
-
-    # FIXME-SP: this is not working as expected
-    if 0. < next_speed_limit < self.v_ego:
-      adapt_time = (next_speed_limit - self.v_ego) / self._adapt_acc
-      adapt_distance = self.v_ego * adapt_time + 0.5 * self._adapt_acc * adapt_time ** 2
-
-      if distance_to_speed_limit_ahead <= adapt_distance:
-        self.limit_solutions[SpeedLimitSource.map] = next_speed_limit
-        self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
+    snapshot = self._map_reader.read(sm, self._gps_location_service, self.v_ego, time.monotonic_ns())
+    self.limit_solutions[SpeedLimitSource.map] = snapshot.current
+    if snapshot.confirmed and 0. < snapshot.ahead < min(self.v_ego, snapshot.current):
+      # Keep the vehicle's existing braking budget, using the shared distance and fix validity.
+      adapt_distance = (self.v_ego**2 - snapshot.ahead**2) / (-2. * self._adapt_acc)
+      if snapshot.distance <= adapt_distance:
+        self.limit_solutions[SpeedLimitSource.map] = snapshot.ahead
+        self.distance_solutions[SpeedLimitSource.map] = snapshot.distance
 
   def _get_source_solution_according_to_policy(self) -> custom.LongitudinalPlanSP.SpeedLimit.Source:
     # Auto (source_auto.py) takes every policy but car-only and map-only, so below runs only for those two
@@ -200,7 +181,10 @@ class SpeedLimitResolver:
     self.v_ego = v_ego
     self.update_params()
 
+    previous_source = self.source
     self.speed_limit, self.distance, self.source = self._resolve_limit_sources(sm)
+    if previous_source == SpeedLimitSource.map and self.source == SpeedLimitSource.none:
+      self.speed_limit_last = self.speed_limit_final_last = 0.
     self.speed_limit_offset = self._get_speed_limit_offset()
 
     self.update_speed_limit_states()

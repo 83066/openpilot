@@ -10,7 +10,7 @@ import time
 
 from opendbc.sunnypilot.car.tesla import map_speed_limit
 from openpilot.selfdrive.controls.lib import p4_link
-from openpilot.system.hardware import p4_diag, p4_nav
+from openpilot.system.hardware import p4_diag, p4_nav, road_speed_control
 from openpilot.system.hardware.p4_ch import Decoder
 from openpilot.system.hardware.p4_shadow import Shadow
 from openpilot.system.hardware.p4_signal_review import SignalReview
@@ -92,6 +92,7 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None,
   traffic = TrafficLog()
   if read_can is not None:
     read_can = traffic.tap(read_can)
+  speed_at = start
   turn_at = start
   sample_at = no_radar_at = start
   with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as diag:
@@ -134,6 +135,9 @@ def record(route, lookup=peer, root=ROOT, duration=None, sm=None, read_can=None,
             pedal.receive(read_can)
           sm.update(0)
           shadow.update(sm)
+          if root == ROOT and now >= speed_at:
+            speed_at = now + .2
+            road_speed_control.publish_p4(shadow, time.clock_gettime_ns(time.CLOCK_BOOTTIME))
           driver.ingest(sm)
           if read_can is not None:
             cs_ok = sm.valid["carState"] and 0 <= time.monotonic_ns()-sm.logMonoTime["carState"] <= 150_000_000

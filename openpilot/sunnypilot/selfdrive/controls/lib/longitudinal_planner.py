@@ -66,6 +66,8 @@ class LongitudinalPlannerSP:
 
     self.output_v_target = 0.
     self.output_a_target = 0.
+    self.road_effective_target = None
+    self.road_speed_ceiling_kph = 0.
     self.seed_fault_logged = False
     self.a_cruise = 0.
     self.a_cruise_prev = 0.
@@ -186,7 +188,8 @@ class LongitudinalPlannerSP:
 
     longitudinalPlanSP = plan_sp_send.longitudinalPlanSP
     longitudinalPlanSP.longitudinalPlanSource = self.source
-    longitudinalPlanSP.vTarget = float(self.output_v_target)
+    longitudinalPlanSP.vTarget = float(self.output_v_target if self.road_effective_target is None else self.road_effective_target)
+    longitudinalPlanSP.roadSpeedCeilingKph = self.road_speed_ceiling_kph
     longitudinalPlanSP.aTarget = float(self.output_a_target)
     longitudinalPlanSP.events = self.events_sp.to_msg()
 

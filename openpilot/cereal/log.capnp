@@ -574,6 +574,9 @@ struct PandaState @0xa7649e2575e4591e {
 
   nmiReset @40 :Bool;
   hardfaultReset @41 :Bool;
+  teslaWheelConfigured @42 :Bool;
+  teslaCapabilitiesKnown @43 :Bool;
+  teslaLongConfigured @44 :Bool;
 
   enum FaultStatus {
     none @0;

@@ -1,4 +1,5 @@
 #include "selfdrive/pandad/pandad.h"
+#include "panda/board/tesla_capabilities.h"
 
 #include <array>
 #include <bitset>
@@ -135,6 +136,10 @@ void fill_panda_state(cereal::PandaState::Builder &ps, cereal::PandaState::Panda
   ps.setSoundOutputLevel(health.sound_output_level_pkt);
   ps.setControlsAllowedLateral(health.controls_allowed_sp_pkt & 1);
   ps.setControlsAllowedLongitudinal((health.controls_allowed_sp_pkt >> 1) & 1);
+  const auto caps = health.controls_allowed_sp_pkt & TESLA_CAPS_MASK;
+  ps.setTeslaCapabilitiesKnown(caps == TESLA_CAPS_V1 || caps == TESLA_CAPS_V1_LONG || caps == TESLA_CAPS_V1_WHEEL);
+  ps.setTeslaLongConfigured(caps == TESLA_CAPS_V1_LONG || caps == TESLA_CAPS_V1_WHEEL);
+  ps.setTeslaWheelConfigured(caps == TESLA_CAPS_V1_WHEEL);
 }
 
 void fill_panda_can_state(cereal::PandaState::PandaCanState::Builder &cs, const can_health_t &can_health) {

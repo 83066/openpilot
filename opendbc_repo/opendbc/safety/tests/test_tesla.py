@@ -491,6 +491,44 @@ class TestTeslaLongitudinalSafety(TestTeslaSafetyBase):
   # Scheme A defaults to STOCK_OWNED passthrough until OP transmits active control frames
   FWD_BLACKLISTED_ADDRS: dict[int, list[int]] = {}
 
+  def test_speed_wheel_gates(self):
+    def wheel(tick=0, byte=0, bus=1):
+      return libsafety_py.make_CANPacket(0x3C2, bus, bytes([1, byte, 0, tick, 0, 0, 0, 0]))
+
+    def engage(speed=50):
+      self.assertTrue(self._rx(self._vehicle_moving_msg(10)))
+      self.assertTrue(self._rx(self.packer.make_can_msg_safety("DI_state", 0, {"DI_cruiseState": 2, "DI_speedUnits": 1, "DI_digitalSpeed": speed})))
+      self.assertTrue(self._tx(self._long_control_msg(50, acc_state=4)))
+
+    self.assertFalse(self._tx(wheel(1)))
+    self.safety.set_current_safety_param_sp(TeslaSafetyFlagsSP.HAS_VEHICLE_BUS | TeslaSafetyFlagsSP.SPEED_WHEEL)
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)
+    self.safety.init_tests()
+    self.safety.set_current_safety_param_sp(TeslaSafetyFlagsSP.HAS_VEHICLE_BUS | TeslaSafetyFlagsSP.SPEED_WHEEL)
+    engage()
+    self.assertFalse(self._tx(wheel(1)))
+    self.assertTrue(self._rx(wheel()))
+    for msg in (wheel(0), wheel(2), wheel(1, 1), wheel(1, bus=0), wheel(65)):
+      self.assertFalse(self._tx(msg))
+    self.assertTrue(self._tx(wheel(1)))
+    self.assertTrue(self._rx(wheel()))
+    self.assertFalse(self._tx(wheel(63)))
+    self.safety.set_timer(510000)
+    engage()
+    self.assertFalse(self._tx(wheel(63)))
+    self.assertTrue(self._rx(wheel()))
+    self.assertFalse(self._tx(wheel(63)))  # no DI feedback yet
+    engage(51)
+    self.assertTrue(self._rx(wheel(1)))
+    self.assertFalse(self._tx(wheel(63)))
+    self.assertTrue(self._rx(wheel()))
+    self.assertTrue(self._tx(wheel(63)))
+    self.safety.set_timer(1020000)
+    engage()
+    self.assertTrue(self._rx(wheel()))
+    self.assertTrue(self._rx(self._user_brake_msg(True)))
+    self.assertFalse(self._tx(wheel(1)))
+
   def test_no_aeb(self):
     for aeb_event in range(4):
       self.safety.set_controls_allowed(True)

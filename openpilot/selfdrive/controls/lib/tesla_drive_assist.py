@@ -142,8 +142,16 @@ class TeslaSpeedLimitAssist:
       return lim_kph * 1.10
     return lim_kph
 
+  def sync_ceiling_kph(self, lim_ms: float) -> float:
+    if not self._mode:
+      return 130.
+    # A pending, missing or invalid sign must never authorize an upward tick.
+    if not SLA_MIN_VALID_KPH <= lim_ms * CV.MS_TO_KPH <= SLA_MAX_VALID_KPH or self._pending_lim_kph or not self._confirmed_lim_kph:
+      return 0.
+    return self.apply_offset_kph(self._confirmed_lim_kph, self._mode)
+
   def update(self, v_ego: float, v_cruise: float, lim_ms: float, enabled: bool, gas_pressed: bool,
-             dt: float = DT_MDL, v_cruise_driver: float | None = None) -> float:
+             dt: float = DT_MDL, v_cruise_driver: float | None = None, *, automatic_setting=False) -> float:
     self._refresh_config()
     if self._mode == 0 or not enabled or gas_pressed:
       self.reset()
@@ -159,7 +167,7 @@ class TeslaSpeedLimitAssist:
     # Use the raw driver set speed (before curve speed reduction) to detect manual scroll-up
     # so exiting a curve and restoring cruise speed never falsely overrides the road speed limit.
     driver_v_cruise = v_cruise if v_cruise_driver is None else v_cruise_driver
-    if self._prev_v_cruise is not None and driver_v_cruise > self._prev_v_cruise + 0.1:
+    if not automatic_setting and self._prev_v_cruise is not None and driver_v_cruise > self._prev_v_cruise + 0.1:
       self._override_lim_kph = self._confirmed_lim_kph
     self._prev_v_cruise = driver_v_cruise
 
@@ -457,7 +465,7 @@ class SideAvoidanceOffsetController:
     dists = []
     if xs is not None and len(xs) == len(ys) and max_x_m > 0.0:
       limit_x = max_x_m + 3.0
-      for i, (x_val, y_val) in enumerate(zip(xs, ys)):
+      for i, (x_val, y_val) in enumerate(zip(xs, ys, strict=True)):
         if i == 0 or (0.0 <= float(x_val) <= limit_x):
           dists.append(-float(y_val) if escape_left else float(y_val))
         elif float(x_val) > limit_x:
@@ -504,7 +512,7 @@ class SideAvoidanceOffsetController:
     near_dists = []
     ahead_min = None
     ahead_x = 0.0
-    for x_val, y_val in zip(xs, ys):
+    for x_val, y_val in zip(xs, ys, strict=True):
       x = float(x_val)
       d = -float(y_val) if is_left else float(y_val)
       if d <= 0.0:
@@ -582,7 +590,7 @@ class SideAvoidanceOffsetController:
       if not get_p4_enabled():
         return None
       try:
-        with open(P4_PEER_SHM_PATH, "r", encoding="utf-8") as f:
+        with open(P4_PEER_SHM_PATH, encoding="utf-8") as f:
           d = json.load(f)
         if isinstance(d, dict):
           self._p4_cache = d
@@ -780,9 +788,8 @@ P4_HARD_BRAKE_RENEW_S = 0.4       # renew UDP C4_BRAKE 1 every 0.4 s (P4 lease i
 
 class P4RadarUdpClient:
   """Non-blocking UDP 19200 listener for ESP32-P4 0x20E/0x22E 12-probe radar stream.
-  Auto-discovers P4's IP on any Wi-Fi subnet, sends periodic C4_HELLO heartbeats so P4
-  switches from subnet broadcast to low-jitter unicast, and writes /dev/shm/p4_peer.json.
-  Gracefully degrades (returns not-blocked) if P4 is absent or packets are >500 ms stale."""
+  Discovery on the dedicated hotspot is optional. Only a radar payload arms
+  the launch interlock. Once armed, data loss is not evidence of clear space."""
 
   def __init__(self, port: int = P4_RADAR_UDP_PORT, enabled: bool = True):
     self._port = port
@@ -798,7 +805,7 @@ class P4RadarUdpClient:
     self._last_brake_tx_ts = 0.0
     self.front_ts = self.front_rx_ts = self.gap_ms = 0.0
     self._seen_radar = False
-    self._boot = None
+    self._boot = self._boot_frame = None
     self._reset_measurements()
     self.last_rx_ts = 0.0
     self.p4_ip = ""
@@ -837,12 +844,13 @@ class P4RadarUdpClient:
 
   @property
   def integration_enabled(self):
-    return self._runtime_enabled
+    # Discovery alone must not require a P4 to start driving.
+    return self._runtime_enabled and self._seen_radar
 
   def launch_permitted(self, now):
     # A car without a P4 never waits for UDP. Peer expiry alone cannot turn
     # an interrupted measurement stream into evidence of a clear bumper.
-    return not self._runtime_enabled or not self._seen_radar or self.launch_clear(now)
+    return not self.integration_enabled or self.launch_clear(now)
 
   def launch_clear(self, now):
     return self._clear_probes and self._front_fresh(now) and not self.front_blocked
@@ -850,6 +858,7 @@ class P4RadarUdpClient:
   def _ensure_socket(self, now: float) -> None:
     if not self._enabled or self._sock is not None or now < self._next_bind_ts:
       return
+    s = None
     try:
       s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
       s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -863,6 +872,11 @@ class P4RadarUdpClient:
       s.setblocking(False)
       self._sock = s
     except OSError:
+      if s is not None:
+        try:
+          s.close()
+        except OSError:
+          pass
       self._next_bind_ts = now + 5.0
 
   def _publish_peer(self, now: float, force: bool = False) -> None:
@@ -910,14 +924,31 @@ class P4RadarUdpClient:
       d = json.loads(raw.decode("utf-8"))
       if not isinstance(d, dict) or d.get("ok") is not True or (sender_ip and not p4_link.valid_peer(sender_ip)):
         return False
+      # A discovery reply may establish the unicast address, never a radar
+      # measurement. Do not replace an existing peer with a different sender.
+      if not any(key in d for key in ("front", "front_min_cm", "front_block_100cm", "front_frames")):
+        if not sender_ip or "p4_ip" not in d or (self.p4_ip and sender_ip != self.p4_ip):
+          return False
+        self.p4_ip = sender_ip
+        self.last_rx_ts = ts
+        return True
       boot, seq, source = (d.get(k) for k in ("boot", "seq", "front_ms"))
       if any(v is not None and (type(v) is not int or not 0 <= v < 2**32) for v in (boot, seq, source)):
         return False
       reboot = boot is not None and self._boot != boot
       if self._boot is not None and (boot is None or ((boot - self._boot) & 0xffffffff) >= 2**31):
         return False  # delayed packet from a prior boot
+      frame = d.get("front_frames")
+      if type(frame) is not int or not 0 <= frame < 2**32:
+        frame = None
+      # Keep the sequence watermark even after peer expiry. Only an actual new
+      # boot resets it. A live duplicate can shorten, never refresh, its TTL.
+      if boot is not None and not reboot and self._boot_frame is not None and frame is not None:
+        delta = (frame - self._boot_frame) & 0xffffffff
+        if delta >= 2**31 or (delta == 0 and (self.front_frame != frame or (sender_ip and sender_ip != self.p4_ip))):
+          return False
       f_min = _p4_probe_cm(d.get("front_min_cm"))
-      r_min = int(d.get("rear_min_cm", -1))
+      r_min = _p4_probe_cm(d.get("rear_min_cm"))
       f_age_ms = d.get("front_age_ms")
       fresh_on_p4 = type(f_age_ms) is int and 0 <= f_age_ms <= P4_NARROW_STALE_S * 1000
       front_arr = d.get("front")
@@ -930,29 +961,27 @@ class P4RadarUdpClient:
       p4_ip = sender_ip
       if p4_ip:
         self.p4_ip = p4_ip
-      self.udp_mode = str(d.get("udp_mode") or "")
-      self.eff_hz = int(d.get("eff_hz", 0) or 0)
+      # Optional telemetry must never invalidate a bumper reading or leak NaN to the UI.
+      def number(key, default=None):
+        value = d.get(key)
+        return float(value) if type(value) in (float, int) and -10000 <= value <= 10000 else default
+
+      self.udp_mode = d.get("udp_mode") if d.get("udp_mode") in ("broadcast", "unicast") else ""
+      self.eff_hz = int(number("eff_hz", 0))
       prev_preheat = (self.preheat_on, self.preheat_target_c)
-      if "preheat_on" in d:
-        self.preheat_on = bool(d.get("preheat_on"))
-      if "preheat_active" in d:
-        self.preheat_active = bool(d.get("preheat_active"))
-      if "preheat_heating" in d:
-        self.preheat_heating = bool(d.get("preheat_heating"))
-      if d.get("preheat_target_c") is not None:
-        self.preheat_target_c = float(d.get("preheat_target_c"))
-      self.pack_temp_c = float(d["pack_temp_c"]) if d.get("pack_temp_c") is not None else None
-      self.ambient_temp_c = float(d["ambient_temp_c"]) if d.get("ambient_temp_c") is not None else None
-      self.heat_kw = float(d.get("heat_kw", 0.0) or 0.0)
-      self.preheat_reason = str(d.get("preheat_reason") or "")
-      # front_frames advances on a CAN observation. UDP seq also advances for retransmissions.
-      frame = d.get("front_frames")
-      if type(frame) is not int or not 0 <= frame < 2**32:
-        frame = None
+      self.preheat_on = d.get("preheat_on", self.preheat_on) is True
+      self.preheat_active = d.get("preheat_active", self.preheat_active) is True
+      self.preheat_heating = d.get("preheat_heating", self.preheat_heating) is True
+      self.preheat_target_c = number("preheat_target_c", self.preheat_target_c)
+      self.pack_temp_c = number("pack_temp_c")
+      self.ambient_temp_c = number("ambient_temp_c")
+      self.heat_kw = number("heat_kw", 0.)
+      self.preheat_reason = d.get("preheat_reason") if isinstance(d.get("preheat_reason"), str) else ""
       self.rear_min_cm = r_min
       if reboot or (p4_ip and previous_ip and p4_ip != previous_ip):
         self._reset_measurements()
         self._boot = boot
+        self._boot_frame = None
         self._last_op_sent = None
       self.gap_ms = round((ts - self.last_rx_ts) * 1000) if self.last_rx_ts and ts > self.last_rx_ts else self.gap_ms
       self.last_rx_ts = ts
@@ -980,6 +1009,8 @@ class P4RadarUdpClient:
                     and seq_ok and 0.02 <= rx_gap <= 0.20 and 0.02 <= sample_gap <= 0.20)
       if frame is not None:
         self.front_frame = frame
+        if boot is not None:
+          self._boot_frame = frame
       self._front_seq, self._front_ms = seq, source
       self._clear_probes = (frame is not None and fresh_on_p4 and f_min > P4_RADAR_BLOCK_CM
                             and all(v > P4_RADAR_BLOCK_CM for v in probes))
@@ -1024,17 +1055,18 @@ class P4RadarUdpClient:
         self._center_close_frames = min(self._center_close_frames + 1, 10)
       self._publish_peer(ts, force=reboot or lost_corners or (self.preheat_on, self.preheat_target_c) != prev_preheat)
       return True
-    except (ValueError, TypeError, OverflowError, UnicodeDecodeError):
+    except (ValueError, TypeError, OverflowError, RecursionError):
       return False
 
   def _front_fresh(self, now: float) -> bool:
     return _p4_front_fresh(now, self.front_rx_ts, self.front_ts) and now - self.front_rx_ts <= P4_RADAR_STALE_S
 
   def _clear_offline_peer(self) -> None:
+    if not self.last_rx_ts and not self.p4_ip and not self.front_rx_ts:
+      return
+    self.last_rx_ts = 0.
     self._reset_measurements()
     self.gap_ms = 0.
-    if not self.p4_ip and self.front_min_cm < 0 and not self.preheat_active and not self.preheat_on:
-      return
     self.p4_ip = ""
     self.udp_mode = ""
     self.eff_hz = 0
@@ -1085,6 +1117,7 @@ class P4RadarUdpClient:
     if not self._is_active(ts):
       self._close_socket()
       self._seen_radar = False
+      self._boot = self._boot_frame = None
       self._clear_offline_peer()
       return False
     self._ensure_socket(ts)
@@ -1095,14 +1128,20 @@ class P4RadarUdpClient:
           data, sender_ip = p4_link.receive(self._sock)
           if data.startswith(b"{"):
             mirror(data, sender_ip)
+        except (BlockingIOError, InterruptedError):
+          break
         except OSError:
+          # Network interface disappeared: retry discovery without spinning on a dead descriptor.
+          self._close_socket()
+          self._next_bind_ts = ts + 1.
           break
         if data.startswith(b"{") and self.ingest_payload(data, now=ts, sender_ip=sender_ip):
           got_fresh_pkt = True
         # HELLO is only an acknowledgement. Never change peer or radar freshness from its body.
 
-    age = (ts - self.last_rx_ts) if self.last_rx_ts > 0.0 else 999999.0
-    if age > P4_PEER_EXPIRE_S:
+    if not self.last_rx_ts:
+      return False
+    if ts - self.last_rx_ts > P4_PEER_EXPIRE_S:
       # P4 offline -> clear stale peer IP & shm, send ZERO wasted UDP packets
       self._clear_offline_peer()
       return False
@@ -1206,7 +1245,7 @@ class LeadPullawayLaunchController:
     driver must explicitly tap the gas pedal to override a red light).
   - Hard-blocked if MPC requests stop or acceleration < 0.10 m/s^2 (MPC always owns collision avoidance).
   - Hard-aborted immediately if E2E commands emergency braking (<= -0.60 m/s^2, e.g. crossing pedestrian).
-  - The planner also requires a fresh, clear P4 front reading before permitting extra acceleration.
+  - After P4 detection the planner requires fresh, clear front readings before extra acceleration.
   - update() lifts the E2E floor. follow_relax() requires a confirmed start from rest and a single lead.
   """
 
@@ -1317,7 +1356,7 @@ class LeadPullawayLaunchController:
              lead_present: bool, d_rel: float, v_lead: float, v_rel: float,
              mpc_a: float, mpc_should_stop: bool, e2e_a: float, dt: float = DT_MDL,
              op_active: bool | None = None, track_id: int = -1, p4_blocked: bool | None = None,
-             radar_ns: int | None = None) -> tuple[bool, float]:
+             radar_ns: int | None = None, prior_motion: tuple[int, int, float, float, float] | None = None) -> tuple[bool, float]:
     self._refresh_config()
     p = self._profile
     if p4_blocked is None:
@@ -1360,6 +1399,12 @@ class LeadPullawayLaunchController:
         trend_ok = self.trend_ready and self._trend_track_id == track_id
         base_confirm = p.get("trend_confirm_s", p["confirm_s"]) if trend_ok else p["confirm_s"]
         minimum = max(base_confirm, 2 * dt) if radar_ns is not None and self._from_stop else base_confirm
+        if self._level == 2 and self._from_stop and trend_ok and prior_motion is not None and radar_ns is not None:
+          stamp, prev_id, gap, speed, rel = prior_motion
+          elapsed = (radar_ns - stamp) * 1e-9
+          if (prev_id == track_id and 0. < elapsed <= .1 and gap >= p["d_rel_min"] and speed >= p["v_lead_min"]
+              and rel >= p["v_rel_min"] and abs(rel - v_rel) < .5 and abs(d_rel - gap - rel * elapsed) < .25):
+            self._confirm_s += min(dt, elapsed)
         if self._confirm_s >= minimum:
           self._active = True
           self._elapsed_s = 0.0

@@ -20,6 +20,18 @@ CONFIRM_SPEED_THRESHOLD = {
   False: 50,  # mph
 }
 
+
+def pcm_confirmation_step(metric: bool, limit: int, valid: bool, brand: str) -> int:
+  """Cluster confirmation only. Never use this rounded-up value as the driving target.
+  Tesla thresholds follow onemiless/dev-sp e5c1fd6, speed_limit_policy.py.
+  """
+  if brand == "tesla":
+    low, high, step = (20, 130, 10) if metric else (15, 90, 5)
+    return min(high, max(low, ((limit + step - 1) // step) * step)) if valid else high
+  index = 0 if valid and limit < CONFIRM_SPEED_THRESHOLD[metric] else 1
+  return round(PCM_LONG_REQUIRED_MAX_SET_SPEED[metric][index] * (3.6 if metric else 1 / .44704))
+
+
 # The card-side cruise stack cannot import selfdrive.car.cruise (it imports cruise_ext at
 # module top, before its constants exist), so the fork's modules take the unset sentinel
 # from here; test_cruise_constants pins it to upstream's value.

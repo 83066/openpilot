@@ -33,7 +33,9 @@ from openpilot.selfdrive.controls.lib.tesla_custom_config import (
   set_tlssc_alert_enabled,
   set_tlssc_enabled,
 )
-from openpilot.selfdrive.ui.mici.widgets.button import BigMultiToggle, BigToggle
+from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle, BigToggle
+from openpilot.selfdrive.ui.sunnypilot.mici.layouts.road_speed import RoadSpeedLayout
+from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets.scroller import NavScroller
 
 
@@ -73,6 +75,8 @@ class TeslaCustomLayoutMici(NavScroller):
       toggle_callback=set_auto_personality_enabled,
       description="市区低速（<55 km/h）自动紧凑防加塞，快速路保持标准防加塞，高速（≥105 km/h）自动舒适拉开车距。\n修改后 1 秒内生效。",
     )
+    self._speed_target = BigButton("智能道路限速", "巡航调速")
+    self._speed_target.set_click_callback(lambda: gui_app.push_widget(RoadSpeedLayout()))
     self._sla_toggle = BigMultiToggle(
       "视觉限速",
       SLA_MODE_LABELS,
@@ -171,6 +175,7 @@ class TeslaCustomLayoutMici(NavScroller):
       self._tlssc_alert_toggle,
       self._auto_pers_toggle,
       self._sla_toggle,
+      self._speed_target,
       self._cutin_toggle,
       self._lc_abort_toggle,
       self._auto_lcs_toggle,

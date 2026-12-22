@@ -22,6 +22,13 @@ def _is_jetlinks(catalog) -> bool:
   return isinstance(catalog, dict) and catalog.get(JETLINK_KEY) is True
 
 
+def _use_jetlink_big_catalog(params: Params) -> bool:
+  """Always prioritize Chestnut's native catalog whenever Chestnut has been seen or Jetlink is off."""
+  if params.get_bool("ChestnutSeen"):
+    return False
+  return bool(jetlink_adapter.link_on() and jetlink_adapter.lists_big_models())
+
+
 class BigCatalogCache(ModelCache):
   """Publish the current hardware's catalog and keep the other as an offline fallback."""
 
@@ -48,7 +55,7 @@ class BigCatalogCache(ModelCache):
 
   def get(self) -> tuple[dict, bool]:
     cached_data, is_expired = super().get()
-    jetlink = jetlink_adapter.lists_big_models()
+    jetlink = _use_jetlink_big_catalog(self.params)
     self._fetcher.show_jetlink_list(jetlink)
     if isinstance(cached_data, dict) and cached_data.get("bundles") and _is_jetlinks(cached_data) == jetlink:
       return cached_data, is_expired
@@ -83,7 +90,7 @@ class ModelFetcherZP(ModelFetcher):
       self._active_json = active
 
   def _fetch_and_cache_models(self, source: str):
-    jetlink = source == "chestnut" and jetlink_adapter.lists_big_models()
+    jetlink = source == "chestnut" and _use_jetlink_big_catalog(self.params)
     catalog = (source, jetlink)
     if time.monotonic() < self._retry_catalog_after.get(catalog, 0):
       return None

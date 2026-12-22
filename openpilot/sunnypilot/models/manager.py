@@ -24,7 +24,7 @@ from openpilot.cereal import messaging, custom, log
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.sunnypilot.models.default_bootstrap import CARRY_OVER_KEY, carry_over_picks, find_default_bundle, maybe_apply_default_model
 from openpilot.sunnypilot.models.fetcher import ModelFetcher
-from openpilot.sunnypilot.models.fetcher_zp import ModelFetcherZP
+from openpilot.sunnypilot.models.fetcher_zp import ModelFetcherZP, _is_jetlinks
 from openpilot.sunnypilot.models.mirrors import candidate_download_urls, get_via_doh, is_html_hijack, mark_preferred
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, _bundle_artifacts, _bundle_is_valid_locally, _bundle_needs_reset, _parse_active_bundle,
                                                   get_active_bundle, get_selected_bundle, resolve_bundle_by_ref, validate_active_bundles, verify_file)
@@ -670,9 +670,14 @@ class ModelManagerSP:
         self.source_models = {source: self.model_fetcher.get_bundles_for_source(source) for source in ModelFetcher.MODEL_SOURCES}
         self.available_models = self.source_models[ModelFetcher.active_source(self.chestnut_present)]
         snapshot_model_choices(self.params)
-        cleared = validate_active_bundles(self.params, self.source_models)
+        # Never validate/reset a Chestnut owner's big model against Jetlink's catalog (e.g. during the
+        # boot window before Chestnut USB enumerates), which would wipe an intact local big model.
+        validation_models = dict(self.source_models)
+        if self.chestnut_owner and _is_jetlinks(self.params.get("ModelManager_ModelsCache_Chestnut")):
+          validation_models["chestnut"] = []
+        cleared = validate_active_bundles(self.params, validation_models)
         stale = frozenset(source for source, cache in self.model_fetcher.model_caches.items() if not cache.fetched)
-        carry_over_picks(self.params, self.source_models, cleared, stale)
+        carry_over_picks(self.params, validation_models, cleared, stale)
         self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
         pending = self.params.get("ModelManager_CarryOver") or {}
         qcom_waiting = "qcom" in pending or (saved_bundle("qcom") is not None and not self.source_models["qcom"])

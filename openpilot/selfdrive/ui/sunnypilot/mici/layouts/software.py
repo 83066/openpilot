@@ -94,7 +94,7 @@ class CheckUpdateButtonSP(CheckUpdateButton):
 
   def _update_state(self):
     super()._update_state()
-    if self._state == UpdaterState.IDLE and self.get_value() == "下载更新" and update_pending():
+    if self._state == UpdaterState.IDLE and update_pending():
       self.set_value(self.READY)
       self.set_icon(self._txt_up_to_date_icon)
 

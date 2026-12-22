@@ -53,6 +53,8 @@ def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, gas_coas
     a_coast_min = coast_profile["a_min"] if coast_profile else A_GAS_COAST_MIN
     j_coast_decel = coast_profile["j_decel"] if coast_profile else J_GAS_COAST_DECEL
     coast_tau = coast_profile["tau"] if coast_profile else GAS_COAST_TAU
+    # The pedal lift itself can slow the car harder than the coast allows (regen): never carry that on as our request
+    a_cruise_prev = max(a_cruise_prev, a_coast_min)
     target_accel = smooth_value(v_cruise - v_ego, min(a_cruise_prev, 0.0), tau=coast_tau, dt=dt)
     target_accel = np.clip(target_accel, a_coast_min, 0.0)
     if a_cruise_prev > 0.0:
@@ -230,8 +232,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.coast_profile = GAS_COAST_PROFILES[load_custom_config()["coast_level"]]
     self._custom_cfg_frame += 1
 
+    # While the pedal overrides, the plan already shows the coast that follows: the controls use it until the first plan after the lift
+    coast_next = (self.gas_pressed_while_engaged and self.a_cruise < 0.0 and v_ego > v_cruise + 0.3
+                  and self.source == LongitudinalPlanSourceSP.cruise)
     self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, prev_output_a_target, self.dt,
-                                     gas_coast=self.gas_coast_active, coast_profile=self.coast_profile)
+                                     gas_coast=self.gas_coast_active or coast_next, coast_profile=self.coast_profile)
     self.a_cruise = LongitudinalPlannerSP.update_cruise_accel(self, self.a_cruise)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 

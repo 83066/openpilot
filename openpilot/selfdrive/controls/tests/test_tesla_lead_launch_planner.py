@@ -1,4 +1,4 @@
-"""The whole planner at a queue start: what the lead launch may and may not do (needs the compiled MPC)."""
+"""The whole planner at a queue start (what the lead launch may and may not do) and at a gas pedal lift (needs the compiled MPC)."""
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -84,6 +84,62 @@ class TestLeadLaunchPlanner(OpenpilotTestCase):
     for case in (dict(model_a=-0.08), dict(model_a=-0.7), dict(path_v=0.1), dict(second=(-1.5, 0.)), dict(second=(3.0, -1.0)), dict(lead_v=0.0),
                  dict(red=True), dict(brake=True)):
       assert all(stop or a <= 0.0 for a, stop in self.start(**case)), case
+
+
+class TestGasLift(OpenpilotTestCase):
+  """The pedal lift slowed the car at -1.8 (drive 113, 38 km/h, set 25), the driver touched the gas again, and the
+  second lift took that over as our own request."""
+  def lift(self, *, a_ego=-1.8, model_a=0.5, lead=None, v=10.2, set_kph=25.0, gas=True):
+    """Six frames on the gas, then 20 off it. Returns aTarget from the last gas frame on."""
+    CP = structs.CarParams(brand="tesla", openpilotLongitudinalControl=True, longitudinalActuatorDelay=0.2)
+    planner = lp.LongitudinalPlanner(CP, custom.CarParamsSP.new_message(), init_v=v)
+    planner.lead_pullaway.p4_radar._enabled = False
+    planner.tesla_tlssc.update = lambda *_: (lp.ACCEL_MAX, False)
+    planner.tesla_cem.should_use_e2e = lambda **_: True
+    sm, now, out = Sub(), [10**10], []
+    clock = SimpleNamespace(monotonic=lambda: now[0] * 1e-9, monotonic_ns=lambda: now[0])
+    for name, value in (("time", clock), ("load_custom_config", lambda: {"coast_level": 2})):
+      p = patch.object(lp, name, value)
+      p.start()
+      self.addCleanup(p.stop)
+    sm["selfdriveState"].enabled = sm["selfdriveState"].active = sm["carControl"].enabled = True
+    cs, md, radar = sm["carState"], sm["modelV2"], sm["radarState"]
+    cs.vEgo, cs.aEgo, cs.vCruise, cs.vCruiseCluster, cs.canValid = v, a_ego, set_kph, set_kph, True
+    md.orientationRate.z = [0.0] * 33
+    md.velocity.x = [v] * 33
+    md.position.x = [v * i * 0.1 for i in range(33)]
+    md.action.desiredAcceleration = model_a
+    if lead is not None:
+      one = radar.leadOne
+      one.present, one.dRel, one.vLead, one.modelProb, one.aLeadTau = True, lead[0], lead[1], 1.0, 1.5
+      one.vLeadK, one.vRel = lead[1], lead[1] - v
+    for i in range(26):
+      now[0] += 50_000_000
+      sm.logMonoTime = dict.fromkeys(SERVICES, now[0])
+      on = i < 6
+      cs.gasPressed = on and gas
+      # the controls report the lift one plan later
+      sm["controlsState"].longControlState = LongCtrlState.off if i < 7 else LongCtrlState.pid
+      sm["carControl"].longActive = not on
+      planner.update(sm)
+      if i >= 5:
+        out.append(float(planner.output_a_target))
+    return out
+
+  def test_the_lift_does_not_turn_into_our_brake_request(self):
+    floor = lp.GAS_COAST_PROFILES[2]["a_min"]
+    out = self.lift()
+    assert min(out) >= floor - 1e-3, out
+    assert max(out) <= 0.0, "still slows down to the set speed"
+
+  def test_real_braking_is_not_held_back(self):
+    assert max(self.lift(model_a=-1.5)) <= -1.4, "the model"
+    assert min(self.lift(lead=(9.0, 3.0))[:4]) < -1.5, "a slow car right ahead"
+
+  def test_other_lifts_are_unchanged(self):
+    out = self.lift(a_ego=0.4)
+    assert out[0] > 0.3 and min(out) >= lp.GAS_COAST_PROFILES[2]["a_min"] - 1e-3
+    assert self.lift(gas=False)[0] < -1.0, "no gas pedal, no coast: engaging while slowing keeps its handover"
 
 
 if __name__ == "__main__":

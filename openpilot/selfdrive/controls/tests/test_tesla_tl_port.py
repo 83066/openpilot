@@ -587,6 +587,44 @@ class TestGreenModelWait(unittest.TestCase):
       self.assertFalse(c.launch_assist(.4, .2, allowed=True, model_stop=True, model_ns=11)[0])
       self.assertFalse(c.launch_assist(0., .2, allowed=True, model_ns=12, model_a=.2)[0])
 
+  def running(self):
+    c, sm, t = self.start()
+    c.launch_wait = None
+    self.assertTrue(c.launch_assist(0., .1, allowed=True, model_ns=8, model_a=.1)[0])
+    return c, sm, t
+
+  def test_a_running_start_outlasts_a_flip_of_the_stop_flag(self):
+    c, sm, t = self.running()
+    seen = []
+    for i, stop in enumerate((True, True, False, False, True, False)):  # drive 114
+      t += .05
+      sm.stamp(t)
+      c.update(sm, .05, 0., False, now=t, tlssc_data=dict(frame(t, sim.GREEN, 3.), ts=t))
+      ok, a = c.launch_assist(.05, .08, allowed=True, model_stop=stop, model_ns=9+i, model_a=.08, model_goes=stop)
+      self.assertTrue(ok, i)
+      seen.append(a)
+    self.assertEqual(seen[0], seen[1], "no build-up while the flag shows")
+    self.assertGreater(seen[3], seen[1])
+    self.assertEqual(c._ui_chime_seq, 1)
+
+  def test_a_running_start_still_ends_on_a_real_stop(self):
+    for case, kw in dict(path_stays=dict(model_goes=False), veto=dict(allowed=False), moving=dict(v=.4), lasting={}, red={}).items():
+      c, sm, t = self.running()
+      out = []
+      for i in range(14):
+        t += .05
+        sm.stamp(t)
+        v = kw.get("v", .05)
+        c.update(sm, v, 0., False, now=t, tlssc_data=dict(frame(t, sim.RED if case == "red" else sim.GREEN, 3.), ts=t))
+        out.append(c.launch_assist(v, .08, allowed=kw.get("allowed", True), model_stop=True, model_ns=9+i, model_a=.08,
+                                   model_goes=kw.get("model_goes", True))[0])
+      self.assertFalse(out[-1], case)
+      if case == "lasting":
+        self.assertIn(sum(out), (10, 11), "half a second")
+      else:
+        self.assertFalse(out[0], case)
+      self.assertFalse(c.launch_assist(.05, .2, allowed=True, model_ns=99, model_a=.2)[0], case)
+
   def test_wait_cancellation_is_terminal(self):
     for case in ("timeout", "stop_return", "dark", "driver", "veto", "near", "p4", "session", "old_model",
                  "cached_green", "moving", "hard_brake", "missing"):

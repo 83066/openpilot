@@ -1,4 +1,4 @@
-"""The whole planner at a queue start (what the lead launch may and may not do) and at a gas pedal lift (needs the compiled MPC)."""
+"""The whole planner at a queue start (what the lead launch may and may not do) at a gas pedal lift and at a green light (needs the compiled MPC)."""
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -140,6 +140,60 @@ class TestGasLift(OpenpilotTestCase):
     out = self.lift(a_ego=0.4)
     assert out[0] > 0.3 and min(out) >= lp.GAS_COAST_PROFILES[2]["a_min"] - 1e-3
     assert self.lift(gas=False)[0] < -1.0, "no gas pedal, no coast: engaging while slowing keeps its handover"
+
+
+class TestGreenStart(OpenpilotTestCase):
+  """Drive 114: the green start had just begun when the model's stop flag flipped for a frame, although its path drove
+  off throughout. The start was dropped and the car nudged, stopped and went again."""
+  FLAGS = (0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0)
+
+  def go(self, *, model_a=0.08, path_v=2.7, flags=FLAGS):
+    CP = structs.CarParams(brand="tesla", openpilotLongitudinalControl=True, longitudinalActuatorDelay=0.2)
+    planner = lp.LongitudinalPlanner(CP, custom.CarParamsSP.new_message())
+    planner.lead_pullaway.p4_radar._enabled = False
+    sm, now, out = Sub(), [10**10], []
+    clock = SimpleNamespace(monotonic=lambda: now[0] * 1e-9, monotonic_ns=lambda: now[0])
+    for name, value in (("time", clock), ("launch_trace", lambda *_, **__: None)):
+      p = patch.object(lp, name, value)
+      p.start()
+      self.addCleanup(p.stop)
+    tl = planner.tesla_tlssc
+    tl._publish_ui_state = lambda *_: None
+
+    def update(*_):
+      tl.now, tl.engaged = now[0] * 1e-9, True
+      return lp.ACCEL_MAX, False
+    tl.update = update
+    sm["controlsState"].longControlState = LongCtrlState.pid
+    sm["selfdriveState"].enabled = sm["selfdriveState"].active = sm["carControl"].longActive = sm["carControl"].enabled = True
+    cs, md = sm["carState"], sm["modelV2"]
+    cs.vCruise = cs.vCruiseCluster = 50.0
+    cs.canValid = cs.standstill = True
+    md.orientationRate.z = [0.0] * 33
+    md.velocity.x = [0.05] * 16 + [path_v] * 17
+    md.position.x = [path_v * i * 0.1 for i in range(33)]
+    for i, flag in enumerate((1,) * 5 + tuple(flags), -5):  # five frames at the light first
+      now[0] += 50_000_000
+      if i == 0:
+        tl._start_launch(now[0] * 1e-9)
+      sm.logMonoTime = dict.fromkeys(SERVICES, now[0])
+      md.action.shouldStop = bool(flag)
+      md.action.desiredAcceleration = model_a if i > 1 else 0.12
+      planner.update(sm)
+      if i >= 0:
+        out.append((round(float(planner.output_a_target), 3), bool(planner.output_should_stop)))
+    return out
+
+  def test_one_start_without_stops_in_between(self):
+    out = self.go()
+    assert all(a > 0.3 and not stop for a, stop in out), out
+
+  def test_the_stop_flag_counts_when_the_model_means_it(self):
+    for case in (dict(path_v=0.1), dict(model_a=-0.3)):
+      out = self.go(**case)
+      assert out[1][0] > 0.3 and all(stop and a <= 0.0 for (a, stop), flag in zip(out, self.FLAGS, strict=True) if flag), (case, out)
+    out = self.go(flags=(0, 0) + (1,) * 14)
+    assert out[8][0] > 0.3 and all(stop and a <= 0.0 for a, stop in out[13:]), out
 
 
 if __name__ == "__main__":

@@ -75,6 +75,7 @@ CAN_FUTURE_TOLERANCE_S = 0.05   # Source frame can arrive just after this cycle 
 
 # Require an observed stop and independent green samples before proposing a launch.
 # The planner still has to grant permission on every cycle.
+LAUNCH_FLICKER_S = 0.5        # a running start outlasts the model's stop flag this long, if its path keeps driving off
 MODEL_WAIT_S = 1.0            # fixed deadline from confirmed green, never renewed by cached frames
 LAUNCH_WINDOW_S = 6.0           # max assist duration after trigger
 ROLLING_GREEN_WINDOW_S = 1.0   # brief coast assist after a confirmed red-to-green transition
@@ -207,6 +208,7 @@ class TeslaTlsscController:
 
   def _reset_launch(self) -> None:
     self.launch_resumed = False
+    self.launch_flicker = None  # since when the model's stop flag shows during a running start
     self.launch_wait = None  # (start, model timestamp, stop session) before first assist only
     self.launch_until = -10.0
     self.launch_accel = 0.0
@@ -265,13 +267,21 @@ class TeslaTlsscController:
       pass
 
   def launch_assist(self, v_ego: float, a_e2e: float, *, allowed: bool = False, allow_rolling: bool = False,
-                    model_stop: bool = False, model_ns: int = 0, model_a: float = 0.) -> tuple[bool, float]:
+                    model_stop: bool = False, model_ns: int = 0, model_a: float = 0., model_goes: bool = False) -> tuple[bool, float]:
     """Called by the planner after update(): (active, launch accel floor for the e2e candidate)."""
     if not self.launch_active:
       return False, 0.0
     # The caller checks all non-model gates on every tick. Never defer
     # a hard veto, a moving/implicit launch or an assist already in progress.
-    if model_stop or self.launch_wait is not None:
+    # The stop flag can flip from frame to frame while the model's own path drives off (drive 114: one flip ended the
+    # start after 50 ms, the car nudged, stopped and went again). A running start from rest outlasts a short flip.
+    if not model_stop:
+      self.launch_flicker = None
+    elif self.launch_flicker is None:
+      self.launch_flicker = self.now
+    flicker = (model_stop and model_goes and self.launch_announced and not self.launch_rolling and not self.launch_by_model
+               and self.launch_wait is None and v_ego < .3 and 0 <= self.now - self.launch_flicker < LAUNCH_FLICKER_S)
+    if (model_stop and not flicker) or self.launch_wait is not None:
       eligible = (allowed and not self.launch_announced and not self.launch_rolling and not self.launch_by_model
                   and self.engaged and 0 <= v_ego < .3 and self.launch_session == self.session_id > 0
                   and self.green_last is not None and self.green_last == self.last_frame_ts and self.dist_age <= .55
@@ -308,6 +318,8 @@ class TeslaTlsscController:
     self._publish_ui_state(self.now, False)
     if self.launch_rolling:
       return True, 0.0
+    if flicker:
+      return True, self.launch_accel  # no further build-up until the flag clears
     # Only a deferred launch starts from the stationary floor. Preserve
     # the normal release curve on uninterrupted greens.
     if self.launch_resumed and v_ego < .3:

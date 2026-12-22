@@ -1192,6 +1192,12 @@ def launch_inputs_valid(sm, now_ns: int, *, require_single_lead: bool = True) ->
           and all(0 < sm.logMonoTime[k] <= now_ns <= sm.logMonoTime[k] + 150_000_000 for k in services))
 
 
+def model_drives_off(model_a: float, model_v) -> bool:
+  """The model neither holds nor brakes and its own path is moving 2.5 s from now, whatever its stop flag says."""
+  path_v = float(model_v[HESITATE_PLAN_IDX]) if len(model_v) > HESITATE_PLAN_IDX else math.nan
+  return model_a > HESITATE_MIN_A and path_v >= HESITATE_PLAN_MIN_V  # False for NaN
+
+
 class LeadPullawayLaunchController:
   """Eliminates E2E standstill hesitation in stop-and-go traffic when the lead vehicle pulls away.
 
@@ -1269,8 +1275,7 @@ class LeadPullawayLaunchController:
     """The model says stop only because its accel is near zero, while its own path has been driving off for a moment and the
     lead is seen departing. Grants nothing by itself: update() and every other gate still decide.
     Call after observe_lead_trend() in the same cycle."""
-    path_v = float(model_v[HESITATE_PLAN_IDX]) if len(model_v) > HESITATE_PLAN_IDX else math.nan
-    if not (0.0 <= max(v_ego, 0.0) < 0.3 and model_a > HESITATE_MIN_A and path_v >= HESITATE_PLAN_MIN_V and model_ns > 0):  # False for NaN
+    if not (0.0 <= max(v_ego, 0.0) < 0.3 and model_drives_off(model_a, model_v) and model_ns > 0):
       self._go_ns = None
       return False
     if self._go_ns is None or not 0 <= model_ns - self._go_ns[1] <= 150_000_000:

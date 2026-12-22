@@ -21,6 +21,7 @@ from openpilot.selfdrive.controls.lib.tesla_drive_assist import (
   HybridLatOnlyController,
   LeadPullawayLaunchController,
   launch_inputs_valid,
+  model_drives_off,
   TeslaSpeedLimitAssist,
 )
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
@@ -304,7 +305,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     green_requested = self.tesla_tlssc.launch_active
     launch_active, a_launch = self.tesla_tlssc.launch_assist(
       v_ego, output_a_target_e2e, allowed=green_block is None, allow_rolling=tl_launch_ok,
-      model_stop=model_stop, model_ns=sm.logMonoTime["modelV2"], model_a=float(model_action.desiredAcceleration))
+      model_stop=model_stop, model_ns=sm.logMonoTime["modelV2"], model_a=float(model_action.desiredAcceleration),
+      model_goes=bool(model_action.shouldStop) and model_drives_off(float(model_action.desiredAcceleration), sm['modelV2'].velocity.x))
     waiting = self.tesla_tlssc.launch_wait
     wait_change = (previous_wait is None) != (waiting is None)
     if wait_change or (green_requested and not launch_active and not waiting):
@@ -318,6 +320,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       cloudlog.info(f"green_launch sid={self.tesla_tlssc.session_id} reason={reason} wait_s={elapsed:.3f}")
     if launch_active:
       output_a_target_e2e = max(output_a_target_e2e, a_launch)
+      output_should_stop_e2e = False
 
     lead_trend_ready = self.lead_pullaway.observe_lead_trend(
       v_ego=v_ego,
@@ -361,7 +364,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     lead_launch_active, a_lead_launch = self.lead_pullaway.limit_hesitant(
       lead_launch_active, a_lead_launch, model_hesitates=model_stop and model_hesitates,
       model_a=float(model_action.desiredAcceleration))
-    model_holds = model_stop and not lead_launch_active  # a launch on a stop is only possible while the model hesitates
+    model_holds = model_stop and not (lead_launch_active or launch_active)  # a launch on a stop: only while the model's path drives off
     if lead_launch_active:
       output_a_target_e2e = max(output_a_target_e2e, a_lead_launch)
       output_should_stop_e2e = False

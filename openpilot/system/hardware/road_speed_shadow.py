@@ -8,6 +8,7 @@ import shutil
 import time
 
 from openpilot.common.road_limits import MapLimitReader, recent
+from openpilot.system.hardware import driving_learning
 from openpilot.system.hardware import road_speed_control as road
 
 ROOT = Path("/data/road_speed_shadow")
@@ -243,6 +244,7 @@ def run(params, messaging, gps):
   sm = messaging.SubMaster([*SERVICES, gps])
   can = messaging.sub_sock("can")
   out = route = None
+  learning = driving_learning.Session()
 
   def snapshot():
     if count and route:
@@ -252,11 +254,12 @@ def run(params, messaging, gps):
   try:
     while True:
       start = time.monotonic_ns()
-      if not road.SHADOW_FLAG.is_file() or params.get_bool("DisableLogging"):
+      if not road.shadow_enabled() or params.get_bool("DisableLogging"):
         return
       key = params.get("CurrentRoute")
       key = key.decode() if isinstance(key, bytes) else key
       if key != route:
+        learning.update()
         if out:
           out.close()
           snapshot()
@@ -266,7 +269,7 @@ def run(params, messaging, gps):
         if out:
           out.flush()
           snapshot()
-        road.write(road.SHADOW_STATUS, {"ns": start, "count": count, "last": last_row, "state": "running" if route else "route"})
+        road.write(road.SHADOW_STATUS, {"ns": start, "count": count, "last": last_row, "state": "running" if route else "route", "learning_error": learning.error})
         check = start + 1_000_000_000
       sm.update(0)
       if route:
@@ -283,10 +286,12 @@ def run(params, messaging, gps):
             out = segment(ROOT, route, start)
             rotate = start + 60_000_000_000
           out.write(json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n")
+          learning.update(route, row)
           count += 1
           last_row = row["ns"]
       time.sleep(max(0.005, 0.1 - (time.monotonic_ns() - start) * 1e-9))
   finally:
+    learning.update()
     if out:
       out.close()
       snapshot()
@@ -298,7 +303,7 @@ def main():
   from openpilot.common.params import Params
 
   params = Params()
-  while road.SHADOW_FLAG.is_file() and not params.get_bool("DisableLogging"):
+  while road.shadow_enabled() and not params.get_bool("DisableLogging"):
     try:
       run(params, messaging, get_gps_location_service(params))
     except Exception:

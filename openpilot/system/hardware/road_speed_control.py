@@ -6,7 +6,7 @@ import time
 
 from openpilot.common.road_limits import MapLimitReader, recent
 
-SHADOW_FLAG = Path("/data/road_speed_shadow.enabled")
+SHADOW_DISABLED = Path("/data/road_speed_shadow.disabled")
 SHADOW_STATUS = Path("/dev/shm/road_speed_shadow.json")
 CONFIG = Path("/data/road_speed_control.json")
 STATUS = Path("/dev/shm/road_speed_control.json")
@@ -19,6 +19,54 @@ ORIGINS = {"car": "原车 CAN", "map": "地图", "both": "双源一致", "ahead"
 STATES = {"off": "已关闭", "display": "仅显示", "idle": "等待巡航", "missing": "数据不足", "stable": "确认限速中",
           "conflict": "来源冲突", "manual": "手动优先", "waiting": "等待确认", "down": "降速", "up": "提速",
           "hold": "维持目标", "ahead": "提前减速", "blocked": "禁止提速"}
+
+
+class TeslaLogRoute:
+  """Select only the diagnostic processes, never control or CAN publishers."""
+
+  def __init__(self):
+    self.tesla = None
+
+  def __call__(self, started, params, CP):
+    if not started:
+      self.tesla = None
+      return False
+    # manager clears CarParams on every onroad transition. card writes it
+    # synchronously before the first carState. The next bus copy may be 50 s away.
+    # CP from SubMaster can still describe the previous route.
+    if self.tesla is None:
+      from opendbc.car.structs import CarParams
+      from capnp import KjException
+
+      try:
+        raw = params.get("CarParams")
+        if not raw:
+          return False
+        with CarParams.from_bytes(raw) as current:
+          if not current.brand:
+            return False
+          self.tesla = current.brand == "tesla" and not current.notCar
+      except (OSError, KjException, ValueError, TypeError, RuntimeError):
+        return False
+    return self.tesla
+
+
+def shadow_enabled():
+  # The previous opt-in marker is no longer required. Only an explicit opt-out persists.
+  try:
+    SHADOW_DISABLED.stat()
+  except FileNotFoundError:
+    return True
+  except OSError:
+    return False
+  return False
+
+
+def set_shadow_enabled(enabled):
+  if enabled:
+    SHADOW_DISABLED.unlink(missing_ok=True)
+  else:
+    SHADOW_DISABLED.touch(mode=0o600, exist_ok=True)
 
 
 def read(path):

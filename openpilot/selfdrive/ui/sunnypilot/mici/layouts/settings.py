@@ -17,6 +17,7 @@ from openpilot.selfdrive.ui.sunnypilot.mici.layouts.software import SoftwareLayo
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.steering import SteeringLayoutMici
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.sunnylink import SunnylinkLayoutMici
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.p4_preheat import P4PreheatLayoutMici
+from openpilot.selfdrive.ui.sunnypilot.mici.layouts.road_speed import DrivingShadowLayout
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.tesla_custom import TeslaCustomLayoutMici
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.trips import TripsLayoutMici
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.visuals import VisualsLayoutMici
@@ -33,6 +34,11 @@ OP.SoftwareLayoutMici = SoftwareLayoutSP
 
 SP_ICON = "../../sunnypilot/selfdrive/assets/offroad"
 BIG_ICON_SIZE = 110
+
+
+class ShadowSettingsButton(SettingsBigButton):
+  def _get_label_font_size(self):
+    return 52
 
 
 class SunnylinkBigButton(SettingsBigButton):
@@ -60,6 +66,7 @@ class SettingsLayoutSP(OP.SettingsLayout):
 
     panels = [
       ("特斯拉定制",    TeslaCustomLayoutMici, gui_app.texture(f"{SP_ICON}/icon_vehicle.png", 64, 64)),
+      ("驾驶影子记录",  DrivingShadowLayout,   gui_app.texture(f"{SP_ICON}/icon_trips.png", 64, 64)),
       ("电池预热",      P4PreheatLayoutMici,   gui_app.texture(f"{SP_ICON}/icon_vehicle.png", 64, 64)),
       ("模型",          ModelsLayoutMici,      gui_app.texture(f"{SP_ICON}/icon_models.png", 64, 64)),
       ("巡航",          CruiseLayoutMici,      gui_app.texture(f"{SP_ICON}/icon_vehicle.png", 64, 64)),
@@ -72,7 +79,8 @@ class SettingsLayoutSP(OP.SettingsLayout):
     sp_buttons = []
     for label, panel_cls, icon in panels:
       panel = panel_cls()
-      btn = SettingsBigButton(label, "", icon)
+      button_cls = ShadowSettingsButton if panel_cls is DrivingShadowLayout else SettingsBigButton
+      btn = button_cls(label, "", icon)
       btn.set_click_callback(lambda p=panel: gui_app.push_widget(p))
       sp_buttons.append(btn)
 

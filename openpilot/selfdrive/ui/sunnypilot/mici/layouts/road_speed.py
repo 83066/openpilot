@@ -3,6 +3,7 @@ import time
 
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle, BigToggle
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.system.hardware import driving_learning as learning
 from openpilot.system.hardware import road_speed_control as road
 from openpilot.system.ui.widgets.scroller import NavScroller
 
@@ -28,10 +29,6 @@ class RoadSpeedLayout(NavScroller):
       self.choices[key] = (button, labels)
       return button
 
-    self.review = BigToggle("驾驶影子记录", initial_state=road.SHADOW_FLAG.is_file(), toggle_callback=self.toggle_review,
-                            description="记录限速、跟车、踏板和转向，不改变控制。\n手动路测请另行关闭限速辅助。\n仅停车设置，本机保留约四小时。")
-    self.review_status = BigButton("影子记录状态")
-    self.review_last = BigButton("最近记录 · 本次开机")
     self.target = BigButton("限速目标", "等待数据", description="未同步时受驾驶员设定速度约束。\n规划器统一采用较低的有效上限。")
     self.action = BigButton("调速状态")
     self.confirm = BigButton("确认提速", description="只确认当前限速目标。\n开启同步时可能上调原车巡航。")
@@ -49,7 +46,6 @@ class RoadSpeedLayout(NavScroller):
                                                     ("ahead", "前方地图限速"), ("distance", "剩余距离"), ("raw", "原始距离"),
                                                     ("match", "路径校验"), ("age", "地图消息年龄"), ("gps", "GPS 水平精度"))}
     self._scroller.add_widgets([
-      self.review, self.review_status, self.review_last,
       toggle("enabled", "限速辅助", "全控下实际改变巡航目标，默认关闭。"),
       self.target, self.action, self.confirm, self.resume,
       choice("mode", "控制模式", road.MODES, "仅显示、仅降速、自动升降或确认提速。"),
@@ -63,17 +59,6 @@ class RoadSpeedLayout(NavScroller):
     for key in ("manual", "protect"):
       self.switches[key].set_enabled(False)
     self.refresh()
-
-  def toggle_review(self, enabled):
-    if ui_state.is_offroad():
-      try:
-        if enabled:
-          road.SHADOW_FLAG.touch(mode=0o600, exist_ok=True)
-        else:
-          road.SHADOW_FLAG.unlink(missing_ok=True)
-      except OSError:
-        self.review_status.set_value("保存失败")
-    self.review.set_checked(road.SHADOW_FLAG.is_file())
 
   def refresh(self):
     for key, button in self.switches.items():
@@ -111,27 +96,6 @@ class RoadSpeedLayout(NavScroller):
       return
     self.next_refresh = time.monotonic() + .3
     now = time.monotonic_ns()
-    armed = road.SHADOW_FLAG.is_file()
-    self.review.set_enabled(ui_state.is_offroad())
-    self.review.set_checked(armed)
-    record = road.read(road.SHADOW_STATUS)
-    label = "已关闭"
-    if armed:
-      label = "等待行程" if ui_state.is_offroad() else "未收到记录状态"
-      if road.recent(now, record.get("ns"), 2.5):
-        if record.get("state") == "error":
-          label = "记录异常"
-        elif record.get("state") == "route":
-          label = "等待行程编号"
-        elif road.recent(now, record.get("last"), 2.5):
-          label = f"记录中 · {record.get('count', 0)}"
-        else:
-          label = "等待 D 挡数据"
-    self.review_status.set_value(label)
-    last = road.read(road.SHADOW_STATUS.with_name("speed_last.json"))
-    count = last.get("count")
-    route = last.get("route")
-    self.review_last.set_value(f"{route[:8]} · {count} 条" if isinstance(route, str) and type(count) is int else "--")
     data = road.status(now)
     if data.get("cfg") != self.cfg or not self.cfg["enabled"]:
       data = {}
@@ -172,3 +136,101 @@ class RoadSpeedLayout(NavScroller):
       self.info["wheel"].set_value("--")
     match = data["p4"].get("comparison") if isinstance(data.get("p4"), dict) else None
     self.info["p4"].set_value({"agree": "一致", "disagree": "不一致", "unknown": "待核对"}.get(match, "无数据·不影响限速"))
+
+
+class DrivingShadowLayout(NavScroller):
+  def __init__(self):
+    super().__init__()
+    self.next_refresh = 0.
+    self.error_until = 0.
+    self.toggle = BigToggle("驾驶影子记录", initial_state=road.shadow_enabled(), toggle_callback=self.save,
+                            description="仅停车时可设置。记录跟车、踏板、转向和限速，保存在本机，不改变控制。")
+    self.status = BigButton("记录状态")
+    self.last = BigButton("最近记录", "本次开机暂无记录")
+    self.learn_toggle = BigToggle("个性化学习", initial_state=learning.enabled(), toggle_callback=self.save_learning,
+                                  description="仅学习手动驾驶，最近 30 趟保存在本机。进度满后待仿真验证，不自动接管。")
+    self.learn_status = BigButton("学习状态")
+    self.progress = {k: BigButton(v + " · 估计") for k, v in learning.ROADS.items()}
+    self._scroller.add_widgets([self.toggle, self.status, self.last, self.learn_toggle, self.learn_status,
+                                BigButton("样本进度", "响应 / 跟车 / 收油"), *self.progress.values(),
+                                BigButton("个性化控制", "未启用 · 仅学习"),
+                                BigButton("采集范围", "特斯拉 · D 挡 · 约 10 Hz"),
+                                BigButton("本机保留", "最近 240 段 · 约 4 小时")])
+
+  def save_learning(self, enabled):
+    if ui_state.is_offroad():
+      try:
+        learning.set_enabled(enabled)
+        self.error_until = 0.
+      except OSError:
+        self.error_until = time.monotonic() + 3.
+    self.refresh()
+
+  def save(self, enabled):
+    if ui_state.is_offroad():
+      try:
+        road.set_shadow_enabled(enabled)
+        self.error_until = 0.
+      except OSError:
+        self.error_until = time.monotonic() + 3.
+    self.refresh()
+
+  def show_event(self):
+    super().show_event()
+    self.refresh()
+
+  def _update_state(self):
+    super()._update_state()
+    if time.monotonic() >= self.next_refresh:
+      self.refresh()
+
+  def refresh(self):
+    self.next_refresh = time.monotonic() + .5
+    self.toggle.set_enabled(ui_state.is_offroad())
+    armed = road.shadow_enabled()
+    self.toggle.set_checked(armed)
+    self.learn_toggle.set_enabled(ui_state.is_offroad())
+    studying = learning.enabled()
+    self.learn_toggle.set_checked(studying)
+    state = "已关闭"
+    if studying:
+      if not armed or ui_state.params.get_bool("DisableLogging"):
+        state = "暂停 · 记录关闭"
+      elif ui_state.is_offroad():
+        state = "等待手动驾驶"
+      else:
+        info = road.read(road.SHADOW_STATUS)
+        if not road.recent(time.monotonic_ns(), info.get("ns"), 2.5):
+          state = "等待记录器"
+        elif info.get("learning_error") or info.get("state") == "error":
+          state = "异常 · 已暂停"
+        else:
+          state = "仅采集手动驾驶"
+    self.learn_status.set_value(state)
+    for key, value in learning.display().items():
+      self.progress[key].set_value(value)
+    if time.monotonic() < self.error_until:
+      label = "保存失败"
+    elif not armed:
+      label = "已关闭"
+    elif ui_state.params.get_bool("DisableLogging"):
+      label = "系统日志已关闭"
+    elif ui_state.is_offroad():
+      label = "已开启 · 等待行程"
+    else:
+      now = time.monotonic_ns()
+      record = road.read(road.SHADOW_STATUS)
+      if not road.recent(now, record.get("ns"), 2.5):
+        label = "未收到记录状态"
+      elif record.get("state") == "error":
+        label = "记录异常"
+      elif record.get("state") == "route":
+        label = "等待行程编号"
+      elif road.recent(now, record.get("last"), 2.5):
+        label = f"记录中 · {record.get('count', 0)} 条"
+      else:
+        label = "等待 D 挡数据"
+    self.status.set_value(label)
+    last = road.read(road.SHADOW_STATUS.with_name("speed_last.json"))
+    count, route = last.get("count"), last.get("route")
+    self.last.set_value(f"{route[:8]} · {count} 条" if isinstance(route, str) and type(count) is int else "本次开机暂无记录")

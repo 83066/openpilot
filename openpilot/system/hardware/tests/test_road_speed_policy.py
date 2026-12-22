@@ -135,7 +135,8 @@ class TestSpeedPolicy(unittest.TestCase):
       self.assertFalse(r.status(self.now+2*10**9))
 
   def test_p4_is_diagnostic_only(self):
-    with tempfile.TemporaryDirectory() as d, patch.object(r, "STATUS", Path(d)/"data.json"), patch.object(r, "P4", Path(d)/"ch.json"):
+    with (tempfile.TemporaryDirectory() as d, patch.object(r, "STATUS", Path(d)/"data.json"),
+          patch.object(r, "SHADOW_STATUS", Path(d)/"shadow.json"), patch.object(r, "P4", Path(d)/"ch.json")):
       now = r.time.monotonic_ns()
       shadow = Shadow()
       signals = {"0x238": {"UI_gpsRoadMatch": 1, "UI_roadClass": 2}, "0x239": {"DAS_virtualLaneWidth": 3.5},
@@ -147,6 +148,11 @@ class TestSpeedPolicy(unittest.TestCase):
       r.write(r.STATUS, {"ns": now, "state": "off"})
       r.publish_p4(shadow, now)
       self.assertFalse(r.P4.exists())
+      r.write(r.SHADOW_STATUS, {"ns": now, "state": "running"})
+      r.publish_p4(shadow, now)
+      self.assertTrue(r.P4.exists())
+      r.P4.unlink()
+      r.SHADOW_STATUS.unlink()
       r.write(r.STATUS, {"ns": now, "state": "waiting"})
       r.publish_p4(shadow, now)
       now = r.time.monotonic_ns()

@@ -1,8 +1,10 @@
+import importlib.util
 import json
+import sys
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace as NS
 
 from openpilot.cereal import messaging
@@ -33,7 +35,7 @@ class TestRoadShadow(unittest.TestCase):
     self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
     self.enterContext(patch("time.time", return_value=1700000000.))
     self.enterContext(patch("time.time_ns", return_value=1700000000000000000))
-    for name in ("CONFIG", "CONFIRM", "STATUS", "P4", "SHADOW_FLAG", "SHADOW_STATUS"):
+    for name in ("CONFIG", "CONFIRM", "STATUS", "P4", "SHADOW_DISABLED", "SHADOW_STATUS"):
       self.enterContext(patch.object(shadow.road, name, self.root / name))
     self.enterContext(patch.object(shadow, "ROOT", self.root))
 
@@ -96,8 +98,97 @@ class TestRoadShadow(unittest.TestCase):
     self.cam.observe(NS(valid=True, logMonoTime=self.t + 1200000000, can=[frame]))
     self.assertEqual(self.tick(12)["access"], 0)
 
+  def test_menu_offroad_logging_and_stale_status(self):
+    class Panel:
+      def __init__(self):
+        self._scroller = Mock()
+
+    state = Mock()
+    state.is_offroad.return_value = True
+    state.params.get_bool.return_value = False
+    def widget(*args, **kwargs):
+      return Mock()
+
+    modules = {
+      "openpilot.selfdrive.ui.ui_state": NS(ui_state=state),
+      "openpilot.system.ui.widgets.scroller": NS(NavScroller=Panel),
+      "openpilot.selfdrive.ui.mici.widgets.button": NS(BigButton=widget, BigToggle=widget, BigMultiToggle=widget),
+    }
+    path = Path(__file__).resolve().parents[3] / "selfdrive/ui/sunnypilot/mici/layouts/road_speed.py"
+    spec = importlib.util.spec_from_file_location("shadow_ui_test", path)
+    layout = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, modules):
+      spec.loader.exec_module(layout)
+    self.enterContext(patch.object(layout.learning, "ROOT", self.root / "learning"))
+    panel = layout.DrivingShadowLayout()
+    panel.refresh()
+    panel.learn_toggle.set_checked.assert_called_with(True)
+    panel.save_learning(False)
+    panel.refresh()
+    panel.learn_toggle.set_checked.assert_called_with(False)
+    panel.save_learning(True)
+    panel.learn_toggle.set_checked.assert_called_with(True)
+    panel.progress["city"].set_value.assert_called_with("等待样本")
+    panel.toggle.set_checked.assert_called_with(True)
+    panel.status.set_value.assert_called_with("已开启 · 等待行程")
+    panel.save(False)
+    panel = layout.DrivingShadowLayout()
+    panel.refresh()
+    panel.toggle.set_checked.assert_called_with(False)
+    panel.save(True)
+    state.params.get_bool.return_value = True
+    panel.refresh()
+    panel.status.set_value.assert_called_with("系统日志已关闭")
+    state.params.get_bool.return_value = False
+    state.is_offroad.return_value = False
+    panel.save(False)
+    panel.toggle.set_enabled.assert_called_with(False)
+    panel.save_learning(False)
+    panel.learn_toggle.set_enabled.assert_called_with(False)
+    self.assertTrue(layout.learning.enabled())
+    self.assertTrue(shadow.road.shadow_enabled())
+    shadow.road.write(shadow.road.SHADOW_STATUS, {"ns": self.t, "last": self.t, "count": 23})
+    with patch("time.monotonic_ns", return_value=self.t):
+      panel.refresh()
+      panel.status.set_value.assert_called_with("记录中 · 23 条")
+    with patch("time.monotonic_ns", return_value=self.t + 3000000000):
+      panel.refresh()
+      panel.status.set_value.assert_called_with("未收到记录状态")
+
+  def test_route_before_second_carparams_message(self):
+    from opendbc.car.structs import CarParams
+
+    gate = shadow.road.TeslaLogRoute()
+    stale = NS(brand="tesla")
+    params = Mock()
+    for raw in (None, b"bad", CarParams.new_message().to_bytes()):
+      params.get.return_value = raw
+      self.assertFalse(gate(True, params, stale))
+    params.get.return_value = CarParams.new_message(brand="tesla").to_bytes()
+    params.get.reset_mock()
+    for _ in range(100):
+      self.assertTrue(gate(True, params, NS(brand="")))
+    params.get.assert_called_once_with("CarParams")
+    for brand, not_car in (("toyota", False), ("tesla", True)):
+      self.assertFalse(gate(False, params, stale))
+      params.get.return_value = CarParams.new_message(brand=brand, notCar=not_car).to_bytes()
+      self.assertFalse(gate(True, params, stale))
+
+  def test_default_on_and_persistent_opt_out(self):
+    self.assertTrue(shadow.road.shadow_enabled())
+    shadow.road.set_shadow_enabled(False)
+    self.assertTrue(shadow.road.SHADOW_DISABLED.is_file())
+    self.assertFalse(shadow.road.shadow_enabled())
+    params = NS(get_bool=lambda _: False)
+    bus = NS(SubMaster=lambda _: None, sub_sock=lambda _: None)
+    shadow.run(params, bus, self.gps)
+    self.assertFalse(shadow.road.SHADOW_STATUS.exists())
+    shadow.road.set_shadow_enabled(True)
+    self.assertTrue(shadow.road.shadow_enabled())
+    self.assertFalse(shadow.road.CONFIG.exists())
+
   def test_record_route_rotation_and_stop(self):
-    shadow.road.SHADOW_FLAG.touch()
+    self.assertTrue(shadow.road.shadow_enabled())
     clock = [self.t]
     def update(_):
       self.sm.logMonoTime = dict.fromkeys(self.sm, clock[0])

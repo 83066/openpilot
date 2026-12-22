@@ -163,8 +163,11 @@ class HudRenderer(Widget):
 
     self._torque_bar.render(rect)
 
-    if self.is_cruise_set:
+    if self.is_cruise_set and self._can_draw_top_icons:
       self._draw_set_speed(rect)
+    else:
+      # An alert owns this area immediately, even halfway through a speed animation.
+      self._set_speed_alpha = self._set_speed_alpha_filter.x = 0.0
 
     self._draw_model_source(rect)
 
@@ -227,7 +230,7 @@ class HudRenderer(Widget):
 
   def _draw_set_speed(self, rect: rl.Rectangle) -> None:
     """Draw the MAX speed indicator box."""
-    alpha = self._set_speed_alpha_filter.update(0 < rl.get_time() - self._set_speed_changed_time < SET_SPEED_PERSISTENCE and self._can_draw_top_icons)
+    alpha = self._set_speed_alpha_filter.update(0 < rl.get_time() - self._set_speed_changed_time < SET_SPEED_PERSISTENCE)
     alpha = self._set_speed_alpha = alpha * (1 - status_fade.weight(UIStatus.DISENGAGED))
     if alpha < 1e-2:
       return

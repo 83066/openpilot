@@ -60,6 +60,7 @@ ALERT_TEXT_ZH = {
   "Pay Attention": "请注意前方路况",
   "Gear not D": "未挂入 D 挡",
   "openpilot Unavailable": "openpilot 暂不可用",
+  "DISENGAGE IMMEDIATELY": "请立即退出辅助驾驶",
   "TAKE CONTROL IMMEDIATELY": "请立即接管车辆",
   "TAKE CONTROL": "请接管车辆",
   "Resume Driving Manually": "请手动恢复驾驶",
@@ -107,7 +108,10 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._alert_text2_label = UnifiedLabel(text="", font_size=ALERT_FONT_SMALL, font_weight=FontWeight.ROMAN, line_height=0.86,
                                            letter_spacing=0.025)
 
+    # Load Chinese glyphs before the first driving alert, including on English devices.
+    self._zh_available = gui_app.has_fallback_font("zh-CHS")
     self._prev_alert: Alert | None = None
+    self._pending_alert: tuple[Alert | None, bool] | None = None
     self._tlssc_last_read = 0.0
     self._tlssc_cached_alert: Alert | None = None
     self._tlssc_last_chime_seq = 0
@@ -133,6 +137,7 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
   def _offroad_transition(self):
     # Don't fade out an alert from the previous onroad session
     self._prev_alert = None
+    self._pending_alert = None
     self._tlssc_last_chime_seq = 0
     self._tlssc_cached_alert = None
     self._p4_park_cached_alert = None
@@ -157,13 +162,15 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     try:
       with open("/dev/shm/tesla_tlssc_ui.json", "r", encoding="utf-8") as f:
         d = json.load(f)
-    except (OSError, ValueError):
+      # The publisher rounds its monotonic timestamp to hundredths of a second.
+      if not isinstance(d, dict) or not -0.01 <= now - float(d["ts"]) <= 1.0:
+        self._tlssc_cached_alert = None
+        return None
+      chime_seq = int(d.get("chime_seq", 0))
+      dist = int(d.get("dist", 0))
+    except (OSError, KeyError, TypeError, ValueError, OverflowError):
       self._tlssc_cached_alert = None
       return None
-    if now - float(d.get("ts", -1e9)) > 1.0:
-      self._tlssc_cached_alert = None
-      return None
-    chime_seq = int(d.get("chime_seq", 0))
     if chime_seq < self._tlssc_last_chime_seq:
       self._tlssc_last_chime_seq = 0
     if chime_seq > self._tlssc_last_chime_seq:
@@ -174,7 +181,6 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
       except OSError:
         pass
     st = d.get("state", "IDLE")
-    dist = int(d.get("dist", 0))
     if st == "STOPPING":
       self._tlssc_cached_alert = Alert(text1=f"红灯减速 {dist}m", text2="", alert_type="tlssc/normal",
                                        size=log.SelfdriveState.AlertSize.small, status=AlertStatus.normal)
@@ -244,8 +250,20 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
       return None
 
   def will_render(self) -> tuple[Alert | None, bool]:
-    alert = _localize_alert(get_alert(ui_state.sm)) or self._get_tlssc_alert() or self._get_p4_parking_alert()
-    return alert or self._prev_alert, alert is None
+    alert = get_alert(ui_state.sm)
+    if self._zh_available:
+      alert = _localize_alert(alert)
+    if alert is None:
+      alert = self._get_tlssc_alert() or self._get_p4_parking_alert()
+      if alert is not None and not self._zh_available:
+        # These local overlays have no source-language version in selfdriveState.
+        title = alert.text1.replace("红灯减速", "Red light").replace("红灯等待", "Stopped at red").replace("绿灯起步", "Green light")
+        title = title.replace("前 ", "Front ").replace("后 ", "Rear ")
+        subtitles = {"绿灯请轻点油门": "Green light: tap accelerator", "注意近距防剐蹭": "Obstacle close", "P4雷达测距": "P4 distance"}
+        alert = replace(alert, text1=title, text2=subtitles.get(alert.text2, alert.text2))
+    # Layout and paint must use the same frame, including parking alerts.
+    self._pending_alert = (alert or self._prev_alert, alert is None)
+    return self._pending_alert
 
   def _icon_helper(self, alert: Alert) -> AlertLayout:
     icon_side = None
@@ -315,7 +333,10 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     return AlertLayout(text_rect, icon_layout)
 
   def _render(self, rect: rl.Rectangle) -> bool:
-    alert = get_alert(ui_state.sm) or self._get_tlssc_alert()
+    alert, fading = self._pending_alert or self.will_render()
+    self._pending_alert = None
+    if fading:
+      alert = None
 
     # Animate fade and slide in/out
     self._alert_y_filter.update(self._rect.y - 50 if alert is None else self._rect.y)
@@ -414,7 +435,7 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
       font_size -= 10
 
     # keep one-line titles on one line next to the confidence ball
-    if '\n' not in alert_text1 and ' ' in alert_text1:
+    if '\n' not in alert_text1 and (' ' in alert_text1 or not alert_text1.isascii()):
       font = gui_app.font(FontWeight.DISPLAY)
       while font_size > ALERT_TITLE_MIN_FONT and \
             measure_text_cached(font, alert_text1, font_size, font_size * ALERT_TITLE_LETTER_SPACING).x > alert_layout.text_rect.width:

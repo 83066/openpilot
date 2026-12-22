@@ -204,6 +204,7 @@ class GuiApplication(GuiApplicationExt):
 
     self._fonts: dict[FontWeight, rl.Font] = {}
     self._fallback_fonts: dict[str, rl.Font] = {}
+    self._failed_fonts: set[str] = set()
     self._font_chars: set[str] = set()
     self._width = width if width is not None else GuiApplication._default_width()
     self._height = height if height is not None else GuiApplication._default_height()
@@ -562,6 +563,7 @@ class GuiApplication(GuiApplicationExt):
     for font in self._fallback_fonts.values():
       rl.unload_font(font)
     self._fallback_fonts = {}
+    self._failed_fonts.clear()
 
     if not PC:
       self._mouse.stop()
@@ -674,32 +676,55 @@ class GuiApplication(GuiApplicationExt):
 
   def fallback_font(self, language: str | None = None) -> rl.Font:
     language = language or multilang.language
-    if language not in self._fallback_fonts:
-      chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS)
-      chars.update(TRANSLATIONS_DIR.joinpath(f"app_{language}.po").read_text(encoding="utf-8"))
-      # Include all custom & mici Chinese UI strings in fallback font atlas
-      _op_root = Path(__file__).resolve().parents[3]
-      _ui_dir = _op_root / "selfdrive" / "ui"
-      _scan_paths = [p for p in _ui_dir.rglob("*.py") if "tests" not in p.parts and not p.name.startswith(".")]
-      for _extra_rel in (
-        "selfdrive/controls/lib/tesla_custom_config.py",
-        "selfdrive/controls/lib/tesla_drive_assist.py",
-      ):
-        _extra_path = _op_root / _extra_rel
-        if _extra_path.exists():
-          _scan_paths.append(_extra_path)
-      for _scan_path in _scan_paths:
-        try:
-          chars.update(ch for ch in _scan_path.read_text(encoding="utf-8", errors="ignore") if ord(ch) >= 128)
-        except (OSError, UnicodeDecodeError):
-          pass
-      codepoints = sorted(map(ord, chars))
-      with as_file(FONT_DIR) as fspath:
-        font = rl.load_font_ex((fspath / NOTO_FONTS[language]).as_posix(), 48,
-                               codepoints, len(codepoints))
-      rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
-      self._fallback_fonts[language] = font
+    if language not in self._fallback_fonts and language not in self._failed_fonts:
+      try:
+        self._fallback_fonts[language] = self._load_fallback_font(language)
+      except (OSError, ValueError, TypeError, KeyError, RuntimeError, OverflowError):
+        cloudlog.exception(f"Cannot load {language} font, keeping the base font")
+        self._failed_fonts.add(language)
+        if language == multilang.language:
+          multilang.use_source_text()
+    if language in self._failed_fonts:
+      return self.font()
     return self._fallback_fonts[language]
+
+  def has_fallback_font(self, language: str) -> bool:
+    self.fallback_font(language)
+    return language in self._fallback_fonts
+
+  def _load_fallback_font(self, language: str) -> rl.Font:
+    chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS)
+    try:
+      chars.update(TRANSLATIONS_DIR.joinpath(f"app_{language}.po").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+      cloudlog.warning(f"Cannot read translation glyphs for {language}")
+    # Include all custom & mici Chinese UI strings in fallback font atlas
+    _op_root = Path(__file__).resolve().parents[3]
+    _ui_dir = _op_root / "selfdrive" / "ui"
+    _scan_paths = [p for p in _ui_dir.rglob("*.py") if "tests" not in p.parts and not p.name.startswith(".")]
+    for _extra_rel in (
+      "selfdrive/controls/lib/tesla_custom_config.py",
+      "selfdrive/controls/lib/tesla_drive_assist.py",
+    ):
+      _extra_path = _op_root / _extra_rel
+      if _extra_path.exists():
+        _scan_paths.append(_extra_path)
+    for _scan_path in _scan_paths:
+      try:
+        chars.update(ch for ch in _scan_path.read_text(encoding="utf-8", errors="ignore") if ord(ch) >= 128)
+      except (OSError, UnicodeDecodeError):
+        pass
+    codepoints = sorted(map(ord, chars))
+    with as_file(FONT_DIR) as fspath:
+      path = fspath / NOTO_FONTS[language]
+      with path.open("rb") as stream:
+        if stream.read(4) not in (b"OTTO", b"\x00\x01\x00\x00"):
+          raise ValueError(f"Invalid font header for {language}")
+      font = rl.load_font_ex(path.as_posix(), 48, codepoints, len(codepoints))
+    if not font.texture.id or font.texture.id == rl.get_font_default().texture.id:
+      raise ValueError(f"Missing font texture for {language}")
+    rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+    return font
 
   @property
   def width(self):
@@ -715,7 +740,10 @@ class GuiApplication(GuiApplicationExt):
     for language, code in multilang.languages.items():
       unifont_chars.update(language)
       if code not in FONT_FALLBACK_LANGUAGES:
-        base_chars.update(TRANSLATIONS_DIR.joinpath(f"app_{code}.po").read_text(encoding="utf-8"))
+        try:
+          base_chars.update(TRANSLATIONS_DIR.joinpath(f"app_{code}.po").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError):
+          cloudlog.warning(f"Cannot read translation glyphs for {code}")
 
     self._font_chars = base_chars
     for font_weight_file in FontWeight:

@@ -173,10 +173,14 @@ class Multilang:
       self._translations, self._plurals = load_translations(po_path)
       self._plural_selector = PLURAL_SELECTORS.get(self._language, lambda n: 0)
       cloudlog.debug(f"Loaded translations for language: {self._language}")
-    except FileNotFoundError:
-      cloudlog.error(f"No translation file found for language: {self._language}, using default.")
-      self._translations = {}
-      self._plurals = {}
+    except (OSError, ValueError, IndexError):
+      cloudlog.exception(f"Cannot read translations for {self._language}")
+      self.use_source_text()
+
+  def use_source_text(self):
+    # Session-only fallback. Preserve the selected language in Params.
+    self._translations = {}
+    self._plurals = {}
 
   def change_language(self, language_code: str) -> None:
     self._params.put("LanguageSetting", language_code, block=True)
@@ -195,8 +199,15 @@ class Multilang:
     return singular if n == 1 else plural
 
   def _load_languages(self):
-    with LANGUAGES_FILE.open(encoding='utf-8') as f:
-      self.languages = json.load(f)
+    try:
+      with LANGUAGES_FILE.open(encoding='utf-8') as f:
+        languages = json.load(f)
+      if not isinstance(languages, dict) or not languages or not all(isinstance(k, str) and isinstance(v, str) for k, v in languages.items()):
+        raise ValueError("Invalid languages.json")
+      self.languages = languages
+    except (OSError, ValueError):
+      cloudlog.exception("Cannot load language list")
+      self.languages = {"English": "en"}
     self.codes = {v: k for k, v in self.languages.items()}
 
     if self._params is not None:

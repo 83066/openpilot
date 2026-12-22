@@ -173,6 +173,55 @@ class PythonProcess(ManagerProcess):
     self.shutting_down = False
 
 
+class UIRecovery:
+  """Recover only the display. Keep the crash visible to selfdrived through soft disable."""
+  DELAYS = (6., 15., 60.)
+
+  def __init__(self):
+    self.attempts = 0
+    self.failed_at: float | None = None
+    self.healthy_since: float | None = None
+
+  def update(self, ui: ManagerProcess, sm, now: float) -> None:
+    proc = ui.proc
+    if ui.name != "ui" or proc is None or ui.shutting_down or not ui.enabled:
+      self.failed_at = self.healthy_since = None
+      return
+    if proc.exitcode is None:
+      self.failed_at = None
+      if self.healthy_since is None:
+        self.healthy_since = now
+      if now - self.healthy_since >= 120.:
+        self.attempts = 0
+      return
+
+    self.healthy_since = None
+    if self.failed_at is None:
+      self.failed_at = now
+      cloudlog.error(f"UI exited pid={proc.pid} code={proc.exitcode} retries={self.attempts}")
+    if self.attempts >= len(self.DELAYS) or now - self.failed_at < self.DELAYS[self.attempts]:
+      return
+    if not sm.updated["deviceState"] or not sm.all_checks(["deviceState"]):
+      return
+    if sm["deviceState"].started:
+      controls = ["selfdriveState", "carControl"]
+      if not all(sm.updated[s] for s in controls) or not sm.all_checks(controls):
+        return
+      if sm["selfdriveState"].enabled or sm["selfdriveState"].active or sm["carControl"].latActive or sm["carControl"].longActive:
+        return
+
+    self.attempts += 1
+    self.failed_at = None
+    cloudlog.warning(f"Restarting UI after exit, attempt {self.attempts}")
+    proc.join(timeout=0)
+    ui.proc = None
+    try:
+      ui.start()
+    except OSError:
+      ui.proc = proc
+      cloudlog.exception("UI restart failed")
+
+
 class DaemonProcess(ManagerProcess):
   """Python process that has to stay running across manager restart.
   This is used for athena so you don't lose SSH access when restarting manager."""

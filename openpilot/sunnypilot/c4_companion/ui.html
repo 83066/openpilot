@@ -157,14 +157,7 @@ function goTab(id,btn){document.querySelectorAll('.page').forEach(p=>p.classList
 let paused=false;
 async function api(path,opt){const r=await fetch(path,opt);
 if(r.status===423 && path==='/api/status') {paused=true; toast("行驶同步关闭，停车后刷新");}
-if(r.status===401 && path==='/api/status'){
-  paused=true;
-  const post=(url,data)=>fetch(url,{method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-  if((await post('/api/pair/start',{})).ok){
-    const code=prompt("请输入 C4 停车主页上的六位配对码");
-    if(code && (await post('/api/pair',{code})).ok) location.reload();
-  }
-}if(!r.ok)throw new Error(await r.text());return r.json();}
+if(!r.ok)throw new Error(await r.text());return r.json();}
 
 async function loadStatus(){
   try{

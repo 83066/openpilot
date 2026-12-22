@@ -97,18 +97,8 @@ class MiciMainLayout(Scroller):
     self._scroller.scroll_to(layout_x, smooth=True)
 
   def _update_pairing(self):
-    request = None if ui_state.started or ui_state.ignition else device.pairing.request
-    if request == self._pair_request:
-      return
-    if self._pair_dialog is not None and gui_app.widget_in_stack(self._pair_dialog):
-      if gui_app.get_active_widget() is not self._pair_dialog:
-        return
-      gui_app.pop_widget()
-    self._pair_request = request
-    self._pair_dialog = None
-    if request:
-      self._pair_dialog = BigDialog("C4 手机配对码", request[0])
-      gui_app.push_widget(self._pair_dialog)
+    # Pairing code popup removed (companion uses direct LAN access).
+    return
 
   def _handle_transitions(self):
     # greet when getting in the car after it's been off for a while

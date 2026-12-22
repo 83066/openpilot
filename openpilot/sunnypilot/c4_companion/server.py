@@ -67,6 +67,7 @@ ACCESS = Access()
 DIAG = Diagnostics()
 _STATE = (0., None)
 _IGNITION = (0., None)
+_CAR_PARKED = (0., None)
 _USB = {}
 _TIMES = deque(maxlen=1200)
 _ROUTES = {}
@@ -89,8 +90,11 @@ def _device_state_time(log_mono_ns):
 
 
 def _parked():
-  ts, ignition = _IGNITION
   now = _now()
+  car_ts, car_parked = _CAR_PARKED
+  if car_parked is True and 0 <= now - car_ts < 2.:
+    return True
+  ts, ignition = _IGNITION
   return ignition is False and 0 <= now - ts < 1 and parked(CompanionHandler.params, _STATE, now)
 
 
@@ -100,9 +104,9 @@ def _require_parked():
 
 
 def _telemetry_loop() -> None:
-  global _STATE, _USB, _IGNITION
+  global _STATE, _USB, _IGNITION, _CAR_PARKED
   try:
-    sm = messaging.SubMaster(["deviceState", "pandaStates", "peripheralState", "drivingModelData"])
+    sm = messaging.SubMaster(["deviceState", "pandaStates", "peripheralState", "drivingModelData", "carState"])
   except Exception:
     cloudlog.exception("companion telemetry unavailable")
     return
@@ -113,13 +117,16 @@ def _telemetry_loop() -> None:
         states = sm["pandaStates"]
         known = sm.valid["pandaStates"] and len(states) and all(str(ps.pandaType) != "unknown" for ps in states)
         _IGNITION = (sm.logMonoTime["pandaStates"] * 1e-9, any(ps.ignitionCan or ps.ignitionLine for ps in states) if known else None)
+      if sm.updated["carState"]:
+        cs = sm["carState"]
+        if sm.valid["carState"]:
+          in_park = str(cs.gearShifter).lower() == "park" and abs(float(cs.vEgo)) < 0.2
+          _CAR_PARKED = (_device_state_time(sm.logMonoTime["carState"]), in_park)
+        else:
+          _CAR_PARKED = (0., None)
       if sm.updated["deviceState"]:
         ds = sm["deviceState"]
         _STATE = (_device_state_time(sm.logMonoTime["deviceState"]), bool(ds.started) if sm.valid["deviceState"] else None)
-      if ACCESS.pin and (not _parked() or time.monotonic() >= ACCESS.until):
-        with ACCESS.lock:
-          if not _parked() or time.monotonic() >= ACCESS.until:
-            ACCESS.cancel()
       if sm.updated["deviceState"]:
         usb = next((d for d in ds.usbState.devices if is_chestnut_usb_id(d.vendorId, d.productId)), None)
         _USB = {"present": usb is not None, "mbps": int(usb.speedMbps) if usb else None,
@@ -575,9 +582,8 @@ class CompanionHandler(BaseHTTPRequestHandler):
     return
 
   def _authenticated(self):
-    cookies = SimpleCookie()
-    cookies.load(self.headers.get("Cookie", ""))
-    return "c4key" in cookies and ACCESS.valid(cookies["c4key"].value)
+    # Direct LAN access without pairing code (kept method for handler compatibility).
+    return True
 
   def _headers(self):
     self.send_header("Cache-Control", "no-store")
@@ -758,20 +764,15 @@ class CompanionHandler(BaseHTTPRequestHandler):
       if not isinstance(body, dict):
         raise ValueError("expected object")
       with ACCESS.lock:
-        _require_parked()
-        if path == "/api/pair/start":
-          ACCESS.issue()
-          result = {"ok": True, "expires_in": max(0, math.ceil(ACCESS.until - time.monotonic()))}
-        elif path == "/api/pair":
-          self._issued = ACCESS.pair(body.get("code"))
+        if path in ("/api/pair/start", "/api/pair", "/api/unpair"):
+          # Pairing code removed; keep endpoints as no-op for older iOS app builds.
           result = {"ok": True}
-        elif not self._authenticated():
-          result = None
         else:
+          _require_parked()
           result = self._write(path, body)
-      self._send_json(result or {"error": "pair required"}, 200 if result is not None else 401)
+      self._send_json(result, 200)
     except PermissionError as e:
-      self._send_json({"error": str(e)}, 403 if path.startswith("/api/pair") and _parked() else 423)
+      self._send_json({"error": str(e)}, 423)
     except (ValueError, FileNotFoundError) as e:
       self._send_json({"error": str(e)}, 400)
     except Exception:

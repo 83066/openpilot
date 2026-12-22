@@ -37,6 +37,7 @@ class CompanionTest(unittest.TestCase):
     s.CompanionHandler.params.get_bool.return_value = True
     s.CompanionHandler.params.get.return_value = None
     s._STATE = s._IGNITION = (s._now(), False)
+    s._CAR_PARKED = (0., None)
     s._DEMAND = time.monotonic() + 5
     s._READY.set()
     s._SNAPSHOT = {"ts": time.time(), "gpu": {"online": False}}
@@ -57,69 +58,31 @@ class CompanionTest(unittest.TestCase):
     result = output.getvalue()
     return int(result.split()[1]), result
 
-  def test_auth(self):
-    self.assertEqual(self.request("status", cookie=False)[0], 401)
+  def test_direct_lan_access_without_pairing(self):
+    self.assertEqual(self.request("status", cookie=False)[0], 200)
     self.assertEqual(self.request("pair/start", {}, False)[0], 200)
-    pin = self.s.ACCESS.pin
-    self.assertIn(b"Set-Cookie: c4key=", self.request("pair", {"code": pin}, False)[1])
-    self.assertEqual(self.request("pair", {"code": pin}, False)[0], 403)
-    self.assertEqual(self.request("unpair", {})[0], 200)
-    self.assertEqual(self.request("status")[0], 401)
+    self.assertFalse(self.s.ACCESS.pin_file.exists())
+    self.assertEqual(self.request("pair", {"code": "000000"}, False)[0], 200)
+    self.assertEqual(self.request("unpair", {}, False)[0], 200)
+    self.assertEqual(self.request("status", cookie=False)[0], 200)
 
-  def test_pair_display(self):
+  def test_tesla_park_gear_allows_access_while_awake(self):
     s = self.s
-    display = PairingDisplay(s.ACCESS.pin_file)
     now = s._now()
-    with patch.object(s, "_now", return_value=now), patch("time.monotonic", return_value=100.), patch("secrets.randbelow", return_value=72):
-      status, response = self.request("pair/start", {}, False)
-      self.assertEqual(status, 200)
-      self.assertNotIn(b"000072", response)
-      display.poll(100., True)
-      self.assertEqual(display.request[0], "000072")
-      self.assertEqual(s.ACCESS.pin_file.stat().st_mode & 0o777, 0o600)
-      self.assertEqual(self.request("pair", {"code": "000073"}, False)[0], 403)
-      first = display.request
-      s.ACCESS.pin_file.unlink()
-      self.assertEqual(self.request("pair/start", {}, False)[0], 200)
-      display.poll(101., True)
-      self.assertEqual(display.request[0], first[0])
-      self.assertEqual(s.ACCESS.attempts, 4)
-      display.poll(102., False)
-      self.assertIsNone(display.request)
-      self.assertEqual(self.request("pair", {"code": first[0]}, False)[0], 200)
-      display.poll(103., True)
-      self.assertIsNone(display.request)
-
-  def test_pair_expiry(self):
-    s = self.s
-    display = PairingDisplay(s.ACCESS.pin_file)
-    with patch.object(s, "_now", return_value=s._now()), patch("time.monotonic", return_value=100.) as clock:
-      self.assertEqual(self.request("pair/start", {}, False)[0], 200)
-      code = s.ACCESS.pin
-      clock.return_value = 180.
-      status, response = self.request("pair/start", {}, False)
-      self.assertEqual(status, 200)
-      self.assertEqual(json.loads(response.split(b"\r\n\r\n")[1])["expires_in"], 10)
-      display.poll(180., True)
-      self.assertEqual(display.request[0], code)
-      clock.return_value = 190.
-      display.poll(190., True)
-      self.assertIsNone(display.request)
-      self.assertEqual(self.request("pair", {"code": code}, False)[0], 403)
-
-  def test_pair_after_suspend(self):
-    s = self.s
-    with patch.object(s, "_now", return_value=125.), patch("time.monotonic", return_value=100.):
-      s._IGNITION = (124.95, False)
-      s._STATE = (s._device_state_time(99_950_000_000), False)
-      self.assertEqual(self.request("pair/start", {}, False)[0], 200)
-      for source in (97_000_000_000, 101_000_000_000):
-        s._STATE = (s._device_state_time(source), False)
-        self.assertEqual(self.request("pair/start", {}, False)[0], 423)
-      s._STATE = (124.95, False)
-      for ignition in (True, None):
-        s._IGNITION = (124.95, ignition)
-        self.assertEqual(self.request("pair/start", {}, False)[0], 423)
+    s._IGNITION = (now, True)
+    s._STATE = (now, True)
+    s._CAR_PARKED = (now, True)
+    self.assertTrue(s._parked())
+    self.assertEqual(self.request("status", cookie=False)[0], 200)
+    self.assertEqual(self.request("dashcam/routes", cookie=False)[0], 200)
+    # Shifting out of Park locks writes and dashcam immediately.
+    s._CAR_PARKED = (now, False)
+    self.assertFalse(s._parked())
+    self.assertEqual(self.request("dashcam/routes", cookie=False)[0], 423)
+    self.assertEqual(self.request("config", {}, False)[0], 423)
+    # Stale Park reading also locks access.
+    s._CAR_PARKED = (now - 3.0, True)
+    self.assertFalse(s._parked())
 
   def test_lockout(self):
     a = self.s.ACCESS
@@ -143,7 +106,7 @@ class CompanionTest(unittest.TestCase):
     for path in ("config", "dashcam/routes", "models"):
       self.assertEqual(self.request(path)[0], 423)
     for path in ("config", "system/reboot", "system/onroad_cycle", "models/select", "models/delete",
-                 "dashcam/delete_route", "pair/start", "drive_sync"):
+                 "dashcam/delete_route", "drive_sync"):
       self.assertEqual(self.request(path, {"confirm": True})[0], 423)
 
   def test_stale(self):

@@ -436,10 +436,6 @@ class Device(DeviceSP):
       self._reset_interactive_timeout()
 
     now = time.monotonic()
-    previous_request = self.pairing.request
-    self.pairing.poll(now, not gui_app.big_ui() and not ui_state.started and not ui_state.ignition)
-    if self.pairing.request and self.pairing.request != previous_request:
-      self._interaction_time = max(self._interaction_time, now + 30.)
     interaction_timeout = now > self._interaction_time
     if interaction_timeout and not self._prev_timed_out:
       for callback in self._interactive_timeout_callbacks:

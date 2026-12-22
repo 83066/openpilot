@@ -1,6 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import requests
 
 from openpilot.sunnypilot.models import mirrors
 
@@ -74,6 +77,26 @@ class TestModelMirrors(unittest.TestCase):
       mirrors._preferred_loaded = False
       mirrors._load_persisted_preferred(100.0, persist_path=pref_file)
       self.assertEqual(mirrors._get_preferred("manifest", now=100.0), 8)
+
+  def test_no_lookups_while_the_dns_servers_are_unreachable(self):
+    mirrors.reset_preferred_cache()
+    self.addCleanup(mirrors.reset_preferred_cache)
+    with patch.object(mirrors.requests, "get", side_effect=requests.ConnectionError("offline")) as get:
+      for host in ("a.example.com", "b.example.com", "a.example.com"):
+        self.assertIsNone(mirrors.resolve_doh(host, now=100.0))
+      self.assertEqual(get.call_count, len(mirrors.DOH_ENDPOINTS))
+      self.assertIsNone(mirrors.resolve_doh("a.example.com", now=100.0 + mirrors.DOH_DOWN_S))
+      self.assertEqual(get.call_count, 2 * len(mirrors.DOH_ENDPOINTS))
+
+  def test_a_name_that_does_not_exist_is_not_an_outage(self):
+    mirrors.reset_preferred_cache()
+    self.addCleanup(mirrors.reset_preferred_cache)
+    answer = MagicMock(status_code=200)
+    answer.json.return_value = {"Status": 3}
+    with patch.object(mirrors.requests, "get", return_value=answer):
+      self.assertIsNone(mirrors.resolve_doh("nx.example.com", now=100.0))
+    self.assertFalse(mirrors.doh_down(100.0))
+
 
 
 if __name__ == "__main__":

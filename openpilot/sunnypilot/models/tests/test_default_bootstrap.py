@@ -11,6 +11,7 @@ from openpilot.sunnypilot.models import default_bootstrap
 from openpilot.sunnypilot.models.default_bootstrap import (CARRY_OVER_KEY, DEFAULT_MODEL_SHORT_NAME, carry_over_picks,
                                                             find_default_bundle, maybe_apply_default_model)
 from openpilot.sunnypilot.models.helpers import REQUIRED_JSON_VERSION
+from openpilot.sunnypilot.system import opc4_model_choices
 
 FM_REF = "b74f5189a74446015c0cf78a4a9f0134a347ae3b"
 
@@ -21,6 +22,9 @@ class FakeBundle:
     self.internalName = internal_name
     self.ref = ref
     self.displayName = display_name or internal_name
+
+  def to_dict(self):
+    return {"ref": self.ref, "internalName": self.internalName}
 
 
 class FakeParams:
@@ -185,3 +189,58 @@ class TestCarryOverPicks:
     carry_over_picks(params, {"qcom": _available_with_fm(), "chestnut": []}, {})
     assert params.get("ModelManager_DownloadRef") is None
     assert params.get(CARRY_OVER_KEY) is None
+
+  def test_a_stand_in_does_not_end_the_wait_for_the_pick(self):
+    slot = stored("stand-in", "NV", REQUIRED_JSON_VERSION)
+    params = FakeParams({QCOM: slot, CARRY_OVER_KEY: {"qcom": {"ref": FM_REF, "internalName": "FM", "fallback": "stand-in"}}})
+    carry_over_picks(params, {"qcom": _available_with_fm(), "chestnut": []}, {})
+    assert params.get("ModelManager_DownloadRef") == FM_REF
+    assert params.get(QCOM) == slot
+    # any other bundle in the slot is the pick itself or a newer one
+    params.put(QCOM, stored("aaaa", "C210M", REQUIRED_JSON_VERSION))
+    carry_over_picks(params, {"qcom": _available_with_fm(), "chestnut": []}, {})
+    assert params.get(CARRY_OVER_KEY) is None
+
+  def test_a_cleared_stand_in_does_not_replace_the_pick(self):
+    params = FakeParams({QCOM: stored("stand-in", "NV"),
+                         CARRY_OVER_KEY: {"qcom": {"ref": FM_REF, "internalName": "FM", "fallback": "stand-in"}}})
+    carry_over_picks(params, {"qcom": [], "chestnut": []}, cleared_by_validation(params))
+    assert params.get(CARRY_OVER_KEY) == {"qcom": {"ref": FM_REF, "internalName": "FM"}}
+
+  def test_a_pick_listed_again_is_queued_again(self, monkeypatch):
+    monkeypatch.setattr(opc4_model_choices, "relist_saved_pick",
+                        lambda source, refs: {"ref": FM_REF, "internalName": "FM"} if source == "qcom" else None)
+    for slot, pending in ((None, {}), (stored("stand-in", "NV", REQUIRED_JSON_VERSION), {"fallback": "stand-in"})):
+      default_bootstrap._carry_over_queued.clear()
+      params = FakeParams({QCOM: slot} if slot else {})
+      carry_over_picks(params, {"qcom": _available_with_fm(), "chestnut": []}, {})
+      assert params.get("ModelManager_DownloadRef") == FM_REF
+      assert params.get(CARRY_OVER_KEY) == {"qcom": {"ref": FM_REF, "internalName": "FM", **pending}}
+
+  def test_a_miss_names_its_list_and_whether_it_is_new(self, monkeypatch):
+    calls = []
+    monkeypatch.setattr(opc4_model_choices, "mark_catalog_missing", lambda source, ref, **kw: calls.append(kw))
+    two, one = [FakeBundle(1, "A", "a"), FakeBundle(2, "B", "b")], [FakeBundle(1, "A", "a")]
+    for bundles, stale in ((two, ()), (two[::-1], ("qcom",)), (one, ())):
+      params = FakeParams({QCOM: stored("gone", "GONE")})
+      carry_over_picks(params, {"qcom": bundles, "chestnut": []}, cleared_by_validation(params), frozenset(stale))
+    assert [c["count"] for c in calls] == [True, False, False]
+    assert calls[0]["catalog_id"] == calls[1]["catalog_id"] != calls[2]["catalog_id"]
+
+
+def test_the_queued_default_is_reported_as_automatic():
+  params = FakeParams()
+  assert maybe_apply_default_model(params, _available_with_fm()) == FM_REF
+  assert maybe_apply_default_model(params, _available_with_fm()) is None
+
+def test_isolated_default_is_not_requeued_until_cooldown_ends(monkeypatch):
+  params = FakeParams()
+  bundles = _available_with_fm()
+  monkeypatch.setattr(default_bootstrap, "is_set_aside", lambda source, raw: source == "qcom" and raw["ref"] == FM_REF)
+  assert maybe_apply_default_model(params, bundles) is None
+  assert not params.get_bool("DefaultModelApplied")
+  carry_over_picks(params, {"qcom": bundles}, {"qcom": stored(FM_REF, "FM")})
+  assert params.get("ModelManager_DownloadRef") is None
+  assert FM_REF not in default_bootstrap._carry_over_queued
+  monkeypatch.setattr(default_bootstrap, "is_set_aside", lambda *_: False)
+  assert maybe_apply_default_model(params, bundles) == FM_REF

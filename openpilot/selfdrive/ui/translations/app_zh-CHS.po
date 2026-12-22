@@ -3317,3 +3317,24 @@ msgstr "已连接"
 
 msgid "Stop"
 msgstr "停止"
+
+msgid "Deep Clear Model Cache"
+msgstr "深度清除模型缓存"
+
+msgid "This will delete downloaded models from the cache except the selected models and the last working model before each. Are you sure?"
+msgstr "这将删除已下载的模型，但保留当前选择的模型和各自的上一个可用备用模型。确定吗？"
+
+msgid "This also deletes the backup models. If a selected model is damaged, nothing is left to fall back on offline. Are you sure?"
+msgstr "这会同时删除历史备用模型。如果当前模型损坏，离线时将没有模型可以回退。确定吗？"
+
+msgid "deep clear cache"
+msgstr "深度清除缓存"
+
+msgid "delete backups"
+msgstr "删除备用模型"
+
+msgid "Also deletes the backup models.\nIf a selected model is damaged, nothing is left to fall back on offline."
+msgstr "同时删除历史备用模型。\n如果当前模型损坏，离线时将没有模型可以回退。"
+
+msgid "Deletes downloaded models to free up space.\nYour selected models and the last working model before each are kept."
+msgstr "删除已下载的模型以释放空间。\n当前选择的模型和各自的上一个可用模型会保留。"

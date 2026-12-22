@@ -53,6 +53,13 @@ def manager_init() -> None:
     params.put_bool("RecordFront", True, block=True)
 
   if not PC:
+    try:
+      from openpilot.sunnypilot.system.opc4_model_choices import restore_model_choices
+      restored = restore_model_choices(params)
+      if restored:
+        cloudlog.info(f"Restored opc4 model choices: {restored}")
+    except Exception:
+      cloudlog.exception("Could not restore opc4 model choices")
     run_migration(params)
     run_migration_zp(params)
     if HARDWARE.get_device_type() == "mici":

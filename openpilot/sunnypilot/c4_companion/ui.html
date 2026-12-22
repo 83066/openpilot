@@ -115,7 +115,7 @@ select{background:var(--card2);color:var(--text);border:1px solid var(--bd);bord
     <div class="card">
       <h2>模型切换（已下载）</h2>
       <div class="row">
-        <div><div class="label">Chestnut 大模型</div><div class="desc">切换后下次进入驾驶模式生效</div></div>
+        <div><div class="label">Chestnut 大模型</div><div class="desc" id="modelHint">请熄火后再切换、下载或删除模型；本机选择会保留，更新不会改成别人的模型</div></div>
         <select id="selBigModel" onchange="selectModel('chestnut', this.value)"></select>
       </div>
       <div class="row">
@@ -165,7 +165,7 @@ async function loadStatus(){
     document.getElementById('connPill').textContent = '已连接';
     document.getElementById('connPill').className = 'pill ok';
     const ds = document.getElementById('driveState');
-    ds.textContent = s.is_offroad ? '停车待机' : '驾驶中';
+    ds.textContent = s.in_park_awake ? 'P 挡停车' : (s.is_offroad ? '停车待机' : '驾驶中');
     ds.className = 'pill ' + (s.is_offroad ? '' : 'ok');
     document.getElementById('mTemp').textContent = `${s.cpu_temp_c ?? '--'}° / ${s.gpu_temp_c ?? '--'}°`;
     document.getElementById('mMem').textContent = `${s.mem_used_pct}% / ${s.disk_free_gb}G`;
@@ -243,25 +243,43 @@ async function togglePreheat(){
   await saveConfig({p4_preheat_enabled: on});
 }
 
+const MODEL_STATES = {downloading:'正在下载', downloaded:'已下载', verified:'校验通过', invalid:'文件异常，选它会重新下载', incomplete:'文件不完整', selected:'已选择', active:'正在运行', fallback:'临时顶替'};
+
 async function loadModels(){
   const m = await api('/api/models');
+  const ready = m.manager_ready !== false;
+  const hint = document.getElementById('modelHint');
+  if(hint) hint.textContent = m.hint || '熄火后才能切换、下载或删除；本机选择会保留，更新不会改成别人的模型';
   [['selBigModel', m.chestnut, m.active_chestnut], ['selSmallModel', m.qcom, m.active_qcom]].forEach(([id, list, act])=>{
     const sel = document.getElementById(id);
     sel.innerHTML = '';
-    list.filter(x=>x.downloaded).forEach(x=>{
+    sel.disabled = !ready;
+    list.filter(x=>x.downloaded || x.ref === act || ['downloading','invalid'].includes(x.state)).forEach(x=>{
       const o = document.createElement('option');
       o.value = x.ref;
-      o.textContent = x.display_name;
+      o.textContent = x.display_name + (MODEL_STATES[x.state] ? ' · ' + MODEL_STATES[x.state] : '');
       if(x.ref === act) o.selected = true;
       sel.appendChild(o);
     });
   });
 }
 
+function parseErr(e){
+  const raw = String(e && e.message ? e.message : e);
+  try{ const obj = JSON.parse(raw); if(obj && obj.error) return String(obj.error); }catch(_){}
+  return raw;
+}
+
 async function selectModel(source, ref){
-  await api('/api/models/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source, ref})});
-  toast('已切换模型');
-  loadStatus();
+  try{
+    const r = await api('/api/models/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source, ref})});
+    toast(r.switched === false ? '文件缺失或异常，正在下载，完成后自动切换' : '已切换模型');
+    loadStatus();
+    loadModels();
+  }catch(e){
+    toast(parseErr(e));
+    loadModels();
+  }
 }
 
 async function sysAction(act, confirmText){

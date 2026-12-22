@@ -26,6 +26,7 @@ from requests.adapters import HTTPAdapter
 PREFERRED_TTL_S = 1800.0
 PERSIST_PREFERRED_TTL_S = 86400.0
 DOH_CACHE_TTL_S = 300.0
+DOH_DOWN_S = 30.0  # both endpoints are plain IPs: neither reachable means there is no internet to resolve names for
 CUSTOM_HF_MIRROR_PATH = "/data/model_hf_mirror"
 CUSTOM_MANIFEST_MIRROR_PATH = "/data/model_manifest_mirror"
 PREFERRED_PERSIST_PATH = "/data/model_mirror_pref.json"
@@ -44,13 +45,16 @@ _lock = threading.Lock()
 _preferred: dict[str, tuple[int, float]] = {}
 _preferred_loaded = False
 _doh_cache: dict[str, tuple[str, float]] = {}
+_doh_lock = threading.Lock()  # one lookup at a time: a wave of mirrors that all fail asks once
+_doh_down_until = 0.0
 
 
 def reset_preferred_cache() -> None:
-  global _preferred_loaded
+  global _preferred_loaded, _doh_down_until
   with _lock:
     _preferred.clear()
     _doh_cache.clear()
+    _doh_down_until = 0.0
     _preferred_loaded = True
 
 
@@ -187,12 +191,24 @@ def resolve_doh(hostname: str, *, now: float | None = None) -> str | None:
   """Resolve an IPv4 A record via AliDNS/DNSPod DoH (direct IP, bypasses UDP-53 DNS pollution)."""
   if _is_ip_or_local(hostname):
     return None
-  ts = time.monotonic() if now is None else now
+  with _doh_lock:
+    return _resolve_doh(hostname, time.monotonic() if now is None else now)
+
+
+def doh_down(now: float | None = None) -> bool:
+  return (time.monotonic() if now is None else now) < _doh_down_until
+
+
+def _resolve_doh(hostname: str, ts: float) -> str | None:
+  global _doh_down_until
   with _lock:
     cached = _doh_cache.get(hostname)
     if cached is not None and ts < cached[1]:
       return cached[0]
+  if doh_down(ts):
+    return None
 
+  unreachable = 0
   for endpoint in DOH_ENDPOINTS:
     try:
       resp = requests.get(endpoint, params={"name": hostname, "type": "A"}, timeout=(3, 4))
@@ -207,8 +223,12 @@ def resolve_doh(hostname: str, *, now: float | None = None) -> str | None:
           with _lock:
             _doh_cache[hostname] = (ip, ts + ttl)
           return ip
+    except requests.RequestException:
+      unreachable += 1
     except Exception:
       continue
+  if unreachable == len(DOH_ENDPOINTS):
+    _doh_down_until = ts + DOH_DOWN_S
   return None
 
 

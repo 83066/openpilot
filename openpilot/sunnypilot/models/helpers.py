@@ -14,6 +14,7 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware.hw import Paths
 from openpilot.selfdrive.modeld.helpers import chestnut_present
+from openpilot.sunnypilot.models.model_files import file_matches
 
 # SET ME TO THE EXACT JSON VERSION WE SET IN SUNNYPILOT_MODELS REPO
 REQUIRED_JSON_VERSION = 21
@@ -26,6 +27,7 @@ ACTIVE_BUNDLE_KEYS = {
   "chestnut": "ModelManager_ActiveBundleChestnut",
 }
 _LAST_VALIDATED_RAW: dict[str, dict | None] = {}
+_UNREADABLE: set[str] = set()
 
 
 def _compute_hash(file_path: str) -> str | None:
@@ -42,8 +44,13 @@ async def verify_file(file_path: str, expected_hash: str) -> bool:
 
 
 def _verify_file(file_path: str, expected_hash: str) -> bool:
-  file_hash = _compute_hash(file_path)
-  return file_hash == expected_hash.lower() if file_hash else False
+  try:
+    return file_matches(file_path, expected_hash)
+  except OSError:  # modeld could not read it either
+    if file_path not in _UNREADABLE:  # asked every tick
+      _UNREADABLE.add(file_path)
+      cloudlog.exception(f"Cannot read model file {file_path}")
+    return False
 
 
 def is_bundle_version_compatible(bundle: dict) -> bool:
@@ -56,19 +63,21 @@ def is_bundle_version_compatible(bundle: dict) -> bool:
 
 
 def _bundle_artifacts(bundle: custom.ModelManagerSP.ModelBundle) -> list[tuple[str, str]]:
+  """Each file the bundle needs and its sha256, "" where the catalog gives none: that file never counts as valid.
+  Empty for jetlink's entries, whose files a Jetson holds."""
   artifacts = []
   for model in getattr(bundle, 'models', []) or []:
     artifact = getattr(model, 'artifact', None)
-    if artifact and getattr(artifact, 'fileName', None) and getattr(artifact, 'downloadUri', None):
-      if sha256 := getattr(artifact.downloadUri, 'sha256', None):
-        artifacts.append((artifact.fileName, sha256))
+    if artifact and getattr(artifact, 'fileName', None):
+      artifacts.append((artifact.fileName, getattr(getattr(artifact, 'downloadUri', None), 'sha256', None) or ""))
   return artifacts
 
 
 def _bundle_is_valid_locally(bundle: custom.ModelManagerSP.ModelBundle) -> bool:
+  """Its files are here and intact. A bundle without files is not: there is nothing to run on this device."""
   model_root = Paths.model_root()
-  return all(_verify_file(os.path.join(model_root, file_name), expected_hash)
-             for file_name, expected_hash in _bundle_artifacts(bundle))
+  artifacts = _bundle_artifacts(bundle)
+  return bool(artifacts) and all(_verify_file(os.path.join(model_root, file_name), expected_hash) for file_name, expected_hash in artifacts)
 
 
 def _matching_bundle(active_bundle: custom.ModelManagerSP.ModelBundle,
@@ -98,7 +107,7 @@ def _bundle_needs_reset(active_bundle: custom.ModelManagerSP.ModelBundle, availa
     if set(_bundle_artifacts(active_bundle)) != set(_bundle_artifacts(matching_bundle)):
       return True
 
-  return check_files and not _bundle_is_valid_locally(active_bundle)
+  return check_files and not _bundle_is_valid_locally(active_bundle)  # also one without any files: a small model needs them
 
 
 def _parse_active_bundle(raw_bundle) -> "custom.ModelManagerSP.ModelBundle | None":
@@ -141,16 +150,14 @@ def _big_files_ready(params: Params, bundle: custom.ModelManagerSP.ModelBundle) 
   """A chestnut pick whose files are not all here, or are being fetched again,
   is not run until the manager has them (ModelManagerSP._fetch_big_model_files):
   stock modeld drives meanwhile, on the small model where the built-in big pkl is
-  left out (zoompilot). Upstream resets the pick instead; keeping it loses nothing. Existence only:
-  this is asked every manager tick, and the manager hashes them once per ref."""
+  left out (zoompilot). Upstream resets the pick instead; keeping it loses nothing. Damaged files are as
+  good as missing. Asked every manager tick, so a file is hashed only after it changed (model_files)."""
   downloading = params.get("ModelManager_DownloadRef")
   if isinstance(downloading, bytes):
     downloading = downloading.decode()
   if downloading == bundle.ref:
     return False
-  model_root = Paths.model_root()
-  artifacts = _bundle_artifacts(bundle)
-  return bool(artifacts) and all(os.path.isfile(os.path.join(model_root, name)) for name, _ in artifacts)
+  return _bundle_is_valid_locally(bundle)
 
 
 def resolve_bundle_by_ref(
@@ -176,10 +183,14 @@ def _validate_active_bundle(params: Params, source: str, available_bundles: list
   if not raw_bundle:
     return None
 
-  if source != "chestnut" and _LAST_VALIDATED_RAW.get(key) == raw_bundle:
-    return None
-
   active_bundle = _parse_active_bundle(raw_bundle)
+  # the bundle was checked, but its files can still go missing or change: a stat each, while they have not
+  if check_files and _LAST_VALIDATED_RAW.get(key) == raw_bundle and active_bundle is not None and _bundle_is_valid_locally(active_bundle):
+    # and the catalog can list other files or another runner under the same ref
+    listed = _matching_bundle(active_bundle, available_bundles or [])
+    if listed is None or not _bundle_needs_reset(active_bundle, [listed], False):
+      return None
+
   if source == "chestnut" and active_bundle is not None and available_bundles and _bundle_needs_reset(active_bundle, available_bundles, False) \
      and (listed := _matching_bundle(active_bundle, available_bundles)) is not None:
     # the catalog lists the big pick under another entry (jetlink's list in place of sunnypilot's, or

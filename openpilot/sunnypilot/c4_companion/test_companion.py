@@ -1,7 +1,9 @@
 """Offline companion tests with stubbed vehicle dependencies and a real HTTP handler."""
+import hashlib
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import time
@@ -11,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from openpilot.sunnypilot.c4_companion.access import Access, PairingDisplay, byte_range
 from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
+from openpilot.sunnypilot.models import model_files
 
 
 def load_server():
@@ -36,6 +39,9 @@ class CompanionTest(unittest.TestCase):
     self.cookie = "c4key=" + s.ACCESS.pair(s.ACCESS.pin)
     s.CompanionHandler.params.get_bool.return_value = True
     s.CompanionHandler.params.get.return_value = None
+    s.get_selected_bundle.return_value = None
+    s._bundle_artifacts.side_effect = lambda bundle: [
+      (m.artifact.fileName, m.artifact.downloadUri.sha256) for m in bundle.models if getattr(m.artifact, "downloadUri", None)]
     s._STATE = s._IGNITION = (s._now(), False)
     s._CAR_PARKED = (0., None)
     s._DEMAND = time.monotonic() + 5
@@ -83,6 +89,26 @@ class CompanionTest(unittest.TestCase):
     # Stale Park reading also locks access.
     s._CAR_PARKED = (now - 3.0, True)
     self.assertFalse(s._parked())
+
+  def test_models_require_offroad_even_in_tesla_park(self):
+    s = self.s
+    now = s._now()
+    s._IGNITION = (now, True)
+    s._STATE = (now, True)
+    s._CAR_PARKED = (now, True)
+    s.CompanionHandler.params.get_bool.side_effect = lambda key: key != "IsOffroad"
+    self.assertTrue(s._parked())
+    self.assertEqual(self.request("models", cookie=False)[0], 200)
+    self.assertEqual(self.request("models/select", {"source": "chestnut", "ref": "abc"}, False)[0], 400)
+    self.assertEqual(self.request("models/delete", {"source": "chestnut", "file_name": "a.pkl"}, False)[0], 400)
+    s._STATE = (now, False)
+    s.CompanionHandler.params.get_bool.side_effect = None
+    s.CompanionHandler.params.get_bool.return_value = True
+    for ignition, error in ((True, "请熄火后再管理模型"), (False, "model catalog not cached")):
+      s._IGNITION = (now, ignition)
+      with self.assertRaises(ValueError) as raised:
+        s._select_model(s.CompanionHandler.params, "chestnut", "abc")
+      self.assertEqual(str(raised.exception), error)
 
   def test_lockout(self):
     a = self.s.ACCESS
@@ -214,6 +240,232 @@ class CompanionTest(unittest.TestCase):
     d.sample(dict(status, ts=now+31), {"present": False})
     self.assertEqual(d.counts["disconnect"], 1)
     self.assertEqual(len(json.loads(next(self.root.glob("gpu-*.json")).read_text())["samples"]), 3)
+
+  def test_select_model_validates_all_artifacts_and_refreshes_runner(self):
+    from types import SimpleNamespace
+    s = self.s
+    model_dir = self.root / "models"
+    model_dir.mkdir()
+    (model_dir / "a.pkl").write_bytes(b"ok")
+    target = SimpleNamespace(
+      ref="big-a",
+      displayName="Big A",
+      models=[
+        SimpleNamespace(artifact=SimpleNamespace(fileName=name, downloadUri=SimpleNamespace(sha256=hashlib.sha256(b"ok").hexdigest())))
+        for name in ("a.pkl", "b.pkl")
+      ],
+      to_dict=lambda: {"ref": "big-a"},
+    )
+    params = Mock()
+    params.get.side_effect = lambda k: {"bundles": []} if "ModelsCache" in k else None
+    params.get_bool.return_value = True
+    s.CompanionHandler.params = params
+    with patch.object(s, "ACTIVE_BUNDLE_KEYS", {"chestnut": "ModelManager_ActiveBundleChestnut", "qcom": "ModelManager_ActiveBundle"}), \
+         patch.object(s.Paths, "model_root", return_value=str(model_dir)), \
+         patch.object(s.ModelParser, "parse_models", return_value=[target]), \
+         patch.object(s, "record_manual_choice") as snap, \
+         patch.object(s, "get_active_model_runner") as refresh:
+      # Missing second artifact -> queues download instead of switching to broken bundle.
+      res = s._select_model(params, "chestnut", "big-a")
+      self.assertFalse(res["switched"])
+      self.assertTrue(res["downloading"])
+      snap.assert_not_called()
+      refresh.assert_not_called()
+
+      # Both artifacts present & valid -> switches, records manual choice, and refreshes runner cache.
+      (model_dir / "b.pkl").write_bytes(b"ok")
+      res2 = s._select_model(params, "chestnut", "big-a")
+      self.assertTrue(res2["switched"])
+      snap.assert_called_once_with(params, "chestnut", model_root=str(model_dir))
+      refresh.assert_called_once_with(params, force_check=True)
+
+  def test_delete_model_protects_secondary_cross_source_and_downloading(self):
+    from types import SimpleNamespace
+    s = self.s
+    model_dir = self.root / "models"
+    model_dir.mkdir()
+    for name in ("big_main.pkl", "big_aux.pkl", "small_dl.onnx", "unused.pkl"):
+      (model_dir / name).write_bytes(b"1234")
+    big_active = SimpleNamespace(models=[
+      SimpleNamespace(artifact=SimpleNamespace(fileName="big_main.pkl")),
+      SimpleNamespace(artifact=SimpleNamespace(fileName="big_aux.pkl")),
+    ])
+    params = Mock()
+    params.get_bool.return_value = True
+    params.get.side_effect = lambda k: (
+      "dl-ref" if k == "ModelManager_DownloadRef" else
+      {"bundles": [{"ref": "dl-ref", "models": [{"artifact": {"file_name": "small_dl.onnx"}}]}]}
+      if k == "ModelManager_ModelsCache" else None
+    )
+    s.CompanionHandler.params = params
+    with patch.object(s.Paths, "model_root", return_value=str(model_dir)), \
+         patch.object(s, "get_selected_bundle", side_effect=lambda _p, src: big_active if src == "chestnut" else None), \
+         patch.object(s, "forget_file") as forget:
+      for protected in ("big_aux.pkl", "big_main.pkl", "small_dl.onnx"):
+        with self.assertRaises(ValueError):
+          s._delete_model(params, "qcom", protected)
+      res = s._delete_model(params, "chestnut", "unused.pkl")
+      self.assertTrue(res["ok"])
+      self.assertFalse((model_dir / "unused.pkl").exists())
+      forget.assert_called_once_with("unused.pkl")
+
+  def _select_setup(self, content=b"ok"):
+    import hashlib
+    from types import SimpleNamespace
+    s = self.s
+    root = self.root / "models"
+    root.mkdir()
+    (root / "a.pkl").write_bytes(content)
+    uri = SimpleNamespace(sha256=hashlib.sha256(b"ok").hexdigest())
+    target = SimpleNamespace(ref="a", displayName="A", to_dict=lambda: {"ref": "a"},
+                             models=[SimpleNamespace(artifact=SimpleNamespace(fileName="a.pkl", downloadUri=uri))])
+    params = Mock()
+    params.get.side_effect = lambda k: {"bundles": []} if "ModelsCache" in k else None
+    params.get_bool.return_value = True
+    s.CompanionHandler.params = params
+    for p in (patch.object(s.Paths, "model_root", return_value=str(root)), patch.object(s.ModelParser, "parse_models", return_value=[target]),
+              patch.object(s, "record_manual_choice"), patch.object(s, "get_active_model_runner")):
+      p.start()
+      self.addCleanup(p.stop)
+    return params, root
+
+  def test_the_list_tells_the_states_of_a_model_apart(self):
+    from types import SimpleNamespace
+    s = self.s
+    root = self.root / "models"
+    root.mkdir()
+    good = hashlib.sha256(b"ok").hexdigest()
+    for name in ("ok", "slot", "bad", "new"):
+      (root / f"{name}.pkl").write_bytes(b"no" if name == "bad" else b"ok")
+    refs = ("ok", "slot", "bad", "new", "absent", "coming")
+    catalog = {"bundles": [{"ref": r, "models": [{"artifact": {"file_name": f"{r}.pkl", "download_uri": {"sha256": good}}}]} for r in refs]}
+    values = {"ModelManager_ModelsCache": catalog, "ModelManager_DownloadRef": "coming"}
+    params = Mock()
+    params.get.side_effect = values.get
+    params.get_bool.return_value = False
+    def states():
+      with patch.object(s.threading, "Thread") as thread:
+        listed = s._list_models(params)["qcom"]
+      if thread.called:
+        s._VERIFY_LOCK.release()
+      self.unchecked = [Path(f[0]).stem for f in thread.call_args.kwargs["args"][0]] if thread.called else []
+      return {m["ref"]: m["state"] for m in listed}, {m["ref"]: m["downloaded"] for m in listed}
+    with patch.object(s.Paths, "model_root", return_value=str(root)), \
+         patch.object(model_files, "HASHES_PATH", self.root / "hashes.json"), patch.object(model_files, "_hashes", None), \
+         patch.object(s, "get_selected_bundle", side_effect=lambda _p, src: SimpleNamespace(ref="slot") if src == "qcom" else None), \
+         patch.object(s, "_offroad_models_ready", return_value=True):
+      state, _ = states()
+      self.assertEqual(state, {"ok": "downloaded", "slot": "selected", "bad": "downloaded", "new": "downloaded",
+                               "absent": "not_downloaded", "coming": "downloading"})
+      self.assertEqual(sorted(self.unchecked), ["bad", "new", "ok", "slot"])
+      s._VERIFY_LOCK.acquire()
+      s._verify_files([(str(root / f"{n}.pkl"), good) for n in ("ok", "slot", "bad")])
+      state, downloaded = states()
+      self.assertEqual({k: state[k] for k in ("ok", "bad", "new")}, {"ok": "verified", "bad": "invalid", "new": "downloaded"})
+      self.assertFalse(downloaded["bad"], "an app that knows no states must not offer it as downloaded")
+      self.assertEqual(self.unchecked, ["new"])
+      values["ModelManager_CarryOver"] = {"qcom": {"ref": "mine", "fallback": "slot"}}
+      self.assertEqual(states()[0]["slot"], "fallback")
+      s._STATE = (s._now(), True)
+      self.assertEqual(states()[0]["slot"], "fallback", "no model messages: nothing drives")
+      s._TELEM_CACHE["exec_ts"] = s._now()
+      self.addCleanup(s._TELEM_CACHE.pop, "exec_ts", None)
+      self.assertEqual(states()[0]["slot"], "active")
+      params.get_bool.side_effect = lambda k: k == "ChestnutActive"
+      self.assertEqual(states()[0]["slot"], "fallback", "the big model is driving")
+      # when modeld falls back to an earlier verified model 'ok', 'ok' must show as active and 'slot' not
+      runtime_file = self.root / "opc4_active_model.json"
+      live = {"source": "qcom", "ref": "ok", "display_name": "OK", "fallback": True, "fallback_reason": "small_verify_failed",
+              "ts": time.time(), "mono": time.monotonic(), "pid": os.getpid()}
+      runtime_file.write_text(json.dumps(live))
+      with patch.object(s, "ACTIVE_MODEL_STATE_PATH", runtime_file):
+        st, _ = states()
+        self.assertEqual(st["ok"], "active")
+        self.assertEqual(st["slot"], "fallback")
+        # what a dead or replaced modeld, or one from before this format, left behind says nothing
+        for stale in ({"mono": time.monotonic() - 10}, {"mono": time.monotonic() + 60}, {"mono": None}, {"pid": 2 ** 22 + 1}, {"pid": None}):
+          runtime_file.write_text(json.dumps({**live, "source": "chestnut", **stale}))
+          self.assertIsNone(s._read_running_model(True), stale)
+        s._TELEM_CACHE["exec_ts"] = s._now() - 10
+        params.get_bool.side_effect = lambda k: False
+        self.assertNotIn("active", states()[0].values())
+
+  def test_the_list_says_when_the_small_pick_failed(self):
+    s = self.s
+    params = Mock()
+    params.get.return_value = None
+    params.get_bool.return_value = False
+    for ready, failed, words in ((True, None, ()), (False, None, ("熄火",)), (True, {"ref": "a", "displayName": "Alpha"}, ("Alpha", "重新选择")),
+                                 (False, {"ref": "a"}, ("熄火", "小模型 a "))):
+      with patch.object(s, "_offroad_models_ready", return_value=ready), patch.object(s, "get_selected_bundle", return_value=None), \
+           patch.object(s, "failed_pick", return_value=failed):
+        hint = s._list_models(params)["hint"]
+      self.assertEqual(hint is None, not words)
+      for word in words:
+        self.assertIn(word, hint)
+
+  def test_the_file_check_stops_when_the_car_starts(self):
+    s = self.s
+    s._VERIFY_LOCK.acquire()
+    with patch.object(s, "_offroad_models_ready", side_effect=[True, False]), patch.object(s, "file_matches") as check:
+      s._verify_files([("a", ""), ("b", "")])
+    check.assert_called_once()
+    self.assertFalse(s._VERIFY_LOCK.locked())
+
+  def test_select_checks_the_content(self):
+    params, _ = self._select_setup(b"no")
+    self.assertFalse(self.s._select_model(params, "qcom", "a")["switched"])
+    self.assertEqual([c.args[0] for c in params.put.call_args_list], ["ModelManager_DownloadRef"])
+
+  def test_select_refuses_a_file_it_cannot_read(self):
+    params, _ = self._select_setup()
+    with patch.object(self.s, "file_matches", side_effect=OSError(5, "Input/output error")):
+      with self.assertRaisesRegex(ValueError, "读取模型文件失败.*Input/output error"):
+        self.s._select_model(params, "qcom", "a")
+    params.put.assert_not_called()
+
+  def test_models_wait_for_the_ignition_itself(self):
+    # the panda reports ignition before deviceState.started and IsOffroad follow
+    s = self.s
+    s.CompanionHandler.params.get_bool.return_value = True
+    for ignition, age, ready in ((False, 0, True), (True, 0, False), (None, 0, False), (False, 1.5, False)):
+      s._STATE = s._CAR_PARKED = (s._now(), False)
+      s._IGNITION = (s._now() - age, ignition)
+      self.assertEqual(s._offroad_models_ready(), ready, (ignition, age))
+
+  def test_a_start_during_the_file_check_stops_the_switch_and_the_delete(self):
+    s = self.s
+    params, root = self._select_setup()
+    def started(*_):
+      s._IGNITION = (s._now(), True)
+      return True
+    with patch.object(s, "file_matches", side_effect=started), self.assertRaises(ValueError):
+      s._select_model(params, "qcom", "a")
+    params.put.assert_not_called()
+    s._IGNITION = (s._now(), False)
+    with patch.object(s, "_protected_model_files", side_effect=lambda _p: started() and set()), self.assertRaises(ValueError):
+      s._delete_model(params, "qcom", "a.pkl")
+    self.assertTrue((root / "a.pkl").exists())
+
+  def test_manager_ready_and_in_park_awake_consistency(self):
+    s = self.s
+    now = s._now()
+    s._IGNITION = (now, True)
+    s._STATE = (now, True)
+    s._CAR_PARKED = (now, True)
+    s.CompanionHandler.params.get_bool.return_value = True
+    # Even if IsOffroad param lags True, started=True must report manager_ready=False and in_park_awake=True.
+    self.assertFalse(s._offroad_models_ready())
+    code, resp = self.request("status", cookie=False)
+    self.assertEqual(code, 200)
+    body = json.loads(resp.split(b"\r\n\r\n", 1)[1])
+    self.assertTrue(body["is_offroad"])
+    self.assertFalse(body["models_ready"])
+    self.assertTrue(body["in_park_awake"])
+    code_m, resp_m = self.request("models", cookie=False)
+    self.assertEqual(code_m, 200)
+    body_m = json.loads(resp_m.split(b"\r\n\r\n", 1)[1])
+    self.assertFalse(body_m["manager_ready"])
 
 
 if __name__ == "__main__":

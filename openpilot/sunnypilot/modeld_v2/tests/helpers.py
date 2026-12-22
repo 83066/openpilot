@@ -39,7 +39,8 @@ class DummyModel:
 
 
 class DummyBundle:
-  def __init__(self, is_20hz=False, models=None, generation=10):
+  def __init__(self, is_20hz=False, models=None, generation=10, ref='dummy'):
+    self.ref = self.displayName = ref
     self.overrides = [DummyOverride('lat', '.1'), DummyOverride('long', '.3')]
     self.generation = generation
     self.is20hz = is_20hz

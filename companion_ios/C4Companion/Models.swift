@@ -158,12 +158,19 @@ struct C4ModelsResponse: Codable, Equatable {
   let qcom: [C4ModelEntry]
   let activeChestnut: String?
   let activeQcom: String?
+  let managerReady: Bool?
+  let hint: String?
 
   enum CodingKeys: String, CodingKey {
-    case chestnut, qcom
+    case chestnut, qcom, hint
     case activeChestnut = "active_chestnut"
     case activeQcom = "active_qcom"
+    case managerReady = "manager_ready"
   }
+}
+
+struct C4SelectResponse: Decodable {
+  let switched: Bool?
 }
 
 struct C4ModelEntry: Codable, Identifiable, Equatable {
@@ -174,9 +181,27 @@ struct C4ModelEntry: Codable, Identifiable, Equatable {
   let fileName: String?
   let downloaded: Bool
   let sizeMb: Double?
+  let state: String?
+
+  /// Older C4 software sends no state.
+  var stateText: String? {
+    switch state {
+    case "downloading": return "正在下载"
+    case "downloaded": return "已下载"
+    case "verified": return "校验通过"
+    case "invalid": return "文件异常，点按重新下载"
+    case "incomplete": return "文件不完整"
+    case "selected": return "已选择"
+    case "active": return "正在运行"
+    case "fallback": return "临时顶替"
+    default: return nil
+    }
+  }
+
+  var isListed: Bool { downloaded || state == "downloading" || state == "invalid" }
 
   enum CodingKeys: String, CodingKey {
-    case ref, generation, downloaded
+    case ref, generation, downloaded, state
     case displayName = "display_name"
     case fileName = "file_name"
     case sizeMb = "size_mb"

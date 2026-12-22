@@ -11,7 +11,9 @@ while the Default big model drives.
 """
 from __future__ import annotations
 
+import hashlib
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -85,7 +87,7 @@ class TestPickKeptDefaultDrives(OpenpilotTestCase):
       'index': 13, 'short_name': 'CTV3M', 'display_name': 'Cinque Terre V3', 'generation': '12',
       'environment': 'development', 'runner': 'tinygrad', 'is_20hz': True, 'ref': REF,
       'minimum_selector_version': str(helpers.REQUIRED_JSON_VERSION),
-      'models': [{'type': 'supercombo', 'artifact': {'file_name': 'ctv3.pkl', 'download_uri': {'url': 'x', 'sha256': 's'}}}],
+      'models': [{'type': 'supercombo', 'artifact': {'file_name': 'ctv3.pkl', 'download_uri': {'url': 'x', 'sha256': hashlib.sha256(b'model').hexdigest()}}}],
     })
     self.params = {helpers.ACTIVE_BUNDLE_KEYS['chestnut']: bundle.to_dict()}
     store = SimpleNamespace(get=lambda k, *a, **kw: self.params.get(k))
@@ -102,13 +104,14 @@ class TestPickKeptDefaultDrives(OpenpilotTestCase):
     self.assertIn(helpers.ACTIVE_BUNDLE_KEYS['chestnut'], self.params)
 
   def test_the_pick_drives_once_its_files_are_here(self):
-    import os
-    open(os.path.join(self.root, 'ctv3.pkl'), 'wb').close()
+    path = Path(self.root, 'ctv3.pkl')
+    path.write_bytes(b'')
+    self.assertIsNone(self.active(), "an empty or damaged file is as good as none")
+    path.write_bytes(b'model')
     self.assertEqual(self.active().ref, REF)
 
   def test_a_pick_being_fetched_again_drives_the_default(self):
-    import os
-    open(os.path.join(self.root, 'ctv3.pkl'), 'wb').close()
+    Path(self.root, 'ctv3.pkl').write_bytes(b'model')
     self.params['ModelManager_DownloadRef'] = REF
     self.assertIsNone(self.active())
 

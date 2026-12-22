@@ -156,8 +156,11 @@ class TestTheDevice(OpenpilotTestCase):
       path = Adapter().warp_path(camera.width, camera.height, *MEDMODEL_INPUT_SIZE)
       self.assertEqual(path, Path(BASEDIR) / 'openpilot/selfdrive/modeld/models' /
                        f'driving_warp_{camera.width}x{camera.height}_tinygrad.pkl')
-    sconscript = (Path(BASEDIR) / 'openpilot/selfdrive/modeld/SConscript').read_text()
-    self.assertIn('File(f"models/driving_warp_{cam_w}x{cam_h}_tinygrad.pkl")', sconscript)
+      # this branch ships them built, in place of the SConscript that builds them
+      self.assertGreater(path.stat().st_size, 0)
+    sconscript = Path(BASEDIR) / 'openpilot/selfdrive/modeld/SConscript'
+    if sconscript.exists():
+      self.assertIn('File(f"models/driving_warp_{cam_w}x{cam_h}_tinygrad.pkl")', sconscript.read_text())
 
 
 class TestModeld(OpenpilotTestCase):

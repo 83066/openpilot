@@ -90,6 +90,12 @@ class ModelsLayout(Widget):
       action_item=NoElideButtonAction(lambda: tr("CLEARING...") if self._clearing else tr("CLEAR")),
       callback=self._clear_cache
     )
+    self.deep_clear_item = ListItemSP(
+      title=tr("Deep Clear Model Cache"),
+      description="",
+      action_item=NoElideButtonAction(lambda: tr("CLEARING...") if self._clearing else tr("CLEAR")),
+      callback=lambda: self._clear_cache(deep=True)
+    )
 
     self.cancel_download_item = button_item(lambda: tr("Cancel Verification") if self._verifying else tr("Cancel Download"),
                                             tr("Cancel"), "",
@@ -129,7 +135,7 @@ class ModelsLayout(Widget):
     # as the comma 4 panel: jetlink and big model smoothing just before refresh
     self.items = [self.small_model_item, self.big_model_item, self.cancel_download_item, self.download_item,
                   self.blendful_toggle, self.lane_turn_value_control, self.delay_control, self.camera_offset,
-                  self.accelerator_link_item, self.big_smoothing_toggle, self.refresh_item, self.clear_cache_item]
+                  self.accelerator_link_item, self.big_smoothing_toggle, self.refresh_item, self.clear_cache_item, self.deep_clear_item]
     self._refresh_accelerator_items()
 
   @staticmethod
@@ -162,13 +168,17 @@ class ModelsLayout(Widget):
   def calculate_cache_size():
     return model_cache_size_mb()
 
-  def _clear_cache(self):
+  def _clear_cache(self, deep=False):
     def _callback(response):
       if response == DialogResult.CONFIRM:
+        if deep:
+          from openpilot.sunnypilot.system.opc4_model_choices import forget_fallbacks
+          forget_fallbacks()
         ui_state.params.put_bool("ModelManager_ClearCache", True)
 
-    dialog = ConfirmDialog(tr("This will delete ALL downloaded models from the cache except the currently active model. Are you sure?"),
-                           tr("Clear Cache"), callback=_callback)
+    text = tr("This also deletes the backup models. If a selected model is damaged, nothing is left to fall back on offline. Are you sure?") if deep else \
+           tr("This will delete downloaded models from the cache except the selected models and the last working model before each. Are you sure?")
+    dialog = ConfirmDialog(text, tr("Clear Cache"), callback=_callback)
     gui_app.push_widget(dialog)
 
   def _refresh_models(self):
@@ -323,6 +333,8 @@ class ModelsLayout(Widget):
     if selected_ref == "Default":
       if self._selection_source in ACTIVE_BUNDLE_KEYS:
         ui_state.params.remove(ACTIVE_BUNDLE_KEYS[self._selection_source])
+        from openpilot.sunnypilot.system.opc4_model_choices import remember_default
+        remember_default(self._selection_source, params=ui_state.params)
       return
     if selected_bundle := self._resolve_selected_bundle(selected_ref):
       ui_state.params.put("ModelManager_DownloadRef", selected_bundle.ref)
@@ -414,6 +426,7 @@ class ModelsLayout(Widget):
 
     # manager is offroad-only, so an onroad clear would never be serviced
     self.clear_cache_item.action_item.set_enabled(offroad and not self._downloading and not self._clearing)
+    self.deep_clear_item.action_item.set_enabled(offroad and not self._downloading and not self._clearing)
 
     # manager is offroad-only, so a refresh queued onroad would never be serviced
     self._refreshing = refresh_in_progress(self._refresh_start)

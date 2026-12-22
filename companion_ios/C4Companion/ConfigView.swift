@@ -119,15 +119,22 @@ struct ConfigView: View {
           .foregroundStyle(Theme.textPrimary)
 
         if let m = store.models {
-          let bigs = m.chestnut.filter { $0.downloaded }
-          let smalls = m.qcom.filter { $0.downloaded }
+          let canManage = m.managerReady ?? true
+          let bigs = m.chestnut.filter { $0.isListed || $0.ref == m.activeChestnut }
+          let smalls = m.qcom.filter { $0.isListed || $0.ref == m.activeQcom }
+
+          if let hint = m.hint, !hint.isEmpty {
+            Text(hint)
+              .font(.system(size: 12, weight: .medium))
+              .foregroundStyle(Theme.amber)
+          }
 
           VStack(alignment: .leading, spacing: 8) {
             Text("Chestnut GPU 大模型")
               .font(.system(size: 12, weight: .semibold))
               .foregroundStyle(Theme.textSecondary)
             ForEach(bigs) { item in
-              modelRow(item: item, active: item.ref == m.activeChestnut, source: "chestnut")
+              modelRow(item: item, active: item.ref == m.activeChestnut, source: "chestnut", canManage: canManage)
             }
           }
 
@@ -138,7 +145,7 @@ struct ConfigView: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.textSecondary)
               ForEach(smalls) { item in
-                modelRow(item: item, active: item.ref == m.activeQcom, source: "qcom")
+                modelRow(item: item, active: item.ref == m.activeQcom, source: "qcom", canManage: canManage)
               }
             }
           }
@@ -147,14 +154,17 @@ struct ConfigView: View {
             .font(.system(size: 13))
             .foregroundStyle(Theme.textSecondary)
         }
+        Text("P 档且车辆仍唤醒时可以查看模型。切换、下载或删除需要熄火，等 C4 回到停车主页。本机已选模型会保留，拉取或更新软件不会改成别人的模型。")
+          .font(.system(size: 12))
+          .foregroundStyle(Theme.textSecondary)
       }
     }
   }
 
-  private func modelRow(item: C4ModelEntry, active: Bool, source: String) -> some View {
+  private func modelRow(item: C4ModelEntry, active: Bool, source: String, canManage: Bool = true) -> some View {
     HStack(spacing: 10) {
       Button {
-        if !active {
+        if (!active || item.state == "invalid") && canManage {
           Task { await store.selectModel(source: source, ref: item.ref, name: item.displayName) }
         }
       } label: {
@@ -164,9 +174,9 @@ struct ConfigView: View {
               .font(.system(size: 14, weight: active ? .semibold : .regular))
               .foregroundStyle(Theme.textPrimary)
               .lineLimit(1)
-            Text("gen \(item.generation ?? 12) · \(Int(item.sizeMb ?? 0)) MB\(active ? " · 当前使用" : "")")
+            Text("gen \(item.generation ?? 12) · \(Int(item.sizeMb ?? 0)) MB\((item.stateText ?? (active ? "当前使用" : nil)).map { " · " + $0 } ?? "")")
               .font(.system(size: 11))
-              .foregroundStyle(active ? Theme.accent : Theme.textSecondary)
+              .foregroundStyle(item.state == "invalid" ? Theme.red : active ? Theme.accent : Theme.textSecondary)
           }
           Spacer()
           Image(systemName: active ? "checkmark.circle.fill" : "circle")
@@ -175,8 +185,10 @@ struct ConfigView: View {
         }
       }
       .buttonStyle(.plain)
+      .disabled(!canManage && !active)
+      .opacity(canManage || active ? 1.0 : 0.55)
 
-      if !active, item.fileName != nil {
+      if !active, canManage, item.fileName != nil {
         Button {
           store.hapticLight()
           modelToDelete = (source, item)

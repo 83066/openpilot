@@ -125,15 +125,20 @@ class ModelsLayoutMici(NavScroller):
 
     self.clear_cache_btn = BigButton(tr("clear cache"), value=f"{model_cache_size_mb():.1f} MB",
                                      description=tr("Deletes downloaded models to free up space.\n" +
-                                                    "Your selected small and big models are kept."))
+                                                    "Your selected models and the last working model before each are kept."))
     self.clear_cache_btn.set_click_callback(self._confirm_clear_cache)
+    self.deep_clear_btn = BigButton(tr("deep clear cache"),
+                                    description=tr("Also deletes the backup models.\n" +
+                                                   "If a selected model is damaged, nothing is left to fall back on offline."))
+    self.deep_clear_btn.set_click_callback(lambda: self._confirm_clear_cache(deep=True))
     self._cache_size_time = 0.0
 
     self._options = ModelOptions()
     self.blendful_toggle = self._options.lane_center
 
     self.main_items = [self.current_model_info, self.select_model_btn, self.cancel_download_btn, self.blendful_toggle,
-                       *self._options.items, self.link_toggle, self._options.big_smoothing, self.refresh_btn, self.clear_cache_btn]
+                       *self._options.items, self.link_toggle, self._options.big_smoothing, self.refresh_btn, self.clear_cache_btn,
+                       self.deep_clear_btn]
     self._scroller.add_widgets(self.main_items)
 
   @property
@@ -209,12 +214,20 @@ class ModelsLayoutMici(NavScroller):
 
   def _select_default(self, source):
     ui_state.params.remove(ACTIVE_BUNDLE_KEYS[source])
+    from openpilot.sunnypilot.system.opc4_model_choices import remember_default
+    remember_default(source, params=ui_state.params)
     self._pop_to_main()
 
-  def _confirm_clear_cache(self):
+  def _confirm_clear_cache(self, deep=False):
+    def clear():
+      if deep:
+        from openpilot.sunnypilot.system.opc4_model_choices import forget_fallbacks
+        forget_fallbacks()
+      ui_state.params.put_bool("ModelManager_ClearCache", True)
+
     icon = gui_app.texture("icons_mici/settings/network/new/trash.png", 54, 64)
-    gui_app.push_widget(BigConfirmationDialog(f"{tr('slide to')}\n{tr('clear cache')}", icon,
-                                              lambda: ui_state.params.put_bool("ModelManager_ClearCache", True), red=True))
+    gui_app.push_widget(BigConfirmationDialog(f"{tr('slide to')}\n{tr('delete backups') if deep else tr('clear cache')}", icon,
+                                              clear, red=True))
 
   def _refresh_models(self):
     refresh_model_list()
@@ -275,6 +288,7 @@ class ModelsLayoutMici(NavScroller):
     # manager is offroad-only, so an onroad clear would never be serviced
     clearing = ui_state.params.get_bool("ModelManager_ClearCache")
     self.clear_cache_btn.set_enabled(ui_state.is_offroad() and not is_downloading and not clearing)
+    self.deep_clear_btn.set_enabled(ui_state.is_offroad() and not is_downloading and not clearing)
     if clearing:
       self.clear_cache_btn.set_value(tr("clearing..."))
       self._cache_size_time = 0.0  # refresh the size as soon as clearing finishes

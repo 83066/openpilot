@@ -175,13 +175,17 @@ def fill_model_msg(base_msg: capnp._DynamicStructBuilder, extended_msg: capnp._D
 
   # confidence
   if vipc_frame_id % (2*ModelConstants.MODEL_FREQ) == 0:
-    # any disengage prob
-    brake_disengage_probs = net_output_data['meta'][0,model_meta.BRAKE_DISENGAGE]
-    gas_disengage_probs = net_output_data['meta'][0,model_meta.GAS_DISENGAGE]
-    steer_override_probs = net_output_data['meta'][0,model_meta.STEER_OVERRIDE]
-    any_disengage_probs = 1-((1-brake_disengage_probs)*(1-gas_disengage_probs)*(1-steer_override_probs))
+    # any disengage prob (clamped to [0, 1] so out-of-range or non-monotonic outputs never yield negative scores)
+    brake_disengage_probs = np.clip(net_output_data['meta'][0,model_meta.BRAKE_DISENGAGE], 0.0, 1.0)
+    gas_disengage_probs = np.clip(net_output_data['meta'][0,model_meta.GAS_DISENGAGE], 0.0, 1.0)
+    steer_override_probs = np.clip(net_output_data['meta'][0,model_meta.STEER_OVERRIDE], 0.0, 1.0)
+    any_disengage_probs = np.clip(1-((1-brake_disengage_probs)*(1-gas_disengage_probs)*(1-steer_override_probs)), 0.0, 1.0)
     # independent disengage prob for each 2s slice
-    ind_disengage_probs = np.r_[any_disengage_probs[0], np.diff(any_disengage_probs) / (1 - any_disengage_probs[:-1])]
+    # Once disengagement is certain the conditional probability is undefined. Keep that slice conservative.
+    remaining = 1 - any_disengage_probs[:-1]
+    conditional = np.divide(np.diff(any_disengage_probs), remaining, out=np.ones_like(remaining), where=remaining > 0)
+    conditional = np.clip(conditional, 0.0, 1.0)
+    ind_disengage_probs = np.r_[any_disengage_probs[0], conditional]
     # rolling buf for 2, 4, 6, 8, 10s
     publish_state.disengage_buffer[:-ModelConstants.DISENGAGE_WIDTH] = publish_state.disengage_buffer[ModelConstants.DISENGAGE_WIDTH:]
     publish_state.disengage_buffer[-ModelConstants.DISENGAGE_WIDTH:] = ind_disengage_probs
@@ -197,8 +201,8 @@ def fill_model_msg(base_msg: capnp._DynamicStructBuilder, extended_msg: capnp._D
     modelV2.confidence = ConfidenceClass.red
 
   # raw prediction if enabled
-  if SEND_RAW_PRED:
-    modelV2.rawPredictions = net_output_data['raw_pred'].tobytes()
+  if SEND_RAW_PRED and isinstance(raw := net_output_data.get('raw_pred'), np.ndarray) and raw.size > 0 and np.isfinite(raw).all():
+    modelV2.rawPredictions = np.ascontiguousarray(raw, dtype=np.float32).tobytes()
 
 def fill_pose_msg(msg: capnp._DynamicStructBuilder, net_output_data: dict[str, np.ndarray],
                   vipc_frame_id: int, vipc_dropped_frames: int, timestamp_eof: int, live_calib_seen: bool) -> None:

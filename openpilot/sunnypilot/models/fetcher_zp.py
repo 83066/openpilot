@@ -69,7 +69,7 @@ class ModelFetcherZP(ModelFetcher):
     super().__init__(params)
     self.big_cache = BigCatalogCache(params, self.MODEL_SOURCES["chestnut"][1], self)
     self.model_caches["chestnut"] = self.big_cache
-    self._retry_catalog_after: dict[bool, float] = {}
+    self._retry_catalog_after: dict[tuple[str, bool], float] = {}
     # what the base just put
     self._active_json: dict[str, str] | None = {"qcom": self.MODEL_URL, "chestnut": self.MODEL_URL_CHESTNUT}
     self.show_jetlink_list(_is_jetlinks(params.get(self.big_cache._CACHE_KEY)))
@@ -83,14 +83,16 @@ class ModelFetcherZP(ModelFetcher):
       self._active_json = active
 
   def _fetch_and_cache_models(self, source: str):
-    if source != "chestnut":
-      return super()._fetch_and_cache_models(source)
-    jetlink = jetlink_adapter.lists_big_models()
-    if time.monotonic() < self._retry_catalog_after.get(jetlink, 0):
+    jetlink = source == "chestnut" and jetlink_adapter.lists_big_models()
+    catalog = (source, jetlink)
+    if time.monotonic() < self._retry_catalog_after.get(catalog, 0):
       return None
-    parsed = self._fetch_jetlink_catalog() if jetlink else super()._fetch_and_cache_models(source)
-    if not parsed:
-      self._retry_catalog_after[jetlink] = time.monotonic() + 30
+    parsed = None
+    try:
+      parsed = self._fetch_jetlink_catalog() if jetlink else super()._fetch_and_cache_models(source)
+    finally:  # also when it raises, or the manager would go through every mirror again each second
+      if not parsed:
+        self._retry_catalog_after[catalog] = time.monotonic() + 30
     return parsed
 
   def _fetch_jetlink_catalog(self):

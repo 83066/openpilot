@@ -43,11 +43,15 @@ from openpilot.sunnypilot.c4_companion.access import Access, byte_range, parked
 from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
 from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_clip_to_mp4, mux_hevc_to_mp4
 from openpilot.sunnypilot.models.fetcher import ModelParser
-from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_bundle
+from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, _bundle_artifacts, get_active_model_runner, get_selected_bundle
+from openpilot.sunnypilot.models.model_files import file_matches, known_match
+from openpilot.sunnypilot.system.opc4_model_choices import failed_pick, forget_file, record_manual_choice, snapshot_model_choices
 
 PORT = int(os.environ.get("C4_COMPANION_PORT", "8088"))
 REALDATA_DIR = Path(os.environ.get("C4_REALDATA_DIR", "/data/media/0/realdata"))
 MP4_CACHE_DIR = Path("/data/tmp/c4_companion_mp4")
+ACTIVE_MODEL_STATE_PATH = Path("/dev/shm/opc4_active_model.json")
+ACTIVE_MODEL_MAX_AGE_S = 4.  # modeld rewrites it every second while it publishes model messages
 MP4_CACHE_MAX_FILES = 3
 UI_HTML_PATH = Path(__file__).with_name("ui.html")
 _LOCAL_TZ = datetime.timezone(datetime.timedelta(hours=8))
@@ -103,10 +107,24 @@ def _require_parked():
     raise PermissionError("parking required")
 
 
+def _offroad_models_ready() -> bool:
+  # models_manager only runs offroad. Tesla P-gear can unlock companion while
+  # C4 is still started, so model download/switch/delete must wait for ignition off.
+  # The panda reports ignition before deviceState and IsOffroad follow it, so all three have to agree.
+  now = _now()
+  ts, ignition = _IGNITION
+  return ignition is False and 0 <= now - ts < 1. and bool(parked(CompanionHandler.params, _STATE, now))
+
+
+def _require_offroad_models():
+  if not _offroad_models_ready():
+    raise ValueError("请熄火后再管理模型")
+
+
 def _telemetry_loop() -> None:
   global _STATE, _USB, _IGNITION, _CAR_PARKED
   try:
-    sm = messaging.SubMaster(["deviceState", "pandaStates", "peripheralState", "drivingModelData", "carState"])
+    sm = messaging.SubMaster(["deviceState", "pandaStates", "peripheralState", "drivingModelData", "carState"], poll="deviceState")
   except Exception:
     cloudlog.exception("companion telemetry unavailable")
     return
@@ -254,8 +272,8 @@ def _build_status(params: Params) -> dict:
   except OSError:
     disk_free_gb, disk_free_pct = 0.0, 0.0
 
-  big_b = get_active_bundle(params, chestnut=True)
-  small_b = get_active_bundle(params, chestnut=False)
+  big_b = get_selected_bundle(params, "chestnut")
+  small_b = get_selected_bundle(params, "qcom")
   p4_peer = tcfg.get_p4_peer()
   p4_info = {
     "enabled": tcfg.get_p4_enabled(),
@@ -361,41 +379,193 @@ def _apply_config(patch: dict) -> dict:
   return _build_config()
 
 
+_VERIFY_LOCK = threading.Lock()
+
+
+def _verify_files(files: list[tuple[str, str]]) -> None:
+  """Check files nobody has checked yet, one by one, so the list can tell a damaged one. The results are kept
+  (model_files), so this runs once per download."""
+  try:
+    for path, sha256 in files:
+      if not _offroad_models_ready():
+        return
+      try:
+        file_matches(path, sha256)
+      except OSError:
+        cloudlog.exception("companion could not read a model file")
+  finally:
+    _VERIFY_LOCK.release()
+
+
+def _read_running_model(started: bool) -> dict | None:
+  """The model driving now, as modeld_v2 publishes it (accurate even during backup fallback). None once modeld
+  stopped sending model messages, or was replaced: the file can outlive it."""
+  if not started:
+    return None
+  try:
+    data = json.loads(ACTIVE_MODEL_STATE_PATH.read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    return None
+  if not isinstance(data, dict):
+    return None
+  src, ref = data.get("source"), data.get("ref")
+  if src not in ("chestnut", "qcom") or not isinstance(ref, str) or not ref:
+    return None
+  mono, pid = data.get("mono"), data.get("pid")
+  if not isinstance(mono, (int, float)) or not 0 <= time.monotonic() - mono <= ACTIVE_MODEL_MAX_AGE_S:
+    return None
+  if not isinstance(pid, int) or pid <= 0 or not _process_alive(pid):
+    return None
+  return data
+
+
+def _process_alive(pid: int) -> bool:
+  try:
+    os.kill(pid, 0)
+  except ProcessLookupError:
+    return False
+  except OSError:  # someone else's process: alive
+    pass
+  return True
+
+
+def _model_messages_fresh() -> bool:
+  with _TELEM_LOCK:
+    return 0 <= _now() - _TELEM_CACHE.get("exec_ts", -10) < 2
+
+
+def _model_state(ref: str, files: list[tuple[str, str]], present: int, slot: dict) -> str:
+  """What the apps show: not_downloaded, incomplete, downloading, downloaded (not checked yet), verified, invalid
+  (damaged), and for the model in the slot selected, active (driving now) or fallback (standing in for the pick)."""
+  if ref and ref == slot["downloading"]:
+    return "downloading"
+  if not files or present < len(files):
+    return "incomplete" if present else "not_downloaded"
+  checks = [known_match(path, sha256) for path, sha256 in files]
+  if False in checks:
+    return "invalid"
+  if ref and ref == slot.get("running_ref"):
+    return "active"
+  if ref and ref == slot["ref"]:
+    return "active" if (slot["running"] and not slot.get("running_ref")) else "fallback" if ref == slot["fallback"] else "selected"
+  return "downloaded" if None in checks else "verified"
+
+
 def _list_models(params: Params) -> dict:
   model_root = Paths.model_root()
+  unchecked: list[tuple[str, str]] = []
+  downloading = params.get("ModelManager_DownloadRef")
+  if isinstance(downloading, bytes):
+    downloading = downloading.decode(errors="ignore")
+  pending = params.get("ModelManager_CarryOver")
+  pending = pending if isinstance(pending, dict) else {}
+  big_b = get_selected_bundle(params, "chestnut")
+  small_b = get_selected_bundle(params, "qcom")
+  started = _STATE[1] is True
+  running_model = _read_running_model(started)
+  # a modeld that does not say which model it runs (stock, Jetlink): the slot's, as long as model messages arrive
+  driving = running_model is not None or (started and _model_messages_fresh())
+  big_drives = (running_model["source"] == "chestnut") if running_model else (driving and params.get_bool("ChestnutActive"))
+  failed = failed_pick("qcom")
 
-  def _extract(cache_key: str) -> list[dict]:
+  def _slot(source: str, bundle, running: bool) -> dict:
+    waiting = pending.get(source)
+    running_ref = running_model["ref"] if (running_model and running_model["source"] == source) else None
+    return {"ref": bundle.ref if bundle else None, "running": running, "running_ref": running_ref,
+            "downloading": downloading, "fallback": waiting.get("fallback") if isinstance(waiting, dict) else None}
+
+  def _extract(cache_key: str, slot: dict) -> list[dict]:
     raw = params.get(cache_key)
     if not isinstance(raw, dict):
       return []
     out = []
     for b in reversed(raw.get("bundles", [])):
       models = b.get("models") or []
-      fn = models[0].get("artifact", {}).get("file_name") if models else None
-      full = os.path.join(model_root, fn) if fn else ""
-      dl = bool(fn and os.path.isfile(full))
-      size_mb = round(os.path.getsize(full) / (1024 * 1024), 1) if dl else 0.0
+      fns = [(m.get("artifact") or {}).get("file_name", "") for m in models if (m.get("artifact") or {}).get("file_name")]
+      fn = fns[0] if fns else None
+      present = [os.path.join(model_root, name) for name in fns if os.path.isfile(os.path.join(model_root, name)) and os.path.getsize(os.path.join(model_root, name)) > 0]
+      dl = bool(fns) and len(present) == len(fns)
+      status = "ready" if dl else ("incomplete" if present else "not_downloaded")
+      hashes = {(m.get("artifact") or {}).get("file_name"): ((m["artifact"].get("download_uri") or {}).get("sha256") or "")
+                for m in models if m.get("artifact")}
+      files = [(os.path.join(model_root, name), hashes[name]) for name in fns]
+      state = _model_state(b.get("ref", ""), files, len(present), slot)
+      if dl:
+        unchecked.extend(f for f in files if known_match(*f) is None and f not in unchecked)
+      if state == "invalid":
+        dl, status = False, "invalid"  # apps that know no states must not call it downloaded
+      size_mb = round(sum(os.path.getsize(p) for p in present) / (1024 * 1024), 1) if present else 0.0
       out.append({
         "ref": b.get("ref", ""),
         "display_name": b.get("display_name", ""),
         "generation": b.get("generation"),
         "file_name": fn,
         "downloaded": dl,
+        "status": status,
+        "state": state,
         "size_mb": size_mb,
       })
     return out
 
-  big_b = get_active_bundle(params, chestnut=True)
-  small_b = get_active_bundle(params, chestnut=False)
+  manager_ready = _offroad_models_ready()
+  chestnut = _extract("ModelManager_ModelsCache_Chestnut", _slot("chestnut", big_b, big_drives))
+  qcom = _extract("ModelManager_ModelsCache", _slot("qcom", small_b, driving and not big_drives))
+  if unchecked and manager_ready and _VERIFY_LOCK.acquire(blocking=False):
+    threading.Thread(target=_verify_files, args=(unchecked,), daemon=True).start()
   return {
-    "chestnut": _extract("ModelManager_ModelsCache_Chestnut"),
-    "qcom": _extract("ModelManager_ModelsCache"),
+    "chestnut": chestnut,
+    "qcom": qcom,
     "active_chestnut": big_b.ref if big_b else None,
     "active_qcom": small_b.ref if small_b else None,
+    "running_model": running_model,
+    "manager_ready": manager_ready,
+    "hint": " ".join(filter(None, (
+      None if manager_ready else "请熄火后再切换、下载或删除模型",
+      f"小模型 {failed.get('displayName') or failed['ref']} 启动测试失败，已停用或改用其他模型；重新选择它可再试一次" if failed else None))) or None,
   }
 
 
+def _bundle_all_files_valid(bundle) -> bool:
+  models = getattr(bundle, "models", None) or []
+  if not models:
+    return False
+  model_root = Paths.model_root()
+  if not all(m.artifact.fileName and os.path.isfile(os.path.join(model_root, m.artifact.fileName)) for m in models):
+    return False
+  try:
+    return all(file_matches(os.path.join(model_root, name), sha256) for name, sha256 in _bundle_artifacts(bundle))
+  except OSError as e:
+    cloudlog.exception("companion could not read a model file")
+    raise ValueError(f"读取模型文件失败，未切换，仍使用原来的模型（{e.strerror or type(e).__name__}）") from e
+
+
+def _protected_model_files(params: Params) -> set[str]:
+  protected: set[str] = set()
+  for src in ("chestnut", "qcom"):
+    bundle = get_selected_bundle(params, src)
+    if bundle and getattr(bundle, "models", None):
+      for m in bundle.models:
+        fn = getattr(getattr(m, "artifact", None), "fileName", "")
+        if fn:
+          protected.add(fn)
+  dl_ref = params.get("ModelManager_DownloadRef")
+  if isinstance(dl_ref, bytes):
+    dl_ref = dl_ref.decode(errors="ignore")
+  if isinstance(dl_ref, str) and dl_ref:
+    for cache_key in ("ModelManager_ModelsCache_Chestnut", "ModelManager_ModelsCache"):
+      raw = params.get(cache_key)
+      if isinstance(raw, dict):
+        for b in raw.get("bundles") or []:
+          if b.get("ref") == dl_ref:
+            for m in b.get("models") or []:
+              fn = (m.get("artifact") or {}).get("file_name", "")
+              if fn:
+                protected.add(fn)
+  return protected
+
+
 def _select_model(params: Params, source: str, ref: str) -> dict:
+  _require_offroad_models()
   if source not in ("chestnut", "qcom") or not ref:
     raise ValueError("invalid source or ref")
   cache_key = "ModelManager_ModelsCache_Chestnut" if source == "chestnut" else "ModelManager_ModelsCache"
@@ -406,31 +576,38 @@ def _select_model(params: Params, source: str, ref: str) -> dict:
   target = next((b for b in parsed if b.ref == ref), None)
   if target is None:
     raise ValueError("model ref not found")
-  fn = target.models[0].artifact.fileName if target.models else ""
-  if fn and os.path.isfile(os.path.join(Paths.model_root(), fn)):
+  valid = _bundle_all_files_valid(target)
+  _require_offroad_models()  # checking the files can take seconds: the car may have been started since
+  if valid:
     params.put(ACTIVE_BUNDLE_KEYS[source], target.to_dict(), block=True)
+    record_manual_choice(params, source, model_root=Paths.model_root())
+    try:
+      get_active_model_runner(params, force_check=True)
+    except Exception:
+      pass
     return {"ok": True, "switched": True, "display_name": target.displayName}
   params.put("ModelManager_DownloadRef", ref, block=True)
   return {"ok": True, "switched": False, "downloading": True, "display_name": target.displayName}
 
 
 def _delete_model(params: Params, source: str, file_name: str) -> dict:
+  _require_offroad_models()
   if source not in ("chestnut", "qcom") or not file_name or "/" in file_name or ".." in file_name:
     raise ValueError("invalid model file")
-  active_b = get_active_bundle(params, chestnut=(source == "chestnut"))
-  active_fn = active_b.models[0].artifact.fileName if active_b and active_b.models else ""
-  if file_name == active_fn:
-    raise ValueError("不能删除当前正在使用的模型")
+  if file_name in _protected_model_files(params):
+    raise ValueError("不能删除当前正在使用或下载中的模型")
   model_root = Paths.model_root()
   target = os.path.join(model_root, file_name)
   if not os.path.isfile(target):
     raise FileNotFoundError("model file not found")
   freed = os.path.getsize(target)
+  _require_offroad_models()
   os.unlink(target)
   cache_file = target + ".cache"
   if os.path.isfile(cache_file):
     freed += os.path.getsize(cache_file)
     os.unlink(cache_file)
+  forget_file(file_name)
   return {"ok": True, "freed_mb": round(freed / (1024 * 1024), 1)}
 
 
@@ -782,9 +959,6 @@ class CompanionHandler(BaseHTTPRequestHandler):
   def _write(self, path, body):
     if path == "/api/drive_sync" and isinstance(body.get("enabled"), bool):
       ACCESS.save(ACCESS.devices, body["enabled"])
-    elif path == "/api/unpair":
-      ACCESS.cancel()
-      ACCESS.save([], False)
     elif path == "/api/config":
       return _apply_config(body)
     elif path == "/api/models/select":
@@ -808,7 +982,8 @@ def _snapshot(path, query):
   ts, started = _STATE
   if not off and not (ACCESS.sync and started is True and 0 <= _now() - ts < 2):
     raise PermissionError("parking required")
-  base = {"is_offroad": off, "drive_sync": ACCESS.sync}
+  models_ready = _offroad_models_ready()
+  base = {"is_offroad": off, "models_ready": models_ready, "in_park_awake": off and not models_ready, "drive_sync": ACCESS.sync}
   if query.get("fields") == ["access"]:
     return base
   if time.monotonic() >= _DEMAND:
@@ -849,7 +1024,7 @@ def _sample_loop():
       else:
         # Keep the flight recorder running without scanning P4/config, disk and thermal zones.
         params = CompanionHandler.params
-        big = get_active_bundle(params, chestnut=True)
+        big = get_selected_bundle(params, "chestnut")
         idle = {"ts": time.time(), "gpu": _read_gpu_telemetry(params, big),
                 "active_big_model": big.displayName if big else None,
                 "chestnut_active_raw": params.get_bool("ChestnutActive")}

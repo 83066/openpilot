@@ -8,7 +8,9 @@ See the LICENSE.md file in the root directory for more details.
 
 from collections.abc import Callable
 import gc
+import json
 import os
+from pathlib import Path
 os.environ['GMMU'] = '0'
 os.environ.setdefault('AM_POWER_LIMIT', '100')
 os.environ.setdefault('AM_PERF_LEVEL', 'high')
@@ -44,22 +46,25 @@ from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 
-from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
+from openpilot.sunnypilot.modeld_v2.fill_model_msg import SEND_RAW_PRED, fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
-from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
+from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants, meta_constants_of
 from openpilot.sunnypilot.modeld_v2.model_settings import ModelSettings
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.modeld_v2.helpers import load_model, prefetch_model_file
 from openpilot.sunnypilot.modeld_v2.frame_fusion import fused_with_warp
 from openpilot.sunnypilot.modeld_v2.model_adapters import get_model_adapter
-from openpilot.sunnypilot.models.helpers import get_active_bundle
+from openpilot.sunnypilot.models.helpers import _parse_active_bundle, get_active_bundle
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.modeld_v2 import chestnut_recovery
+from openpilot.sunnypilot.modeld_v2.chestnut_recovery import BadModelOutput
+from openpilot.sunnypilot.system.opc4_model_choices import record_run, runnable_fallbacks
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
+ACTIVE_MODEL_STATE_PATH = Path("/dev/shm/opc4_active_model.json")
 
 
 def _pkl_exists(path):
@@ -95,15 +100,18 @@ class ModelState(ModelStateBase):
   inputs: dict[str, np.ndarray]
   prev_desire: np.ndarray
 
-  def __init__(self, cam_w: int, cam_h: int, chestnut: bool = False):
+  def __init__(self, cam_w: int, cam_h: int, chestnut: bool = False, bundle=None):
     ModelStateBase.__init__(self)
 
     env_pkl = os.environ.get('COMBINED_MODEL_PKL')
     if env_pkl and os.path.exists(env_pkl):
       model_bundle = None
     else:
-      model_bundle = get_active_bundle(chestnut=chestnut)
+      model_bundle = bundle if bundle is not None else get_active_bundle(chestnut=chestnut)
     self.generation = model_bundle.generation if model_bundle is not None else None
+    self.model_ref = model_bundle.ref if model_bundle is not None else None
+    self.display_name = model_bundle.displayName if model_bundle is not None else None
+    self.is_fallback = bundle is not None
     overrides = {override.key: override.value for override in model_bundle.overrides} if model_bundle else {}
 
     self.LAT_SMOOTH_SECONDS = float(overrides.get('lat', ".0"))
@@ -145,14 +153,16 @@ class ModelState(ModelStateBase):
     else:
       self.constants = ModelConstants()
 
+    self.meta_constants = load_meta_constants(bundle) if bundle else None
     self.parser = Parser()
     self.prev_desire = np.zeros(self.constants.DESIRE_LEN, dtype=np.float32)
 
-  def warmup(self) -> None:
+  def warmup(self) -> dict[str, np.ndarray] | None:
     dummy_frames, transforms, dummy_inputs = self.adapter.get_dummy_inputs()
-    self.run(dummy_frames, transforms, dummy_inputs)
+    outputs = self.run(dummy_frames, transforms, dummy_inputs)
     self.adapter.reset_warmup_buffers()
     self.prev_desire[:] = 0
+    return outputs
 
   @property
   def mlsim(self) -> bool:
@@ -198,24 +208,43 @@ class ModelState(ModelStateBase):
 
     if self._combined_model_type == 'supercombo':
       model_output = raw_outputs.numpy().flatten()
-      if self.chestnut and not np.all(np.isfinite(model_output)):
-        raise RuntimeError("model output not finite")
+      if not np.isfinite(model_output).all():
+        if self.chestnut:
+          raise RuntimeError("model output not finite")
+        raise BadModelOutput("small model raw output not finite")
       sliced = {k: model_output[np.newaxis, v] for k, v in self.vision_output_slices.items()}
       outputs = self.parser.parse_outputs(sliced)
+      if SEND_RAW_PRED:
+        outputs["raw_pred"] = np.ascontiguousarray(model_output, dtype=np.float32)
       if 'prev_feat' in self.numpy_inputs and 'hidden_state' in self.vision_output_slices:
         (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = \
           model_output[self.vision_output_slices['hidden_state']]
     else:
       vision_output = raw_outputs[0].numpy().flatten()
+      if not np.isfinite(vision_output).all():
+        if self.chestnut:
+          raise RuntimeError("vision output not finite")
+        raise BadModelOutput("small model vision output not finite")
       vision_sliced = {k: vision_output[np.newaxis, v] for k, v in self.vision_output_slices.items()}
       outputs = self.parser.parse_vision_outputs(vision_sliced)
+      if SEND_RAW_PRED:
+        raw_parts = [vision_output]
+
+      policy_outputs = [raw_outputs[i + 1].numpy().flatten() for i in range(len(self._policy_slices_list))]
+      for policy_output in policy_outputs:
+        if not np.isfinite(policy_output).all():
+          if self.chestnut:
+            raise RuntimeError("policy output not finite")
+          raise BadModelOutput("small model policy output not finite")
 
       if 'prev_feat' in self.numpy_inputs and 'hidden_state' in self.vision_output_slices:
         (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = \
           vision_output[self.vision_output_slices['hidden_state']]
 
       for i, policy_slices in enumerate(self._policy_slices_list):
-        policy_output = raw_outputs[i + 1].numpy().flatten()
+        policy_output = policy_outputs[i]
+        if SEND_RAW_PRED:
+          raw_parts.append(policy_output)
         policy_sliced = {k: policy_output[np.newaxis, v] for k, v in policy_slices.items()}
         parsed = self.parser.parse_policy_outputs(policy_sliced)
         if 'off' in self._policy_keys[i] and self._has_on_policy:
@@ -225,6 +254,8 @@ class ModelState(ModelStateBase):
 
         outputs.update(parsed)
 
+      if SEND_RAW_PRED:
+        outputs["raw_pred"] = np.ascontiguousarray(np.concatenate(raw_parts), dtype=np.float32)
       if 'planplus' in outputs and 'plan' in outputs:
         outputs['plan'] = outputs['plan'] + outputs['planplus']
 
@@ -262,6 +293,110 @@ class ModelState(ModelStateBase):
         desired_curvature = prev_action.desiredCurvature
 
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
+
+
+def verify_runs(model: ModelState, label: str = "small") -> None:
+  """A model can load and still fail its first run (memory, graph, executor), which must not wait for the road."""
+  outputs = model.warmup()  # ~1.3 s, which the first frame would take otherwise
+  if (problem := chestnut_recovery.output_problem(outputs)) is not None:
+    raise BadModelOutput(f"the {label} model's test run gave no usable output: {problem}")
+
+
+class RunningModel:
+  """Tells the companion apps which model is driving. Rewritten every second as long as model messages go out, so
+  a reader can tell a live state from the one a dead modeld left behind."""
+  BEAT_S = 1.0
+
+  def __init__(self, path: Path = ACTIVE_MODEL_STATE_PATH):
+    self._path = path
+    self._state: dict | None = None
+    self._written = 0.0
+
+  def set(self, model: ModelState, *, fallback_reason: str | None = None, small_backup_ready: bool | None = None) -> None:
+    self._state = {
+      "source": "chestnut" if getattr(model, "chestnut", False) else "qcom",
+      "ref": getattr(model, "model_ref", None) or None,
+      "display_name": getattr(model, "display_name", None) or None,
+      "fallback": bool(getattr(model, "is_fallback", False) or fallback_reason is not None),
+      "fallback_reason": fallback_reason,
+      "small_backup_ready": small_backup_ready,
+      "pid": os.getpid(),
+    }
+    self._write()
+
+  def beat(self) -> None:
+    """Call after the model messages were sent."""
+    if self._state is not None and time.monotonic() - self._written >= self.BEAT_S:
+      self._write()
+
+  def _write(self) -> None:
+    self._written = time.monotonic()
+    payload = {**self._state, "mono": round(self._written, 2), "ts": round(time.time(), 2)}
+    try:
+      tmp = self._path.with_name(f".{self._path.name}.tmp")
+      tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+      tmp.replace(self._path)
+    except OSError:
+      pass
+
+  def clear(self) -> None:
+    self._state = None
+    try:
+      self._path.unlink(missing_ok=True)
+    except OSError:
+      pass
+
+
+def messages_from_output(model_output: dict[str, np.ndarray], get_action: Callable[[dict[str, np.ndarray]], log.ModelDataV2.Action],
+                         publish_state: PublishState, main_id: int, extra_id: int, frame_id: int, frame_drop_ratio: float,
+                         timestamp_eof: int, execution_time: float, calib_seen: bool, dropped_frames: int, meta_layout) -> tuple:
+  """All that is read from a model's output, in one place, so that the caller can catch a bad one before anything
+  of it is published. Returns the action and the modelV2, drivingModelData and cameraOdometry messages."""
+  if (problem := chestnut_recovery.output_problem(model_output)) is not None:
+    raise BadModelOutput(f"unusable model output: {problem}")
+  action = get_action(model_output)
+  if not (np.isfinite(action.desiredAcceleration) and np.isfinite(action.desiredCurvature)):
+    raise BadModelOutput("unusable model output: action not finite")
+  modelv2_send = messaging.new_message('modelV2')
+  drivingdata_send = messaging.new_message('drivingModelData')
+  posenet_send = messaging.new_message('cameraOdometry')
+  fill_model_msg(drivingdata_send, modelv2_send, model_output, action, publish_state, main_id, extra_id, frame_id,
+                 frame_drop_ratio, timestamp_eof, execution_time, calib_seen, meta_layout)
+  fill_pose_msg(posenet_send, model_output, main_id, dropped_frames, timestamp_eof, calib_seen)
+  return action, modelv2_send, drivingdata_send, posenet_send
+
+
+def load_small_model(cam_w: int, cam_h: int, *, big_in_charge: bool = False) -> ModelState | None:
+  """The small model, loaded and verified once, or if it fails the best earlier one that passes verification.
+  Never returns an unverified/failed model: if a working big model is in charge and no small model passes,
+  returns None (so GPU failover will not switch onto a broken small model); otherwise raises."""
+  active = get_active_bundle(chestnut=False)
+  active_ref = active.ref if active is not None else None
+  try:
+    model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False)
+    verify_runs(model, "small")
+  except Exception:
+    cloudlog.exception("small model failed, trying the earlier ones")
+    if active_ref:
+      record_run("qcom", active_ref, False)
+    for backup in filter(None, map(_parse_active_bundle, runnable_fallbacks("qcom", exclude_ref=active_ref))):
+      try:
+        backup_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False, bundle=backup)
+        verify_runs(backup_model, "small")
+      except Exception:
+        cloudlog.exception(f"earlier small model {backup.displayName} failed too")
+        record_run("qcom", backup.ref, False)
+        continue
+      record_run("qcom", backup.ref, True)
+      cloudlog.warning(f"using the earlier small model {backup.displayName}")
+      return backup_model
+    if big_in_charge:
+      cloudlog.error("no verified small backup model available; big model will drive without small fallback")
+      return None
+    raise
+  if active_ref:
+    record_run("qcom", active_ref, True)
+  return model
 
 
 def main(demo=False):
@@ -321,9 +456,11 @@ def main(demo=False):
   st = time.monotonic()
 
   model = None
-  t_wait = t_big_load = t_big_warm = t_small_load = t_small_warm = 0.0
+  t_wait = t_big_load = t_big_warm = t_small_load = 0.0
   if CHESTNUT:
     big_model = None
+    big_bundle = get_active_bundle(chestnut=True)
+    big_ref = big_bundle.ref if big_bundle is not None else None
     def load_big():
       nonlocal big_model, t_wait, t_big_load, t_big_warm
       try:
@@ -332,11 +469,15 @@ def main(demo=False):
         t1 = time.monotonic()
         m = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=True)
         t2 = time.monotonic()
-        m.warmup()
+        verify_runs(m, "big")
         t3 = time.monotonic()
         t_wait, t_big_load, t_big_warm = t1 - t0, t2 - t1, t3 - t2
+        if big_ref:
+          record_run("chestnut", big_ref, True)
         big_model = m
       except Exception:
+        if big_ref:
+          record_run("chestnut", big_ref, False)
         cloudlog.exception("chestnut load failed")
     loader = threading.Thread(target=load_big, daemon=True)
     loader.start()
@@ -354,24 +495,26 @@ def main(demo=False):
       params.put_bool("ChestnutActive", model is not None)
 
   t_s0 = time.monotonic()
-  small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
-  t_s1 = time.monotonic()
+  small_model = load_small_model(cam_w, cam_h, big_in_charge=model is not None) if model is None or CHESTNUT else None
   if small_model is not None:
-    t_small_load = t_s1 - t_s0
+    t_small_load = time.monotonic() - t_s0
   if model is None:
     model = small_model
-  elif small_model is not None:
-    small_model.warmup()  # the chestnut's fallback: its first run is ~1.3 s
-    t_small_warm = time.monotonic() - t_s1
   if not CHESTNUT and not jetlink_prepared:
     jetlink_adapter.prepare(False)
   model = jetlink_adapter.attach(model, small_model, vipc_client_main.width, vipc_client_main.height)
   params.put_bool("ChestnutLoading", False)
   assert model is not None
+  running_model = RunningModel()
+  running_model.set(
+    model,
+    fallback_reason=("small_verify_failed" if not getattr(model, "chestnut", False) and getattr(model, "is_fallback", False) else None),
+    small_backup_ready=small_model is not None,
+  )
   cloudlog.warning(
     f"models loaded in {time.monotonic() - st:.1f}s "
     f"(wait={t_wait:.2f}s big_load={t_big_load:.2f}s big_warm={t_big_warm:.2f}s "
-    f"small_load={t_small_load:.2f}s small_warm={t_small_warm:.2f}s), modeld starting"
+    f"small_load_and_warm={t_small_load:.2f}s), modeld starting"
   )
 
   if CHESTNUT and getattr(model, "chestnut", False):
@@ -425,6 +568,10 @@ def main(demo=False):
       Device[big.DEV].error_state.host.view(fmt='q')[0] = 0
     return chestnut_recovery.probe(big, clear_error, time.perf_counter)
   recovery = chestnut_recovery.ChestnutRecovery(probe_big, log=cloudlog.warning)
+  bad_frames = 0  # in a row, with no other model to switch to
+  none_frames = 0  # consecutive None outputs from small model (not jetlink handover)
+  BAD_FRAMES_ESCALATE = 5
+  prev_chestnut_present = CHESTNUT
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -459,15 +606,33 @@ def main(demo=False):
       buf_extra = buf_main
       meta_extra = meta_main
 
+    sm.update(0)
+    if CHESTNUT and sm.updated["deviceState"]:
+      cur_chestnut_present = bool(sm["deviceState"].chestnutPresent)
+      if cur_chestnut_present and not prev_chestnut_present and hasattr(recovery, "restart_if_gave_up"):
+        recovery.restart_if_gave_up()
+      prev_chestnut_present = cur_chestnut_present
+
     if (back := recovery.take_ready()) is not None:
+      if model is None:
+        # No frames were published during the outage. Discard pre-gap smoothing and confidence history.
+        prev_action = log.ModelDataV2.Action()
+        publish_state = PublishState()
       model = back
       params.put_bool("ChestnutActive", True)
       if chestnut_state is not None:
         chestnut_state.big = True
       run_count = 0
+      bad_frames = 0
+      none_frames = 0
+      running_model.set(model, small_backup_ready=small_model is not None)
       cloudlog.warning(f"chestnut recovered, back on the big model (recovery {recovery.recoveries})")
 
-    sm.update(0)
+    if model is None:
+      # Only the recovery worker may use the failed GPU. Keep draining camera frames without publishing.
+      last_vipc_frame_id = meta_main.frame_id
+      continue
+
     desire = DH.desire
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
@@ -528,39 +693,84 @@ def main(demo=False):
       send_chestnut = (chestnut_state is not None and
                        run_count % round(model.constants.MODEL_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None)
-    except Exception:
+      model_execution_time = time.perf_counter() - mt1
+      if model_output is None and CHESTNUT and model.chestnut:
+        raise RuntimeError("Chestnut returned no inference output")
+      if jetlink_adapter.handed_over(model):
+        run_count, frame_drop_ratio = 0, 0.
+      messages = None
+      if model_output is None:
+        if not model.chestnut:
+          none_frames += 1
+          if none_frames >= model.constants.MODEL_FREQ:
+            raise BadModelOutput(f"small model returned no inference output for {none_frames} frames")
+      else:
+        none_frames = 0
+        if not sm['carControl'].latActive:
+          prev_action.desiredCurvature = sm['controlsState'].curvature
+
+        def get_action(output):
+          action = model.get_action_from_model(output, prev_action, lat_action_t, long_action_t, v_ego,
+                                               settings.blendful_callback(output, v_ego, desire, DH.lane_change_state))
+          settings.smooth_curvature(action, prev_action, big_lat_smooth)
+          return action
+        messages = messages_from_output(model_output, get_action, publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
+                                        frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen,
+                                        vipc_dropped_frames, meta_constants_of(model, meta_constants))
+        bad_frames = 0
+    except Exception as e:
+      messages = None
+      chestnut_recovering = bool(CHESTNUT and (getattr(recovery, "busy", False) or getattr(recovery, "has_failed_big", False)))
+      if isinstance(e, BadModelOutput):
+        if model.chestnut and small_model is None and bad_frames + 1 < BAD_FRAMES_ESCALATE:
+          if bad_frames % model.constants.MODEL_FREQ == 0:
+            cloudlog.error(f"model frame dropped ({bad_frames + 1} in a row): {e}")
+          bad_frames += 1
+          last_vipc_frame_id = meta_main.frame_id
+          continue
+        if not model.chestnut:
+          if bad_frames % model.constants.MODEL_FREQ == 0:
+            cloudlog.error(f"model frame dropped ({bad_frames + 1} in a row): {e}")
+          bad_frames += 1
+          if chestnut_recovering and bad_frames >= BAD_FRAMES_ESCALATE:
+            cloudlog.error("Backup small model persistently unusable; suspending messages pending GPU recovery")
+            small_model = None
+            model = None
+            running_model.clear()
+            bad_frames = 0
+          last_vipc_frame_id = meta_main.frame_id
+          continue
       if not model.chestnut:
+        if chestnut_recovering:
+          # Protect the main loop and background GPU recovery worker when the backup small model fails.
+          cloudlog.exception("Backup small model failed while Chestnut is recovering; suspending messages")
+          small_model = None
+          model = None
+          running_model.clear()
+          bad_frames = 0
+          last_vipc_frame_id = meta_main.frame_id
+          continue
         raise
-      cloudlog.exception("big model failed, fall back to small")
+      cloudlog.exception("Chestnut failed, starting background recovery")
       params.put_bool("ChestnutActive", False)
-      assert small_model is not None
-      recovery.failed(model)  # re-tested in the background; back on the big model as soon as it is healthy
-      model = small_model
       if chestnut_state is not None:
         chestnut_state.big = False
+      recovery.failed(model)
+      model = small_model
       run_count = 0
-      model_output = None
-    mt2 = time.perf_counter()
-    model_execution_time = mt2 - mt1
-    if jetlink_adapter.handed_over(model):
-      run_count, frame_drop_ratio = 0, 0.
+      bad_frames = 0
+      none_frames = 0
+      if model is None:
+        running_model.clear()
+        cloudlog.error("No verified small backup: model messages suspended pending GPU recovery")
+      else:
+        running_model.set(model, fallback_reason="chestnut_failed", small_backup_ready=True)
 
-    if model_output is not None:
-      modelv2_send = messaging.new_message('modelV2')
-      drivingdata_send = messaging.new_message('drivingModelData')
-      posenet_send = messaging.new_message('cameraOdometry')
+    if messages is not None:
+      prev_action, modelv2_send, drivingdata_send, posenet_send = messages
       mdv2sp_send = messaging.new_message('modelDataV2SP')
       mdv2sp_send.modelDataV2SP.zoompilot.acceleratorState = jetlink_adapter.state(model)
 
-      if not sm['carControl'].latActive:
-        prev_action.desiredCurvature = sm['controlsState'].curvature
-      action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
-                                           settings.blendful_callback(model_output, v_ego, desire, DH.lane_change_state))
-      settings.smooth_curvature(action, prev_action, big_lat_smooth)
-      prev_action = action
-      fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
-                     publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
-                     frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen, meta_constants)
       modelv2_send.modelV2.big = model.chestnut
       # as stock modeld's fill_driving_model_data: the qlog's only model message
       drivingdata_send.drivingModelData.big = model.chestnut
@@ -579,11 +789,11 @@ def main(demo=False):
       drivingdata_send.drivingModelData.meta.laneChangeState = DH.lane_change_state
       drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction
 
-      fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, live_calib_seen)
       pm.send('modelV2', modelv2_send)
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)
       pm.send('modelDataV2SP', mdv2sp_send)
+      running_model.beat()
     last_vipc_frame_id = meta_main.frame_id
 
 
@@ -599,3 +809,5 @@ if __name__ == "__main__":
   except Exception:
     cloudlog.exception("modeld exception")
     raise
+  finally:
+    RunningModel().clear()

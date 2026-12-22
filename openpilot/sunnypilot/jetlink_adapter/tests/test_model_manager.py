@@ -25,9 +25,10 @@ from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.jetlink_adapter import KEYS, MODES
-from openpilot.sunnypilot.models import helpers as model_helpers, manager as manager_module
+from openpilot.sunnypilot.models import fetcher as fetcher_module, helpers as model_helpers, manager as manager_module
 from openpilot.sunnypilot.models.fetcher import ModelCache, ModelParser
 from openpilot.sunnypilot.models.fetcher_zp import JETLINK_KEY, ModelFetcherZP
+from openpilot.sunnypilot.models.mirrors import DOH_ENDPOINTS, candidate_manifest_urls, reset_preferred_cache
 from openpilot.sunnypilot.models.helpers import REQUIRED_JSON_VERSION, _bundle_needs_reset, resolve_bundle_by_ref
 
 V3, V4, V41 = '3' * 40, '4' * 40, '5' * 40
@@ -39,7 +40,7 @@ def bundle(ref: str, index: int, name: str, selector=REQUIRED_JSON_VERSION, big:
   return {'ref': ref, 'index': index, 'minimum_selector_version': str(selector), 'is_big': big, 'is_20hz': True,
           'display_name': name, 'short_name': name[:4], 'generation': '12', 'environment': 'development',
           'runner': 'tinygrad', 'build_time': '2026-09-25T00:00:00Z', 'overrides': {'folder': 'Master Models'},
-          'models': [{'type': 'chunked', 'artifact': {'file_name': f'{name}.pkl', 'download_uri': {'url': 'x', 'sha256': 'y'}}}]}
+          'models': [{'type': 'chunked', 'artifact': {'file_name': f'{name}.pkl', 'download_uri': {'url': 'x', 'sha256': '7' * 64}}}]}
 
 
 def entry(ref: str, name: str, oid: str, folder: str = 'Master Models', short_name: str | None = None) -> dict:
@@ -204,6 +205,11 @@ class TestCatalogFollowsTheHardware(OpenpilotTestCase):
 
 
 class TestSeparateBigCatalogs(OpenpilotTestCase):
+  def setUp(self):
+    super().setUp()
+    reset_preferred_cache()
+    self.addCleanup(reset_preferred_cache)
+
   def test_failed_refreshes_are_throttled_per_hardware(self):
     fetcher = ModelFetcherZP(Params())
     with mock.patch.object(jetlink_adapter, "lists_big_models", return_value=True) as mode, \
@@ -213,9 +219,36 @@ class TestSeparateBigCatalogs(OpenpilotTestCase):
         self.assertEqual(fetcher.get_bundles_for_source("chestnut"), [])
       remote.assert_called_once()
       mode.return_value = False
+      self.assertEqual(fetcher.get_bundles_for_source("chestnut"), [])
+      asked = [c.args[0] for c in native.call_args_list]
+      # each source once, and the two DNS servers once for all of them
+      self.assertEqual(asked[0], ModelFetcherZP.MODEL_URL_CHESTNUT)
+      self.assertEqual(len(asked), len(set(asked)))
+      self.assertLessEqual(len(asked), len(candidate_manifest_urls(ModelFetcherZP.MODEL_URL_CHESTNUT)) + len(DOH_ENDPOINTS))
       for _ in range(3):
         self.assertEqual(fetcher.get_bundles_for_source("chestnut"), [])
-      native.assert_called_once()
+      self.assertEqual(native.call_count, len(asked), "asked again within the cooldown")
+
+  def test_the_small_catalog_is_throttled_too(self):
+    fetcher = ModelFetcherZP(Params())
+    with mock.patch("openpilot.sunnypilot.models.fetcher.ModelFetcher._fetch_and_cache_models", side_effect=requests.HTTPError("503")) as fetch:
+      with self.assertRaises(requests.HTTPError):
+        fetcher.get_bundles_for_source("qcom")
+      for _ in range(3):
+        self.assertEqual(fetcher.get_bundles_for_source("qcom"), [])
+      fetch.assert_called_once()
+
+  def test_one_refresh_ends_at_its_time_limit(self):
+    fetcher = ModelFetcherZP(Params())
+    clock = [100.]
+    def slow(*_, **__):
+      clock[0] += 9.
+      raise requests.Timeout("slow")
+    with mock.patch.object(fetcher_module.time, "monotonic", lambda: clock[0]), \
+         mock.patch.object(fetcher_module, "get_via_doh", return_value=None), \
+         mock.patch.object(fetcher_module.requests, "get", side_effect=slow) as get:
+      self.assertEqual(fetcher.get_bundles_for_source("qcom"), [])
+    self.assertLessEqual(get.call_count, 1 + 4)  # of 11: the first wave ran past the limit
 
   def test_offline_swap_reuses_only_the_catalog_for_the_connected_hardware(self):
     params = Params()
@@ -245,7 +278,7 @@ class TestSeparateBigCatalogs(OpenpilotTestCase):
       self.assertFalse(params.get(KEYS.catalog).get("bundles"))
       model_helpers.validate_active_bundles(params, {"chestnut": []})
       self.assertIsNone(model_helpers.get_active_bundle(params))
-      with mock.patch.object(model_helpers.os.path, "isfile", return_value=True):
+      with mock.patch.object(model_helpers, "file_matches", return_value=True):
         model_helpers.validate_active_bundles(params, {"chestnut": ModelParser.parse_models(PINNED)})
         self.assertEqual(model_helpers.get_active_bundle(params).models[0].artifact.fileName, "Cinque Terre V3.pkl")
 

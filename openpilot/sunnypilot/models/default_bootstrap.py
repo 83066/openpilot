@@ -18,9 +18,12 @@ it, and a user who later reverts to the stock model is never overridden again.
 catalog that rebuilt the model, which would otherwise drop every device back to the stock model.
 """
 
+import hashlib
+
 from openpilot.common.swaglog import cloudlog
 from openpilot.cereal import custom
 from openpilot.sunnypilot import jetlink_adapter
+from openpilot.sunnypilot.system.opc4_model_choices import is_set_aside
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle
 
 # Firehose Model in sunnypilot's driving_models manifest. Matched by short name rather than
@@ -35,48 +38,72 @@ def find_default_bundle(available_bundles: list["custom.ModelManagerSP.ModelBund
   return max(matches, key=lambda b: b.index) if matches else None
 
 
-def maybe_apply_default_model(params, available_bundles: list["custom.ModelManagerSP.ModelBundle"]) -> None:
+def maybe_apply_default_model(params, available_bundles: list["custom.ModelManagerSP.ModelBundle"]) -> str | None:
+  """Returns the ref it queued: an automatic download, not to be recorded as the user's pick."""
   if params.get_bool("DefaultModelApplied"):
-    return
+    return None
 
   # a model is already selected (migrated in, or picked by the user): keep it and never touch the default again
   if params.get(ACTIVE_BUNDLE_KEYS["qcom"]) is not None:
     params.put_bool("DefaultModelApplied", True)
-    return
+    return None
 
   # a download the user already queued wins; try again next loop
   if params.get("ModelManager_DownloadRef") is not None:
-    return
+    return None
 
   # offline or manifest not fetched yet: retry next loop
   bundle = find_default_bundle(available_bundles)
-  if bundle is None:
-    return
+  if bundle is None or is_set_aside("qcom", bundle.to_dict()):
+    return None
 
   params.put("ModelManager_DownloadRef", bundle.ref)
   params.put_bool("DefaultModelApplied", True)
   cloudlog.warning(f"Applying {bundle.displayName} as the default model (queued ref {bundle.ref})")
+  return bundle.ref
 
 
 def carry_over_picks(params, source_bundles: dict[str, list["custom.ModelManagerSP.ModelBundle"]],
-                     cleared: dict[str, dict]) -> None:
+                     cleared: dict[str, dict], stale: frozenset[str] = frozenset()) -> None:
   """Run after validate_active_bundles, with the picks it cleared: one stored under an older selector
   version no longer parses, and one whose catalog entry changed (a new catalog, or the big-model list
   changing hands between sunnypilot's and jetlink's) no longer matches. Once the catalog lists the
   same model (by ref, else for a big model by its ONNX, which jetlink lists once under its newest ref,
   else by short name) queue that download, which fills the slot again.
   Kept until the slot is filled, so an offline first boot or a download cleared by going onroad tries
-  again; queued once per model per process, so a download that keeps failing does not spin."""
+  again; queued once per model per process, so a download that keeps failing does not spin.
+  stale: sources whose list was not fetched by this process, which says nothing new about a missing model."""
   pending = params.get(CARRY_OVER_KEY) or {}
   changed = False
   for source, raw in cleared.items():
     if isinstance(raw, dict) and raw:
+      if source in pending and pending[source].get("fallback") == raw.get("ref"):
+        pending[source] = {k: v for k, v in pending[source].items() if k != "fallback"}  # the pick stays the one waited for
+        changed = True
+        continue
       pending[source] = {"ref": raw.get("ref", ""), "internalName": raw.get("internalName", "")}
       changed = True
 
+  from openpilot.sunnypilot.system.opc4_model_choices import is_default_choice, mark_catalog_missing, relist_saved_pick
+  for source, bundles in source_bundles.items():
+    pick = relist_saved_pick(source, {b.ref for b in bundles if b.ref})
+    if pick is None or source in pending:
+      continue
+    selected = get_selected_bundle(params, source)
+    if selected is None or selected.ref != pick["ref"]:
+      # an incomplete catalog had dropped it: whatever fills the slot since is a stand-in, not a pick
+      pending[source] = pick if selected is None else {**pick, "fallback": selected.ref}
+      changed = True
+
   for source, pick in list(pending.items()):
+    if is_default_choice(source):
+      del pending[source]
+      changed = True
+      continue
     bundles = source_bundles.get(source) or []
-    if get_selected_bundle(params, source) is not None:  # downloaded, or the user picked another
+    selected = get_selected_bundle(params, source)
+    # downloaded, or the user picked another; a stand-in for the missing files of the pick is neither
+    if selected is not None and (selected.ref == pick["ref"] or selected.ref != pick.get("fallback")):
       del pending[source]
       changed = True
       continue
@@ -87,9 +114,13 @@ def carry_over_picks(params, source_bundles: dict[str, list["custom.ModelManager
       max((b for b in bundles if b.ref and b.internalName == pick["internalName"]), key=lambda b: b.index, default=None)
     if match is None:
       cloudlog.warning(f"Model pick {pick} is not in the {source} catalog, leaving the default")
+      catalog_id = hashlib.sha256("\n".join(sorted(b.ref for b in bundles if b.ref)).encode()).hexdigest()
+      mark_catalog_missing(source, pick["ref"], catalog_id=catalog_id, count=len(bundles) >= 2 and source not in stale)
       del pending[source]
       changed = True
     elif match.ref not in _carry_over_queued and params.get("ModelManager_DownloadRef") is None:
+      if source == "qcom" and is_set_aside(source, match.to_dict()):
+        continue
       _carry_over_queued.add(match.ref)
       params.put("ModelManager_DownloadRef", match.ref)
       cloudlog.warning(f"Carrying the {source} pick {match.displayName} over to the new catalog (queued ref {match.ref})")

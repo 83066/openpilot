@@ -241,6 +241,14 @@ class CarController(CarControllerBase, CoopSteeringCarController):
           cntr = (self.frame // 4) % 8
           can_sends.append(self.tesla_can.create_longitudinal_command(state, accel, cntr, CS.out.vEgo, CC.longActive))
 
+      elif self.CP.openpilotLongitudinalControl and lat_only_mode and lat_active:
+        # While OP owns the bus for MADS lateral, panda blocks bus 2 stock 0x2B9;
+        # keep sending zero-actuation 0x2B9 so Tesla DI never faults on missing DAS_control.
+        if self.frame % 4 == 0:
+          state = 13 if CC.cruiseControl.cancel or CS.out.cruiseState.enabled else 4
+          cntr = (self.frame // 4) % 8
+          can_sends.append(self.tesla_can.create_longitudinal_command(state, 0.0, cntr, CS.out.vEgo, False))
+
       else:
         # Preserve the explicit driver cancel without active longitudinal control.
         if CC.cruiseControl.cancel:

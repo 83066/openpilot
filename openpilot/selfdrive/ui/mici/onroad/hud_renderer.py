@@ -240,8 +240,13 @@ class HudRenderer(Widget):
 
     # draw drop shadow
     circle_radius = 162 // 2
-    rl.draw_circle_gradient(rl.Vector2(x + circle_radius, y + circle_radius), circle_radius,
-                            rl.Color(0, 0, 0, int(255 / 2 * alpha)), rl.BLANK)
+    center_x = x + circle_radius
+    center_y = y + circle_radius
+    inner_color = rl.Color(0, 0, 0, int(255 / 2 * alpha))
+    if getattr(rl, "RAYLIB_VERSION_MAJOR", 6) >= 6:
+      rl.draw_circle_gradient(rl.Vector2(center_x, center_y), circle_radius, inner_color, rl.BLANK)
+    else:  # AGNOS compatibility for raylib 5
+      rl.draw_circle_gradient(int(center_x), int(center_y), circle_radius, inner_color, rl.BLANK)
 
     set_speed_color = rl.Color(255, 255, 255, int(255 * 0.9 * alpha))
     max_color = rl.Color(255, 255, 255, int(255 * 0.9 * alpha))

@@ -69,6 +69,13 @@ class TestTeslaLatOnlyCAN(unittest.TestCase):
 
   def test_without_coexist(self):
     self.set_mode(1)
+    # While MADS lateral owns the bus, keep sending neutral 0x2B9 so DI does not fault.
+    self.assertEqual(self.step(1.2), [(4, 375, 375)])
+    self.controller.frame = 4
+    self.assertEqual(self.step(-1.2, cancel=True), [(13, 375, 375)])
+    # When lateral is inactive, only explicit cancel is sent.
+    self.cc.latActive = False
+    self.controller.frame = 8
     self.assertEqual(self.step(1.2), [])
     self.assertEqual(self.step(-1.2, cancel=True), [(13, 375, 375)])
 
@@ -85,7 +92,7 @@ class TestTeslaLatOnlyCAN(unittest.TestCase):
           self.assert_neutral(self.step(-1.2))
         frames = self.step(-1.2)
         self.assert_neutral(frames)
-        self.assertEqual(bool(frames), coexist)
+        self.assertTrue(frames)
 
   def test_mads_unavailable_or_missing(self):
     self.controller.coexist = True

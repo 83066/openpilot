@@ -43,7 +43,7 @@ A_CRUISE_MIN = -0.5
 A_GAS_COAST_MIN = -0.20      # m/s^2 (~-0.72 kph/s), natural EV coasting instead of active -0.50 regen
 J_GAS_COAST_DECEL = 0.25     # m/s^3, gentle onset of coasting deceleration
 GAS_COAST_TAU = 2.0          # s, smooth taper as speed converges to v_cruise
-AGGRESSIVE_ACCEL_BOOST = 0.1  # m/s^2
+AGGRESSIVE_ACCEL_BOOST = 0.25  # m/s^2
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
 
@@ -185,7 +185,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # zoompilot: Set Speed Assist shapes the model's accel itself, so the boost only applies with it off.
     # Never apply positive boost while E2E is commanding deceleration (<= 0), so early pedestrian/obstacle slowing is preserved.
     if personality == log.LongitudinalPersonality.aggressive and not self.e2e_set_speed.enabled:
-      speed_scale = np.interp(v_ego, [5.0, 10.0], [0.0, 1.0])
+      speed_scale = np.interp(v_ego, [1.5, 6.0], [0.3, 1.0])
       accel_scale = np.interp(output_a_target_e2e, [0.0, 0.3], [0.0, 1.0])
       output_a_target_e2e += AGGRESSIVE_ACCEL_BOOST * speed_scale * accel_scale
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
@@ -349,7 +349,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       e2e_a=min(float(model_action.desiredAcceleration), output_a_target_e2e),
       dt=self.dt,
       a_lead=_lead_one.aLeadK,
-      single_lead_valid=lead_launch_active and lead_ok and single_lead_valid,
+      single_lead_valid=lead_launch_active and lead_ok and launch_second_target_ok,
     )
     if (engaged and v_ego < 3.5 and now_ns >= self._next_launch_trace_ns
         and (wait_change or green_requested or self.tesla_tlssc.launch_pending or (_lead_one.present and _lead_one.vRel > 0))):

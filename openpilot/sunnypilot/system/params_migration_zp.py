@@ -66,4 +66,5 @@ def run_migration_zp(params: Params) -> None:
   _migrate_e2e_assists_on(params)
   _migrate_lane_center_ui(params)
   _fold_speed_limit_sources(params)
+  # RoadSpeed reads old configurations in place. Never grant wheel control or rewrite independent SLA settings at boot.
   seed_car_defaults_offroad(params)

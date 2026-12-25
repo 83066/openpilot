@@ -10,7 +10,7 @@ from openpilot.system.hardware import road_speed_control as r
 class TestSpeedPolicy(unittest.TestCase):
   def setUp(self):
     self.now = 10**10
-    self.cfg = dict(r.DEFAULTS, enabled=True)
+    self.cfg = dict(r.DEFAULTS, enabled=True, mode=3, source=0, maximum=80)
     self.target = r.SpeedPolicy()
 
   def tick(self, car=80, mapped=80, setting=50, n=1, **kw):
@@ -70,10 +70,13 @@ class TestSpeedPolicy(unittest.TestCase):
   def test_approach(self):
     self.assertEqual(self.tick(setting=80, ahead=40, distance=200)["target"], 80)
     self.assertEqual(self.tick(setting=80, n=4, ahead=40, distance=90)["target"], 40)
-    self.assertEqual(self.tick(setting=80, n=6)["state"], "waiting")
+    self.assertEqual(self.tick(setting=80, n=6)["state"], "tracking")
     self.cfg["source"] = 3
     row = self.tick(setting=80, ahead=40, distance=20, n=8)
-    self.assertEqual((row["target"], row["state"]), (40, "waiting"))
+    self.assertEqual((row["target"], row["state"]), (40, "preview_hold"))
+    self.target = r.SpeedPolicy()
+    self.assertEqual(self.tick(setting=80, ahead=40, distance=20, n=8)["target"], 40)
+    self.cfg["ahead"] = False
     self.target = r.SpeedPolicy()
     self.assertEqual(self.tick(setting=80, ahead=40, distance=20, n=8)["target"], 80)
 
@@ -137,7 +140,7 @@ class TestSpeedPolicy(unittest.TestCase):
   def test_frozen_source_cannot_confirm(self):
     self.cfg["mode"] = 2
     self.assertEqual(self.tick(None, 80, setting=45, map_ns=self.now, n=9)["target"], 45)
-    self.assertEqual(self.tick(None, 80, setting=45)["target"], 80)
+    self.assertEqual(self.tick(None, 80, setting=45)["target"], 45)
     self.assertEqual(self.tick(None, None, setting=45)["target"], 45)
     self.cfg["source"] = 2
     self.assertEqual(self.tick(setting=45, map_ns=self.now, n=8)["target"], 45)
@@ -212,7 +215,7 @@ class TestSpeedPolicy(unittest.TestCase):
     self.cfg["mode"] = 2
     self.tick(None, 80, 45)
     self.assertEqual(self.tick(None, 80, 45, 7, map_ns=self.now+100_000_000)["target"], 45)
-    self.assertEqual(self.tick(None, 80, 45)["target"], 80)
+    self.assertEqual(self.tick(None, 80, 45)["state"], "blocked")
 
   def test_late_notice_distinguished_from_normal_approach(self):
     for initial, late in [(600, True), (900, False)]:
@@ -230,3 +233,29 @@ class TestSpeedPolicy(unittest.TestCase):
       self.assertEqual(row["state"], "stable")
     self.assertFalse(r.short_notice(row, False, self.cfg))
     self.assertFalse(r.short_notice(row | {"conflict": True}, True, self.cfg))
+
+  def test_scheme_a_defaults_and_offset_cap(self):
+    self.assertEqual(r.DEFAULTS["source"], 3)
+    self.assertEqual(r.DEFAULTS["mode"], 2)
+    self.assertTrue(r.DEFAULTS["sync"])
+    self.assertEqual(r.DEFAULTS["maximum"], 120)
+    self.assertEqual(r.DEFAULTS["offset"], 0)
+
+    # Default Scheme A config: car-only source ignores differing map, auto-raises on engage with +5/+10 offset up to 120
+    self.cfg = dict(r.DEFAULTS, enabled=True, offset=5)
+    self.target = r.SpeedPolicy()
+    row = self.tick(car=80, mapped=40, setting=50, n=6)
+    self.assertEqual((row["state"], row["target"], row["limit"], row["offset"]), ("up", 85, 80, 5))
+
+    # Offset hard-capped at +10 km/h even if config dict is mutated
+    self.cfg = dict(r.DEFAULTS, enabled=True, offset=25)
+    self.target = r.SpeedPolicy()
+    row = self.tick(car=80, mapped=80, setting=50, n=6)
+    self.assertEqual((row["target"], row["offset"]), (90, 10))
+
+    # Invalid offset in file falls back to default 0
+    with tempfile.TemporaryDirectory() as d, patch.object(r, "CONFIG", Path(d)/"cfg.json"):
+      r.write(r.CONFIG, {"offset": 15, "maximum": 120})
+      self.assertEqual(r.config()["offset"], 0)
+      r.write(r.CONFIG, {"offset": 10})
+      self.assertEqual(r.config()["offset"], 10)

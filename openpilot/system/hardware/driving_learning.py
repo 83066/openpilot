@@ -62,10 +62,10 @@ def manual(r):
     r["mode"] == "manual"
     and r.get("lat_active") is False
     and r.get("op_enabled") is False
-    and r["leads"] is not None
+    and r["leads"] is not None and len(r["leads"]) == 2
     and r["model_stop"] is not None
     and all(r[k] is not None and math.isfinite(r[k]) for k in ("kph", "accel", "model_a"))
-    and all(not l or (l["m"] is not None and l["m"] > 0 and l["v_ms"] is not None and l["rel_ms"] is not None) for l in r["leads"])
+    and all(not l or (all(l[k] is not None and math.isfinite(l[k]) for k in ("m", "v_ms", "rel_ms")) and l["m"] > 0) for l in r["leads"])
   )
 
 
@@ -125,6 +125,10 @@ class Trip:
       self.window.clear()
       self.history.clear()
       return
+    if self.window and any(r["stamps"].get(k, t) <= self.window[-1]["stamps"].get(k, last) for k in ("carState", "modelV2")):
+      self.window.clear()
+      self.history.clear()
+      return
     self.window.append(r)
     self.history.append(r)
     if t - self.window[0]["ns"] >= SECOND:
@@ -145,12 +149,49 @@ class Trip:
         mid
         and t - mid["ns"] >= 0.8 * SECOND
         and all(x["pedal_pct"] is not None and x.get("pedal_ns") and 0 <= x["read_ns"] - x["pedal_ns"] <= 0.2 * SECOND for x in tail)
+        and all(a["pedal_ns"] < b["pedal_ns"] for a, b in zip(tail, tail[1:], strict=False))
         and tail[0]["pedal_pct"] - mid["pedal_pct"] >= 5
         and max(x["pedal_pct"] for x in tail if x["ns"] >= mid["ns"]) <= tail[0]["pedal_pct"] - 3
       ):
         band = bucket(mid["kph"] / 3.6, 0, False).split("/")[0]
         self.add(f"{kind}/lift/{band}", (r["kph"] - mid["kph"]) / 3.6 * SECOND / (t - mid["ns"]))
         self.last_lift = t
+
+
+def driving_summary(trips):
+  """Use one median per trip and compare the newest trip with prior trips only.
+  Report observed response on acceleration requests, following gap and lift-off.
+  Never feed the estimates back to the planner.
+  """
+  report = {}
+  for kind in ROADS:
+    report[kind] = {}
+    for task in GOALS:
+      values = []
+      for trip in trips.values():
+        samples = [x for key, data in trip["cells"].items() if key.startswith(f"{kind}/{task}/")
+                   and (task != "response" or key.endswith("/accel/other")) for x in data if math.isfinite(x)]
+        if samples:
+          values.append(median(samples))
+      if values:
+        item = {"median": round(median(values), 3), "trips": len(values)}
+        if len(values) >= 5:
+          item["last_trip_error"] = round(abs(values[-1] - median(values[:-1])), 3)
+        report[kind][task] = item
+  return report
+
+
+def habit_text(report, kind, field="median"):
+  try:
+    stats = report["habits"][kind]
+    parts = []
+    for task, unit in (("response", "m/s²"), ("following", "s"), ("lift", "m/s²")):
+      item = stats.get(task)
+      value = item.get(field) if item and item["trips"] >= 2 else None
+      parts.append(f"{value:.2f}{unit}" if type(value) in (float, int) and math.isfinite(value) else "--")
+    return " / ".join(parts)
+  except (KeyError, TypeError, ValueError, AttributeError):
+    return "等待样本"
 
 
 def aggregate(trips):
@@ -170,7 +211,7 @@ def aggregate(trips):
       n = sum(v for k, v in counts.items() if k.startswith(f"{kind}/{task}/"))
       trips_n = len(routes[kind, task])
       progress[kind][task] = {"samples": n, "trips": trips_n, "percent": min(100, 100 * n // goal, 100 * trips_n // 5)}
-  return {"progress": progress, "cells": {k: {"windows": counts[k], "trips": len(v), "median": median(v)} for k, v in cells.items()}, "deployable": False}
+  return {"progress": progress, "habits": driving_summary(trips), "cells": {k: {"windows": counts[k], "trips": len(v), "median": median(v)} for k, v in cells.items()}, "deployable": False}
 
 
 class Recorder:
@@ -214,6 +255,8 @@ class Session:
       if self.recorder and self.recorder.route != route:
         self.recorder.save()
         self.recorder = None
+      if not route:
+        self.active = None
       if row and route:
         if self.active is None:
           self.active = enabled()
@@ -228,9 +271,10 @@ class Session:
       cloudlog.exception("Driving learning paused")
 
 
-def display():
+def display(obj=None):
   path = ROOT / "profile.json"
-  obj = road.read(path)
+  if obj is None:
+    obj = road.read(path)
   try:
     if not obj and not path.exists():
       return dict.fromkeys(ROADS, "等待样本")

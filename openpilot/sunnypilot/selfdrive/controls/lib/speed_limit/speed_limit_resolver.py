@@ -52,6 +52,7 @@ class SpeedLimitResolver:
     self._car_hold = CarLimitHold()
     self._auto = AutoSource()
     self._map_reader = MapLimitReader()
+    self._tesla = CP is not None and CP.brand == "tesla"
 
     self._gps_location_service = get_gps_location_service(self.params)
     self.limit_solutions = {}  # Store for speed limit solutions from different sources
@@ -137,6 +138,11 @@ class SpeedLimitResolver:
 
   def _process_map_data(self, sm: messaging.SubMaster) -> None:
     snapshot = self._map_reader.read(sm, self._gps_location_service, self.v_ego, time.monotonic_ns())
+    # Do not let the parallel SLA resolver apply a conflicting ramp preview.
+    if self._tesla:
+      car_limit = sm["carStateSP"].speedLimit
+      if car_limit > 0. and abs(car_limit - snapshot.current) * CV.MS_TO_KPH > .5:
+        return
     self.limit_solutions[SpeedLimitSource.map] = snapshot.current
     if snapshot.confirmed and 0. < snapshot.ahead < min(self.v_ego, snapshot.current):
       # Keep the vehicle's existing braking budget, using the shared distance and fix validity.

@@ -107,3 +107,23 @@ class TestMapLimits(unittest.TestCase):
     self.gps.unixTimestampMillis -= 30000
     self.assertIsNone(frame()["map"])
     self.assertFalse(legacy.speed_limit_valid or legacy.speed_limit_last_valid)
+
+
+def test_reacquisition_rejects_repeated_fix_and_pre_outage_map():
+  t = TestMapLimits()
+  t.setUp()
+  t.gps.hasFix = False
+  assert t.read().status == "fix"
+  t.gps.hasFix = True
+  assert t.read().status == "recovering"
+  t.now += 700_000_000
+  t.sm.logMonoTime["gpsLocation"] = t.now
+  assert t.read().status == "recovering"
+  t.gps.unixTimestampMillis -= 1000
+  assert t.read().status == "recovering"
+  t.sm.logMonoTime["liveMapDataSP"] = t.now
+  assert t.read().status == "recovering"
+  t.gps.unixTimestampMillis += 1100
+  with patch("time.time", return_value=1700000000.2):
+    result = t.reader.read(t.sm, "gpsLocation", 30., t.now)
+  assert result.status == "aligned" and not result.confirmed

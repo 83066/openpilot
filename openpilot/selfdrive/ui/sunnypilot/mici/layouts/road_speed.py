@@ -40,7 +40,13 @@ class RoadSpeedLayout(NavScroller):
     self.sync = toggle("sync", "原车巡航同步", "需要车辆总线和匹配的 Panda 固件。停车开启，下一行程生效。可能上调原车设定速度。")
     self.ceiling = BigButton("提速上限", description="点击以 5 km/h 递增，130 后回到 30。\n只限制提速。")
     self.ceiling.set_click_callback(lambda: self.save("maximum", 30 if self.cfg["maximum"] >= 130 else self.cfg["maximum"]+5))
-    self.info = {k: BigButton(title) for k, title in (("limit", "当前限速"), ("source", "限速来源"), ("car", "原车 CAN"),
+    self.offset = BigButton("限速偏移", description="点击在 0 / +5 / +10 km/h 间切换。\n偏移最多 10 km/h。仅限制 OP 目标，原车设定可能不同。")
+    self.offset.set_click_callback(
+      lambda: self.save("offset", road.OFFSETS[(road.OFFSETS.index(self.cfg["offset"]) + 1) % len(road.OFFSETS)]
+                        if self.cfg["offset"] in road.OFFSETS else 0)
+    )
+    self.info = {k: BigButton(title) for k, title in (("stock_kph", "原车巡航设定"), ("set_kph", "OP 巡航设定"),
+                                                    ("plan_kph", "规划目标"), ("reason", "限制原因"), ("limit", "当前限速"), ("source", "限速来源"), ("car", "原车 CAN"),
                                                     ("map", "地图限速"), ("data", "数据状态"), ("wheel", "滚轮反馈"),
                                                     ("sync", "原车同步状态"), ("ack", "同步反馈"), ("margin", "预告余量"),
                                                     ("ahead", "前方地图限速"), ("distance", "剩余距离"), ("raw", "原始距离"),
@@ -49,10 +55,11 @@ class RoadSpeedLayout(NavScroller):
       toggle("enabled", "限速辅助", "全控下实际改变巡航目标，默认关闭。"),
       self.target, self.action, self.confirm, self.resume,
       choice("mode", "控制模式", road.MODES, "仅显示、仅降速、自动升降或确认提速。"),
-      choice("source", "限速来源", road.SOURCES, "比较原车 CAN 与 C4 地图。"),
-      self.verify, self.ceiling,
-      toggle("ahead", "前方提前减速", "原车或地图优先时，计算前方降速距离。"),
-      toggle("manual", "手动调速优先", "调速后暂停调速，可点恢复。\n支持原车滚轮时，1.5 秒内反向滚动并收到双向反馈也可恢复。"),
+      choice("style", "自动提速节奏", road.STYLES, "原车滚轮每次加速同步间隔 1 / 0.75 / 0.5 秒。降速不受影响。"),
+      choice("source", "限速来源", road.SOURCES, "默认仅原车 CAN（国内高德/视觉融合限速），也可与 C4 地图对比。"),
+      self.verify, self.offset, self.ceiling,
+      toggle("ahead", "前方提前减速", "地图预告只用于降速。当前限速冲突或无法核实方向时不采用预告。"),
+      toggle("manual", "手动调速优先", "手动降速后暂停提速，仍按道路降速。自动模式上调至限速目标并确认后恢复。\n支持原车滚轮时，1.5 秒内反向滚动并收到双向反馈也可恢复。"),
       toggle("protect", "限速异常保护", "两来源冲突时禁止提速。\n过期数据始终剔除。"),
       self.sync, *self.info.values(),
     ])
@@ -68,9 +75,13 @@ class RoadSpeedLayout(NavScroller):
     self.verify.set_enabled(self.cfg["mode"] >= 2)
     self.verify.set_checked(self.cfg["mode"] == 3)
     self.ceiling.set_value(f'{self.cfg["maximum"]} km/h')
+    self.offset.set_value(f'+{self.cfg["offset"]} km/h' if self.cfg["offset"] else "0 km/h")
     self.next_refresh = 0.
 
   def save(self, key, value):
+    if key == "sync" and value and not ui_state.is_offroad():
+      self.refresh()
+      return
     try:
       road.write(road.CONFIG, {**self.cfg, key: value})
     except OSError:
@@ -96,6 +107,7 @@ class RoadSpeedLayout(NavScroller):
       return
     self.next_refresh = time.monotonic() + .3
     now = time.monotonic_ns()
+    self.sync.set_enabled(ui_state.is_offroad() or self.cfg["sync"])
     data = road.status(now)
     if data.get("cfg") != self.cfg or not self.cfg["enabled"]:
       data = {}
@@ -106,10 +118,15 @@ class RoadSpeedLayout(NavScroller):
     self.confirm.set_enabled(state == "waiting" and bool(self.token))
     self.resume.set_enabled(state == "manual" and bool(self.token))
     self.action.set_value(road.STATES.get(state, "等待数据" if self.cfg["enabled"] else "已关闭"))
-    for key in ("target", "car", "map", "limit"):
+    reasons = {"plan_stale": "等待规划数据", "lower": "其他巡航限制", "braking": "减速中或数据无效",
+               "sccVision": "视觉弯道", "sccMap": "地图弯道", "speedLimitAssist": "原有限速辅助",
+               "setpoint": "巡航设定较低", "maximum": "提速上限"}
+    reason = data.get("reason")
+    self.info["reason"].set_value(reasons.get(reason, road.STATES.get(reason, "--")))
+    for key in ("target", "car", "map", "limit", "stock_kph", "set_kph", "plan_kph"):
       button = self.target if key == "target" else self.info[key]
       value = data.get(key)
-      button.set_value(f"{value} km/h" if type(value) is int else "--")
+      button.set_value(f"{value:g} km/h" if type(value) in (int, float) else "--")
     self.info["source"].set_value(road.ORIGINS.get(data.get("source"), "--"))
     self.info["data"].set_value("来源冲突" if data.get("conflict") else "有效" if data.get("limit") else "无有效限速")
     sync_status = road.SYNC_STATES.get(data.get("sync_state"), "等待数据") if self.cfg["sync"] else "已关闭"
@@ -117,7 +134,7 @@ class RoadSpeedLayout(NavScroller):
     feedback = {"pending": "等待反馈", "manual": "驾驶员接管", "partial": "等待数据一致", "recovered": "反馈已恢复",
                 "ok": "已确认", "timeout": "反馈超时", "interrupted": "同步中断", "mismatch": "反馈不符"}
     self.info["ack"].set_value(feedback.get(data.get("feedback_status"), "--"))
-    matches = {"gps_stale": "GPS 未更新", "map_stale": "地图未更新", "fix": "定位无效或过期", "accuracy": "定位精度不足",
+    matches = {"recovering": "定位恢复校验中", "gps_stale": "GPS 未更新", "map_stale": "地图未更新", "fix": "定位无效或过期", "accuracy": "定位精度不足",
                "missing": "缺少限速", "current": "仅当前道路", "passed": "已到限速点", "jump": "距离跳变",
                "divergent": "方向不符", "heading": "航向不可靠", "aligned": "方向一致", "distance": "距离无效",
                "unverified": "未验证方向"}
@@ -148,9 +165,13 @@ class DrivingShadowLayout(NavScroller):
     self.learn_toggle = BigToggle("个性化学习", initial_state=learning.enabled(), toggle_callback=self.save_learning,
                                   description="仅学习手动驾驶，最近 30 趟保存在本机。进度满后待仿真验证，不自动接管。")
     self.learn_status = BigButton("学习状态")
+    self.habits = {k: BigButton(v + " · 习惯", description="至少两趟手动驾驶，按行程取中位数。仅供参考。") for k, v in learning.ROADS.items()}
+    self.validation = {k: BigButton(v + " · 偏差", description="至少五趟，最近一趟与之前行程中位数的绝对差值。") for k, v in learning.ROADS.items()}
     self.progress = {k: BigButton(v + " · 估计") for k, v in learning.ROADS.items()}
     self._scroller.add_widgets([self.toggle, self.status, self.last, self.learn_toggle, self.learn_status,
                                 BigButton("样本进度", "响应 / 跟车 / 收油"), *self.progress.values(),
+                                BigButton("驾驶习惯", "加速响应 / 跟车时距 / 收油响应"), *self.habits.values(),
+                                BigButton("最近一趟偏差", "加速响应 / 跟车时距 / 收油响应"), *self.validation.values(),
                                 BigButton("个性化控制", "未启用 · 仅学习"),
                                 BigButton("采集范围", "特斯拉 · D 挡 · 约 10 Hz"),
                                 BigButton("本机保留", "最近 240 段 · 约 4 小时")])
@@ -205,7 +226,10 @@ class DrivingShadowLayout(NavScroller):
         else:
           state = "仅采集手动驾驶"
     self.learn_status.set_value(state)
-    for key, value in learning.display().items():
+    profile = road.read(learning.ROOT / "profile.json")
+    for key, value in learning.display(profile).items():
+      self.habits[key].set_value(learning.habit_text(profile, key))
+      self.validation[key].set_value(learning.habit_text(profile, key, "last_trip_error"))
       self.progress[key].set_value(value)
     if time.monotonic() < self.error_until:
       label = "保存失败"

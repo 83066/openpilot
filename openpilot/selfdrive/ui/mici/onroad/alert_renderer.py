@@ -262,7 +262,10 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
       return None
     title = f"前方限速 {limit} km/h" if self._zh_available else f"Limit ahead: {limit} km/h"
     subtitle = "距离不足，请减速" if self._zh_available else "Short distance, slow down"
-    if self._speed_status.get("state") == "stable":
+    shortfall = self._speed_status.get("preview_shortfall_m")
+    if type(shortfall) in (int, float) and shortfall > 0.:
+      subtitle = "巡航减速不足，请主动减速" if self._zh_available else "Cruise braking insufficient, slow down"
+    elif self._speed_status.get("state") == "stable":
       title = f"地图预告 {limit} km/h" if self._zh_available else f"Map preview: {limit} km/h"
       subtitle = "距离较短，请核实限速" if self._zh_available else "Check limit ahead"
     return Alert(text1=title, text2=subtitle, alert_type="roadSpeed/normal",

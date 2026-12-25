@@ -1,4 +1,5 @@
 """Tesla full-control speed cap and feedback-gated stock cruise synchronization."""
+import math
 import time
 from types import SimpleNamespace
 
@@ -52,6 +53,18 @@ class RoadSpeed:
   def check_sync(self, sm, now, cfg):
     self.panda_ready = False
     self.planner_limit = 0.
+    self.plan_target = self.plan_accel = None
+    self.plan_source = None
+    if sm.all_checks(["longitudinalPlanSP"]) and road.recent(now, sm.logMonoTime["longitudinalPlanSP"], .15):
+      plan = sm["longitudinalPlanSP"]
+      value = getattr(plan, "vTarget", None)
+      if value is not None and 0 <= value <= 200 / 3.6:
+        self.plan_target = round(value * 3.6, 1)
+      self.plan_source = str(getattr(plan, "longitudinalPlanSource", ""))
+      self.plan_accel = getattr(plan, "aTarget", None)
+      ceiling = getattr(plan, "roadSpeedCeilingKph", 0.)
+      if 0. < ceiling <= 130.:
+        self.planner_limit = ceiling
     if not cfg["sync"]:
       return "disabled"
     if not self.has_bus:
@@ -79,10 +92,6 @@ class RoadSpeed:
         ps.faultStatus != "none" or ps.powerSaveEnabled or ps.hardfaultReset or ps.nmiReset):
       return "locked"
     self.panda_ready = True
-    if (sm.all_checks(["longitudinalPlanSP"]) and road.recent(now, sm.logMonoTime["longitudinalPlanSP"], .15)):
-      ceiling = getattr(sm["longitudinalPlanSP"], "roadSpeedCeilingKph", 0.)
-      if 0. < ceiling <= 130.:
-        self.planner_limit = ceiling
     if not self.can.metric:
       return "units"
     if not road.recent(now, self.can.wheel_ns, .25) or not road.recent(now, self.can.units_ns, .25):
@@ -111,9 +120,9 @@ class RoadSpeed:
           frame = SimpleNamespace(address=addr, dat=data, src=bus)
           self.can.observe(SimpleNamespace(can=(frame,), logMonoTime=ts, valid=cs.canValid))
     sync_state = self.check_sync(sm, now, cfg)
-    return self.resolve(now, cs, cfg, confirm, engaged, valid and road.recent(now, stamp, .5), sync_state)
+    return self.resolve(now, cs, cfg, confirm, engaged, valid and road.recent(now, stamp, .5), sync_state, cc)
 
-  def resolve(self, now, cs, cfg, confirm, engaged, healthy, sync_state):
+  def resolve(self, now, cs, cfg, confirm, engaged, healthy, sync_state, cc):
     active = engaged and healthy and cs.canValid and not cs.gasPressed and not cs.brakePressed
     self.automatic_setting = False
     if self.pending:
@@ -138,7 +147,7 @@ class RoadSpeed:
           self.feedback_status = "mismatch"
           self.pending = None
         elif setting == expected and stock == expected and abs(cruise - expected) < .1:
-          self.policy.last_set = expected
+          self.policy.acknowledge_setting(expected, direction)
           self.feedback_ns = now
           self.feedback_status = "recovered" if self.feedback_status == "partial" else "ok"
           self.pending = None
@@ -154,7 +163,8 @@ class RoadSpeed:
       if active and 0 < cs.vCruise <= 200 and self.policy.current is not None:
         self.policy.last_set = round(cs.vCruise)
         self.policy.current = min(self.policy.current, self.policy.last_set)
-    row = road.sample(self.maps, self.gps, now, self.can, self.policy, effective, live=(cs, healthy, active, confirm))
+    row = road.sample(self.maps, self.gps, now, self.can, self.policy, effective, live=(cs, healthy, active, confirm),
+                      sync_pending=self.pending is not None)
     self.active = active and row["set_kph"] is not None
     if self.active or cfg["mode"] == 0 or (not engaged and healthy):
       self.cap = float(row["target"] or 0.)
@@ -173,20 +183,37 @@ class RoadSpeed:
         sync_state = "limited"
       elif not self.can.template:
         sync_state = "neutral"
-    preview = row["ahead"] if self.active and row["source"] == "ahead" and row["state"] in ("ahead", "hold") else None
+    preview = row["ahead"] if self.active and road.active_preview(row) else None
     if preview != self.preview_limit or not road.recent(now, self.row.get("ns"), .6):
       self.preview_start, self.preview_limit = now, preview
     start = self.policy.since if row["state"] == "stable" else self.preview_start
+    stock = self.can.stock_setting if road.recent(now, self.can.units_ns, .25) else None
+    reason = row["state"]
+    if self.active and row["target"] is not None:
+      if self.plan_target is None:
+        reason = "plan_stale"
+      elif self.plan_target + .5 < min(row["target"], row["set_kph"]):
+        reason = self.plan_source if self.plan_source in ("sccMap", "sccVision", "speedLimitAssist") else "lower"
+      elif self.policy.manual:
+        reason = "manual"
+      elif row["target"] > row["set_kph"]:
+        reason = "braking" if not self._raise_allowed(cc) else "setpoint"
+      elif row["target"] == cfg["maximum"] and (row["effective_limit"] or 0) > cfg["maximum"]:
+        reason = "maximum"
     self.row = dict(row, cfg=cfg, sync_state=sync_state, planner_limit=self.planner_limit, feedback_status=self.feedback_status,
+                    stock_kph=stock, plan_kph=self.plan_target, reason=reason,
+                    preview_shortfall_m=round(road.preview_shortfall_m(row), 1) if self.active else 0.,
                     warning=road.short_notice(row, self.active, cfg, (now - start) * 1e-9))
     return self.cap
 
   def ahead_distance(self):
-    row = self.row
-    if (self.active and row["source"] == "ahead" and row["state"] in ("ahead", "hold")
-        and not row["conflict"] and self.cap == row["ahead"] and row["distance"]):
-      return float(row["distance"])
-    return 0.
+    return float(self.row["distance"]) if self.active and road.active_preview(self.row) else 0.
+
+  def _raise_allowed(self, cc):
+    return (self.plan_target is not None and self.plan_target > 0. and self.can.stock_setting is not None and self.plan_target + .5 >= self.can.stock_setting
+            and self.plan_accel is not None and math.isfinite(self.plan_accel) and self.plan_accel >= 0.
+            and math.isfinite(cc.actuators.accel) and cc.actuators.accel >= 0.
+            and not getattr(cc.cruiseControl, "override", False))
 
   def append_tick(self, sends, cs, cc):
     now = time.monotonic_ns()
@@ -206,8 +233,10 @@ class RoadSpeed:
     if not abs(cs.cruiseState.speed * 3.6 - current) < .1:
       return
     direction = 1 if target > current else -1
-    if direction > 0 and (self.planner_limit < current + 1 or row["cfg"]["mode"] < 2 or target > row["cfg"]["maximum"] or
-                          self.policy.before_raise is None or not cc.actuators.accel >= 0):
+    if direction > 0 and now - self.last_tx < road.UP_INTERVAL_NS[row["cfg"].get("style", 1)]:
+      return
+    if direction > 0 and (not row["car"] or self.planner_limit < current + 1 or row["cfg"]["mode"] < 2 or target > row["cfg"]["maximum"] or
+                          self.policy.before_raise is None or not self._raise_allowed(cc)):
       return
     data = bytearray(can.template)
     data[3] |= direction & 63

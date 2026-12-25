@@ -88,3 +88,17 @@ class TestAlertLocalization(unittest.TestCase):
       self.assertIs(renderer.AlertRenderer.will_render(obj)[0], dm)
       alert, _ = renderer.AlertRenderer.will_render(obj)
       self.assertEqual((alert.text1, alert.text2, alert.alert_type), ("Rear 30cm", "Obstacle close", "p4park/warning"))
+
+  def test_short_motorway_preview_warning(self):
+    now = time.monotonic_ns()
+    status = dict(ns=now, ahead=60, warning=True, state="stable", preview_shortfall_m=0.)
+    obj = SimpleNamespace(_speed_check_ns=now + 1_000_000_000, _speed_status=status, _zh_available=True)
+    with patch.object(renderer.time, "monotonic_ns", return_value=now):
+      self.assertEqual(renderer.AlertRenderer._get_speed_warning(obj).text2, "距离较短，请核实限速")
+      status.update(state="ahead", preview_shortfall_m=29.1)
+      alert = renderer.AlertRenderer._get_speed_warning(obj)
+      self.assertEqual((alert.text1, alert.text2), ("前方限速 60 km/h", "巡航减速不足，请主动减速"))
+      obj._zh_available = False
+      self.assertIn("insufficient", renderer.AlertRenderer._get_speed_warning(obj).text2)
+      status.update(ns=now - 400_000_001)
+      self.assertIsNone(renderer.AlertRenderer._get_speed_warning(obj))

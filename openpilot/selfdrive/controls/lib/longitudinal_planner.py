@@ -10,6 +10,7 @@ from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
+from openpilot.common.road_limits import PREVIEW_MAX_DECEL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.tesla_custom_config import GAS_COAST_PROFILES, load_config as load_custom_config
@@ -80,13 +81,17 @@ def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, gas_coas
     required = (v_ego**2 - road_cap**2) / (2. * max(1., ahead_m - reserve))
     # Fade back to the normal law at city speeds and for small speed differences.
     weight = min(1., (v_ego - 20.) / 5., max(0., v_ego - road_cap - 5.) / 5.)
-    a_min_eff -= weight * max(0., min(1.6, required) + a_min_eff)
+    a_min_eff -= weight * max(0., min(PREVIEW_MAX_DECEL, required) + a_min_eff)
   # Preserve only braking already established on the same motorway approach.
   # Do not initiate stronger city braking or inherit a lead/MPC brake request.
   if (continuing_preview and 0. < ahead_m < 10000. and 0. < road_cap < v_ego - 1.
-      and v_cruise <= road_cap and 10. < v_ego < 25. and a_cruise_prev < -1.1):
-    needed = (v_ego**2 - road_cap**2) / (2. * max(1., ahead_m - 1.5 * road_cap))
-    a_min_eff = min(a_min_eff, -min(-a_cruise_prev, 1.6, needed))
+      and v_cruise <= road_cap and v_ego > 10. and a_cruise_prev < -1.1):
+    # The error-based fade can start above 25 m/s, long before a short
+    # approach has enough room to release. At speed reserve only actuator
+    # lag, retaining the existing taper allowance below 25 m/s.
+    reserve_s = .5 if v_ego >= 25. else 1.5
+    needed = (v_ego**2 - road_cap**2) / (2. * max(1., ahead_m - reserve_s * road_cap))
+    a_min_eff = min(a_min_eff, -min(-a_cruise_prev, PREVIEW_MAX_DECEL, needed))
   target_accel = np.clip(target_accel, a_min_eff, ACCEL_MAX)
   target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
@@ -307,7 +312,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     now_ns = time.monotonic_ns()
     # An unmatched second target vetoes relaxed MPC headway; for green-light launch, ignore distant (>15 m) or adjacent-lane (|yRel|>2.2 m) second targets.
     launch_valid = launch_inputs_valid(sm, now_ns, require_single_lead=False)
-    single_lead_valid = launch_valid and not sm['radarState'].leadTwo.present
     launch_second_target_ok = launch_valid and not _is_near_inlane_second_target(_lead_one, sm['radarState'].leadTwo)
     model_stop = model_action.shouldStop or output_should_stop_e2e
     # Poll once before evaluating either launch path.
@@ -513,6 +517,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
       self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    # Wheel sync uses the final arbitration, not just the cruise candidate.
+    if (self.road_speed_ceiling_kph and
+        (not engaged or reset_state or not launch_valid or self.output_should_stop or model_stop or red_light_blocking or p4_blocked
+         or sm["carState"].stockFcw or sm["carState"].stockAeb or self.fcw or sm["carState"].brakePressed
+         or not launch_second_target_ok or _hybrid_on or _corner_on or _center_aeb_on
+         or self.mpc.solution_status or not np.isfinite(self.output_a_target) or self.output_a_target < 0.
+         or not np.isfinite(output_a_target_mpc) or output_a_target_mpc < 0.
+         or (_lead_one.present and _lead_one.vRel < -.5))):
+      self.road_speed_ceiling_kph = 0.
     if _corner_on or _center_aeb_on:
       brake_trace(self.lead_pullaway.p4_radar, candidates, _corner_on, _center_aeb_on,
                   _hybrid_on, self.output_a_target, sm.logMonoTime["modelV2"])

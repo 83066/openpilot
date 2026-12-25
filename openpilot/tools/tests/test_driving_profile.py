@@ -160,3 +160,20 @@ def test_default_first_drive(tmp_path, monkeypatch):
   for bad in ("{", "[]", '{"enabled":1}', "{}"):
     (root / "config.json").write_text(bad)
     assert not dl.enabled()
+
+
+def test_road_habits_weight_trips_equally_and_validate_on_a_separate_trip():
+  trips = {str(i): {"cells": {"express/following/fast": [v] * (100 if i == 4 else 3),
+                              "express/response/medium/accel/other": [.6],
+                              "express/response/medium/decel/other": [-1.5]}} for i, v in enumerate([1., 1.5, 1.5, 2., 3.])}
+  result = dl.aggregate(trips)
+  assert result["habits"]["express"]["following"] == {"median": 1.5, "trips": 5, "last_trip_error": 1.5}
+  assert dl.habit_text(result, "express") == "0.60m/s² / 1.50s / --"
+  assert dl.habit_text(result, "express", "last_trip_error") == "0.00m/s² / 1.50s / --"
+  assert not result["deployable"]
+  assert not result["habits"]["city"]
+
+
+def test_repeated_model_frames_do_not_train():
+  samples = [row(i, stamps={"modelV2": 1, "radarState": i}) for i in range(120)]
+  assert not dp.collect(samples)["cells"]

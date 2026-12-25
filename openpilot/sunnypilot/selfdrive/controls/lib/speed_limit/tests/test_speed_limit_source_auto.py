@@ -98,8 +98,8 @@ class TestResolverLookahead:
     feeds = {
       'carStateSP': MagicMock(speedLimit=car_limit),
       'liveMapDataSP': MagicMock(speedLimit=MPH45, speedLimitValid=True, speedLimitAhead=MPH35,
-                                 speedLimitAheadValid=True, speedLimitAheadDistance=50.),
-      'gpsLocation': MagicMock(hasFix=True, horizontalAccuracy=4., unixTimestampMillis=time.time_ns() // 1_000_000),
+                                 speedLimitAheadValid=True, speedLimitAheadDistance=50., previewBearingValid=True, previewBearingDeg=30.),
+      'gpsLocation': MagicMock(hasFix=True, horizontalAccuracy=4., bearingDeg=30., bearingAccuracyDeg=3., unixTimestampMillis=time.time_ns() // 1_000_000),
     }
     sm = MagicMock()
     sm.__getitem__.side_effect = feeds.__getitem__

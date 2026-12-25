@@ -558,19 +558,21 @@ class TestLeadPullawayLaunch(unittest.TestCase):
     sa = SideAvoidanceOffsetController()
     sa._enabled = True
     cs = types.SimpleNamespace(vEgo=5.0, leftBlindspot=False, rightBlindspot=False)
-    # Left corner 65 cm, right corner 250 cm -> gentle nudge right (-0.00050)
-    self.assertLess(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 250,
-                                                                       "front_left_corner_confirmed": True}), 0.0)
+    import time
+    ts = time.monotonic()
+    # Left corner 65 cm, right corner 250 cm -> gentle nudge right (+0.00050 desired_curvature)
+    self.assertGreater(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"ts": ts, "front_ts": ts, "front_left_corner_cm": 65, "front_right_corner_cm": 250,
+                                                                          "front_left_corner_confirmed": True}), 0.0)
     # Lone left corner reading (inner neighbour sees nothing) -> no nudge
-    self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 250}), 0.0)
-    # Right corner 70 cm, left corner 500 cm -> gentle nudge left (+0.00050)
-    self.assertGreater(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 500, "front_right_corner_cm": 70,
-                                                                          "front_right_corner_confirmed": True}), 0.0)
+    self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"ts": ts, "front_ts": ts, "front_left_corner_cm": 65, "front_right_corner_cm": 250}), 0.0)
+    # Right corner 70 cm, left corner 500 cm -> gentle nudge left (-0.00050 desired_curvature)
+    self.assertLess(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"ts": ts, "front_ts": ts, "front_left_corner_cm": 500, "front_right_corner_cm": 70,
+                                                                        "front_right_corner_confirmed": True}), 0.0)
     # Both corners close -> stay centered (0.0)
-    self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 70,
+    self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 18.0, p4_peer={"ts": ts, "front_ts": ts, "front_left_corner_cm": 65, "front_right_corner_cm": 70,
                                                                         "front_left_corner_confirmed": True, "front_right_corner_confirmed": True}), 0.0)
     # >= 30 km/h -> disabled (0.0)
-    self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 31.0, p4_peer={"front_left_corner_cm": 65, "front_right_corner_cm": 250}), 0.0)
+    self.assertEqual(sa._compute_p4_narrow_corner_bias(cs, 31.0, p4_peer={"ts": ts, "front_ts": ts, "front_left_corner_cm": 65, "front_right_corner_cm": 250}), 0.0)
 
 
 class TestRadarFrames(unittest.TestCase):

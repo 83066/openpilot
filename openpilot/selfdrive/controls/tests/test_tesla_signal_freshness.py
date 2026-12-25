@@ -425,6 +425,8 @@ class TestForwardAvoidanceRadar(unittest.TestCase):
     sm.valid = {"lateralManeuverPlan": False, "radarState": True}
     sm.alive = {"radarState": True}
     sm.freq_ok = {"radarState": True}
+    for field in (sm.valid, sm.alive, sm.freq_ok):
+      field.update(modelV2=True, carState=True)
     model = SimpleNamespace(
       meta=SimpleNamespace(laneChangeState=log.LaneChangeState.off),
       laneLines=[SimpleNamespace(y=[-2.3]), SimpleNamespace(y=[-1.9]),
@@ -434,19 +436,30 @@ class TestForwardAvoidanceRadar(unittest.TestCase):
     )
     radar = SimpleNamespace(leadOne=SimpleNamespace(present=True, dRel=20.0, yRel=-1.0, vRel=-4.0))
     sm.data = {
-      "carState": SimpleNamespace(vEgo=10.0, leftBlinker=False, rightBlinker=False,
+      "carState": SimpleNamespace(canValid=True, vEgo=10.0, leftBlinker=False, rightBlinker=False,
                                   leftBlindspot=False, rightBlindspot=False, steeringPressed=False),
       "modelV2": model,
       "radarState": radar,
     }
 
     ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
-    self.assertGreater(ctrl.side_avoid._bias, 0.0)
+    # radar yRel=-1.0 (RIGHT) -> escape LEFT -> negative desired_curvature (positive steering angle)
+    self.assertLess(ctrl.side_avoid._bias, 0.0)
     for field in (sm.valid, sm.alive, sm.freq_ok):
       field["radarState"] = False
       ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
       self.assertEqual(ctrl.side_avoid._bias, 0.0)
       field["radarState"] = True
+    for field in (sm.valid, sm.alive, sm.freq_ok):
+      ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
+      self.assertLess(ctrl.side_avoid._bias, 0.)
+      field["modelV2"] = False
+      ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
+      self.assertEqual(ctrl.side_avoid._bias, 0.)
+      field["modelV2"] = True
+    radar.radarErrors = SimpleNamespace(canError=True)
+    ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
+    self.assertEqual(ctrl.side_avoid._bias, 0.)
     del sm.data["radarState"]
     ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
     self.assertEqual(ctrl.side_avoid._bias, 0.0)
@@ -455,7 +468,8 @@ class TestForwardAvoidanceRadar(unittest.TestCase):
     sm.alive["radarState"] = False
     model.leadsV3 = [SimpleNamespace(prob=0.9, x=[20.0], y=[-1.0], v=[6.0])]
     ctrl.lane_change_curvature(sm, True, 10.0, 0.0, 0.0)
-    self.assertLess(ctrl.side_avoid._bias, 0.0)
+    # vision y=-1.0 (LEFT) -> escape RIGHT -> positive desired_curvature (negative steering angle)
+    self.assertGreater(ctrl.side_avoid._bias, 0.0)
 
   def test_early_road_edge_pinch_and_secondary_lead_avoidance(self):
     avoid = SideAvoidanceOffsetController()
@@ -476,18 +490,75 @@ class TestForwardAvoidanceRadar(unittest.TestCase):
       leadsV3=[],
     )
     bias_out = avoid.update(cs, model, True, 0.0, dt=0.05)
-    self.assertGreater(bias_out, 0.0)  # shifts LEFT (+curvature) away from right parked car
+    self.assertLess(bias_out, 0.0)  # shifts LEFT (-desired_curvature -> +steeringAngleDeg) away from right parked car
 
     # 2. Both edges pinch symmetrically (narrow lane/toll) -> stay centered
     avoid.reset()
     model.roadEdges[0] = SimpleNamespace(x=xs, y=[-2.4, -2.4, -2.3, -2.0, -1.85, -2.3])
     self.assertEqual(avoid.update(cs, model, True, 0.0, dt=0.05), 0.0)
 
-    # 3. Secondary lead at 50 m, y=+1.9 m (hugging right line), prob=0.45 -> detected early
+    # 3. Secondary lead at 50 m, y=+1.9 m (hugging right line), prob=0.45 -> detected early, shifts LEFT (-curv)
     avoid.reset()
     model.roadEdges = [SimpleNamespace(x=xs, y=[-3.5]*6), SimpleNamespace(x=xs, y=[3.5]*6)]
     model.leadsV3 = [
       SimpleNamespace(prob=0.9, x=[70.0], y=[0.1], v=[11.0]),
       SimpleNamespace(prob=0.45, x=[50.0], y=[1.9], v=[0.0]),
     ]
-    self.assertGreater(avoid.update(cs, model, True, 0.0, dt=0.05), 0.0)
+    self.assertLess(avoid.update(cs, model, True, 0.0, dt=0.05), 0.0)
+
+  def test_highway_blindspot_sign_clearance_and_speed_scaling(self):
+    avoid = SideAvoidanceOffsetController()
+    avoid._enabled = True
+    avoid._refresh_config = lambda: None
+    xs = [0.0, 10.0, 25.0, 40.0, 60.0]
+    wide_model = SimpleNamespace(
+      meta=SimpleNamespace(laneChangeState=log.LaneChangeState.off),
+      laneLines=[SimpleNamespace(x=xs, y=[-5.4]*5), SimpleNamespace(x=xs, y=[-1.85]*5),
+                 SimpleNamespace(x=xs, y=[1.85]*5), SimpleNamespace(x=xs, y=[5.4]*5)],
+      laneLineProbs=[1.0] * 4,
+      roadEdges=[SimpleNamespace(x=xs, y=[-3.5]*5), SimpleNamespace(x=xs, y=[3.5]*5)],
+      roadEdgeStds=[0.2, 0.2],
+      leadsV3=[],
+    )
+
+    # 1. Right blindspot -> steer LEFT (-desired_curvature -> latcontrol_angle -desired_curvature > 0)
+    cs_right = SimpleNamespace(vEgo=80.0 / 3.6, leftBlinker=False, rightBlinker=False,
+                               leftBlindspot=False, rightBlindspot=True, steeringPressed=False)
+    curv_right_bsm = avoid.update(cs_right, wide_model, True, 0.0, dt=1.0)
+    self.assertLess(curv_right_bsm, 0.0)
+    self.assertGreater(-curv_right_bsm, 0.0)  # +steeringAngleDeg (LEFT)
+
+    # 2. Left blindspot -> steer RIGHT (+desired_curvature -> latcontrol_angle -desired_curvature < 0)
+    avoid.reset()
+    cs_left = SimpleNamespace(vEgo=80.0 / 3.6, leftBlinker=False, rightBlinker=False,
+                              leftBlindspot=True, rightBlindspot=False, steeringPressed=False)
+    curv_left_bsm = avoid.update(cs_left, wide_model, True, 0.0, dt=1.0)
+    self.assertGreater(curv_left_bsm, 0.0)
+    self.assertLess(-curv_left_bsm, 0.0)  # -steeringAngleDeg (RIGHT)
+
+    # 3. Right blindspot with close LEFT guardrail (roadEdge at -1.30 m < half_car 0.96 + margin 0.30 + min_offset 0.10) -> NO shift
+    avoid.reset()
+    guardrail_model = SimpleNamespace(
+      meta=wide_model.meta,
+      laneLines=wide_model.laneLines,
+      laneLineProbs=wide_model.laneLineProbs,
+      roadEdges=[SimpleNamespace(x=xs, y=[-1.30]*5), SimpleNamespace(x=xs, y=[3.5]*5)],
+      roadEdgeStds=[0.2, 0.2],
+      leadsV3=[],
+    )
+    self.assertEqual(avoid.update(cs_right, guardrail_model, True, 0.0, dt=1.0), 0.0)
+
+    # 4. Speed scaling: added lateral accel |curv| * v^2 stays <= 0.18 m/s^2 across 60..120 km/h and shrinks with speed
+    curvs = {}
+    for kph in (60.0, 80.0, 100.0, 120.0):
+      avoid.reset()
+      v = kph / 3.6
+      cs_v = SimpleNamespace(vEgo=v, leftBlinker=False, rightBlinker=False,
+                             leftBlindspot=False, rightBlindspot=True, steeringPressed=False)
+      for _ in range(200):
+        c = avoid.update(cs_v, wide_model, True, 0.0, dt=0.05)
+      curvs[kph] = abs(c)
+      self.assertLess(c, 0.0)
+      self.assertLessEqual(abs(c) * v * v, 0.18 + 1e-6)
+    self.assertGreater(curvs[60.0], curvs[100.0])
+    self.assertGreater(curvs[100.0], curvs[120.0])

@@ -96,3 +96,30 @@ class TestSpeedLimitSourceFold(OpenpilotTestCase):
       params.put("SpeedLimitPolicy", int(kept), block=True)
       run_migration_zp(params)
       assert params.get("SpeedLimitPolicy") == kept
+
+
+class TestTeslaRoadSpeedUnifiedMigration(OpenpilotTestCase):
+  def test_boot_preserves_road_speed_and_all_sla_modes(self):
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    from openpilot.system.hardware import road_speed_control as road
+    from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode
+
+    params = Params()
+    with (TemporaryDirectory() as directory,
+          patch.object(road, "CONFIG", Path(directory) / "road.json"),
+          patch("openpilot.selfdrive.controls.lib.tesla_custom_config.set_level") as set_level):
+      run_migration_zp(params)
+      assert not road.CONFIG.exists() and not road.config()["enabled"]
+      for mode in (Mode.off, Mode.information, Mode.warning, Mode.assist):
+        params.put("SpeedLimitMode", int(mode), block=True)
+        for enabled in (True, False):
+          cfg = dict(road.DEFAULTS, enabled=enabled, sync=False, maximum=80, offset=5, mode=3, source=0)
+          road.write(road.CONFIG, cfg)
+          with patch.object(road, "write", side_effect=OSError("read-only")) as write:
+            run_migration_zp(params)
+            run_migration_zp(params)
+            write.assert_not_called()
+          assert params.get("SpeedLimitMode") == mode
+          assert road.config() == cfg
+      set_level.assert_not_called()

@@ -4,6 +4,9 @@ import time
 from typing import NamedTuple
 
 
+PREVIEW_MAX_DECEL = 1.6  # m/s², magnitude of the motorway preview contribution only
+
+
 class MapLimits(NamedTuple):
   status: str
   current: float = 0.  # m/s
@@ -20,10 +23,27 @@ class MapLimitReader:
   def __init__(self):
     self.previous = None
     self.confirmed = False
+    self.rejected = None
+    self.recovering = False
+    self.fix_sample = None
 
   def read(self, sm, gps, speed, now):
     result = self._read(sm, gps, speed, now)
-    if not result.ahead:
+    if result.status in ("gps_stale", "fix", "accuracy"):
+      self.recovering = True
+      self.fix_sample = None
+    elif self.recovering and result.current:
+      # A cached fix or a map published before reacquisition is insufficient.
+      stamp = sm.logMonoTime[gps]
+      utc = sm[gps].unixTimestampMillis
+      if self.fix_sample is None:
+        self.fix_sample = stamp, utc
+      first, first_utc = self.fix_sample
+      if stamp - first >= 500_000_000 and utc > first_utc and sm.logMonoTime["liveMapDataSP"] > first:
+        self.recovering = False
+      else:
+        result = MapLimits("recovering")
+    if not result.ahead or result.status != "aligned":
       self.previous = None
       self.confirmed = False
     return result
@@ -61,8 +81,18 @@ class MapLimitReader:
       if not (0 < error <= 20 and math.isfinite(bearing) and 0 <= road.previewBearingDeg <= 360):
         return MapLimits("heading", current)
       delta = abs((road.previewBearingDeg - bearing + 180.) % 360. - 180.)
-      if delta > 35. or distance * math.sin(math.radians(delta)) > 25. + accuracy + distance * .12:
+      # Reject lateral displacement even at modest angular errors on a long approach.
+      if not 0 < accuracy <= 12 or error > 10:
+        return MapLimits("heading", current)
+      # A rejected branch must not become valid just because the distance
+      # shrank. Require actual realignment before beginning confirmation again.
+      if self.rejected and (self.rejected[0] != road.speedLimitAhead or raw > self.rejected[1] + 20.):
+        self.rejected = None
+      if (delta > 8. or distance * math.sin(math.radians(delta)) > 5. + min(5., accuracy) + distance * .025
+          or (self.rejected and delta > 3.)):
+        self.rejected = road.speedLimitAhead, raw
         return MapLimits("divergent", current)
+      self.rejected = None
       status = "aligned"
     ahead = road.speedLimitAhead
     if self.previous is not None:
@@ -82,5 +112,5 @@ class MapLimitReader:
       self.confirmed = False
     # Two independent observations plus 0.5 s of stability. Count the waiting interval only once.
     first = self.previous[4]
-    self.confirmed = stamp > first and now - first >= 500_000_000
+    self.confirmed = status == "aligned" and stamp > first and now - first >= 500_000_000
     return MapLimits(status, current, ahead, distance, self.confirmed)

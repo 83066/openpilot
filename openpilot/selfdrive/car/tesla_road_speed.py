@@ -170,6 +170,14 @@ class RoadSpeed:
       self.cap = float(row["target"] or 0.)
     self.automatic_setting = (self.active and not self.policy.manual and
                               (self.pending is not None or road.recent(now, self.feedback_ns, .2)))
+    # Driver holds suppress automation except a confirmed overshoot. Only
+    # correct the excess, never chase a lower planner or preview target.
+    ceiling = row["effective_limit"]
+    correction = (self.active and self.policy.manual and ceiling is not None and
+                  self.policy.confirmed_limit == ceiling and row["car"] and not row["conflict"] and
+                  row["set_kph"] > ceiling and row["target"] is not None and row["target"] <= ceiling and
+                  not self.policy.tracked and self.policy.feedback is None and
+                  now - self.can.last_scroll_ns >= 600_000_000)
     if self.sync_fault:
       sync_state = "fault"
     elif self.pending:
@@ -177,7 +185,7 @@ class RoadSpeed:
     elif sync_state == "ready":
       if not self.active or cfg["mode"] == 0:
         sync_state = "idle"
-      elif self.policy.manual:
+      elif self.policy.manual and not correction:
         sync_state = "manual"
       elif row["target"] > row["set_kph"] and self.planner_limit < row["set_kph"] + 1:
         sync_state = "limited"
@@ -200,7 +208,7 @@ class RoadSpeed:
         reason = "braking" if not self._raise_allowed(cc) else "setpoint"
       elif row["target"] == cfg["maximum"] and (row["effective_limit"] or 0) > cfg["maximum"]:
         reason = "maximum"
-    self.row = dict(row, cfg=cfg, sync_state=sync_state, planner_limit=self.planner_limit, feedback_status=self.feedback_status,
+    self.row = dict(row, correction=bool(correction), cfg=cfg, sync_state=sync_state, planner_limit=self.planner_limit, feedback_status=self.feedback_status,
                     stock_kph=stock, plan_kph=self.plan_target, reason=reason,
                     preview_shortfall_m=round(road.preview_shortfall_m(row), 1) if self.active else 0.,
                     warning=road.short_notice(row, self.active, cfg, (now - start) * 1e-9))
@@ -219,7 +227,7 @@ class RoadSpeed:
     now = time.monotonic_ns()
     row, can = self.row, self.can
     if not (self.active and self.sync and self.panda_ready and row["sync_state"] == "ready" and self.pending is None and
-            row["state"] in ("up", "down", "ahead", "hold") and not row["conflict"] and
+            (row["correction"] or row["state"] in ("up", "down", "ahead", "hold")) and not row["conflict"] and
             road.recent(now, row["ns"], .05) and now - self.last_tx >= 500_000_000 and
             can.metric and can.template and road.recent(now, can.wheel_ns, .25) and road.recent(now, can.units_ns, .25) and
             cs.cruiseState.enabled and cs.vEgo > 1 and cc.enabled and cc.longActive and not cc.cruiseControl.cancel):
@@ -228,11 +236,17 @@ class RoadSpeed:
     if not any(a == 0x2B9 and b == 0 and d[1] >> 4 == 4 for a, d, b in sends):
       return
     current, target = row["set_kph"], row["target"]
+    if row["correction"]:
+      target = row["effective_limit"]
+      if current <= target:
+        return
     if current == target or current < 30 or not 30 <= target <= 130 or can.stock_setting != current:
       return
     if not abs(cs.cruiseState.speed * 3.6 - current) < .1:
       return
     direction = 1 if target > current else -1
+    if direction < 0 and now - can.last_scroll_ns < 600_000_000:
+      return
     if direction > 0 and now - self.last_tx < road.UP_INTERVAL_NS[row["cfg"].get("style", 1)]:
       return
     if direction > 0 and (not row["car"] or self.planner_limit < current + 1 or row["cfg"]["mode"] < 2 or target > row["cfg"]["maximum"] or

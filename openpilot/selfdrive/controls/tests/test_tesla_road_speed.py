@@ -5,10 +5,15 @@ from openpilot.selfdrive.controls.tests.test_tesla_lead_launch_planner import Su
 from openpilot.system.hardware.tests import test_road_speed_control as inputs
 
 
-def simulate(mode, model_a=1.5, driver=80, legacy=False, veto=None):
+def simulate(mode, model_a=1.5, driver=80, legacy=False, veto=None, manual_test=False):
   source = inputs.TestRoadControl()
   source.setUp()
   source.cfg.update(sync=False, mode=mode)
+  if manual_test:
+    source.cfg.update(source=3, offset=10, maximum=130)
+    planner_caps = []
+    for _ in range(20):
+      source.tick(40, 50)
   cp = structs.CarParams(brand="tesla", openpilotLongitudinalControl=True, longitudinalActuatorDelay=.2)
   planner = lp.LongitudinalPlanner(cp, custom.CarParamsSP.new_message(), init_v=15.)
   sm = Sub()
@@ -40,7 +45,13 @@ def simulate(mode, model_a=1.5, driver=80, legacy=False, veto=None):
   for i in range(180):
     if i % 2 == 0:
       source.cs.vEgo = v
-      cap, ticks = source.tick(40 if i < 80 else 80, speed=driver)
+      if manual_test:
+        setting = min(driver, 55 + i // 2 * 5)
+        cs.vCruise = cs.vCruiseCluster = setting
+        cap, ticks = source.tick(40, setting, int(i < 16))
+        assert cap == 50
+      else:
+        cap, ticks = source.tick(40 if i < 80 else 80, speed=driver)
       assert not ticks
       sm["carStateSP"].roadSpeedCapKph = cap
     now = source.now + i % 2 * 50_000_000
@@ -50,6 +61,8 @@ def simulate(mode, model_a=1.5, driver=80, legacy=False, veto=None):
     md.position.x = [v * j * .1 for j in range(33)]
     with patch.object(lp.time, "monotonic_ns", return_value=now), patch.object(lp, "launch_trace"):
       planner.update(sm)
+    if manual_test:
+      planner_caps.append(planner.road_effective_target * 3.6)
     if veto:
       assert planner.road_speed_ceiling_kph == 0.
     if legacy and i > 110:
@@ -61,7 +74,14 @@ def simulate(mode, model_a=1.5, driver=80, legacy=False, veto=None):
     trace.append(float(planner.output_a_target))
     a = .8 * a + .2 * trace[-1]
     v = max(0., v + a * .05)
+  if manual_test:
+    assert max(planner_caps) <= 50.0001
+    assert abs(max(planner_caps) - 50.) < .01
   return trace
+
+
+def test_manual_40_plus_10_without_p4():
+  simulate(2, driver=90, manual_test=True)
 
 
 def test_down_and_up():

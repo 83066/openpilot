@@ -262,3 +262,31 @@ class TestRoadControl(unittest.TestCase):
         RoadSpeed(NS(flags=0), params)
     set_level.assert_not_called()
     params.put.assert_not_called()
+
+  def test_manual_ceiling_without_p4(self):
+    self.cfg.update(source=3, maximum=130, offset=10)
+    for _ in range(20):
+      self.tick(40, 50)
+    for speed in range(55, 91, 5):
+      self.assertEqual(self.tick(40, speed, 1), (50, []))
+    for _ in range(5):
+      self.assertEqual(self.tick(40, 90), (50, []))
+    speed = 90
+    for _ in range(230):
+      cap, ticks = self.tick(40, speed)
+      self.assertEqual(cap, 50.)
+      if ticks:
+        self.assertEqual(ticks, [63])
+        speed -= 1
+      self.assertGreaterEqual(speed, 50)
+    self.assertEqual(speed, 50)
+    for _ in range(20):
+      self.assertEqual(self.tick(40, 45, 63), (45., []))
+
+  def test_manual_ceiling_unknown_panda_without_p4(self):
+    self.cfg.update(source=3, maximum=130, offset=10)
+    self.sm['pandaStates'][0].teslaCapabilitiesKnown = False
+    for i in range(40):
+      self.tick(40, 50)
+    for i in range(40):
+      self.assertEqual(self.tick(40, 90, int(i == 0)), (50., []))

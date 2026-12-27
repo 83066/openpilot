@@ -24,7 +24,7 @@ ZstdFileWriter::ZstdFileWriter(const std::string& filename, int compression_leve
 
 // Destructor: Finalizes compression and closes file
 ZstdFileWriter::~ZstdFileWriter() {
-  flushCache(true);
+  flushCache(ZSTD_e_end);
   util::safe_fflush(file_);
 
   int err = fclose(file_);
@@ -40,14 +40,24 @@ void ZstdFileWriter::write(void* data, size_t size) {
 
   // If the cache is full, compress and write to the file
   if (input_cache_.size() >= input_cache_capacity_) {
-    flushCache(false);
+    flushCache(ZSTD_e_continue);
   }
 }
 
 // Compress and flush the input cache to the file
-void ZstdFileWriter::flushCache(bool last_chunk) {
+bool ZstdFileWriter::checkpoint() {
+  // Finish outstanding blocks, preserving a single stream for older readers.
+  flushCache(ZSTD_e_flush);
+  if (util::safe_fflush(file_) != 0) return false;
+#ifdef __linux__
+  return HANDLE_EINTR(fdatasync(fileno(file_))) == 0;
+#else
+  return HANDLE_EINTR(fsync(fileno(file_))) == 0;
+#endif
+}
+
+void ZstdFileWriter::flushCache(ZSTD_EndDirective mode) {
   ZSTD_inBuffer input = {input_cache_.data(), input_cache_.size(), 0};
-  ZSTD_EndDirective mode = !last_chunk ? ZSTD_e_continue : ZSTD_e_end;
   int finished = 0;
 
   do {
@@ -58,7 +68,7 @@ void ZstdFileWriter::flushCache(bool last_chunk) {
     size_t written = util::safe_fwrite(output_buffer_.data(), 1, output.pos, file_);
     assert(written == output.pos);
 
-    finished = last_chunk ? (remaining == 0) : (input.pos == input.size);
+    finished = mode != ZSTD_e_continue ? (remaining == 0) : (input.pos == input.size);
   } while (!finished);
 
   input_cache_.clear();  // Clear cache after compression

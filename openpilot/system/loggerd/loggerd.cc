@@ -274,7 +274,12 @@ void loggerd_thread() {
 
   uint64_t msg_count = 0, bytes_count = 0;
   double start_ts = millis_since_boot();
+  double checkpoint_ms = millis_since_boot();
   while (!do_exit) {
+    if (millis_since_boot() - checkpoint_ms >= 5000.) {
+      if (!s.logger.checkpoint()) LOGE("log checkpoint failed");
+      checkpoint_ms = millis_since_boot();
+    }
     // poll for new messages on all sockets
     for (auto sock : poller->poll(1000)) {
       if (do_exit) break;
@@ -330,6 +335,7 @@ void loggerd_thread() {
 
   LOGW("closing logger");
   s.logger.setExitSignal(do_exit.signal);
+  s.logger.close();
 
   if (do_exit.power_failure) {
     LOGE("power failure");

@@ -126,7 +126,7 @@ class TeslaCAN:
     self.code = 0
     self.metric = True
     self.stock_setting = None
-    self.wheel_ns = self.tick_ns = self.direction = 0
+    self.wheel_ns = self.tick_ns = self.last_scroll_ns = self.direction = 0
     self.idle = True
     self.gesture = False
     self.template = None
@@ -139,6 +139,8 @@ class TeslaCAN:
     d = frame.dat
     ticks = d[3] & 63
     self.template = None if (d[0] & 0x78 or d[1] or d[2] & 63 or ticks or d[4] & 15) else bytes(d)
+    if ticks:
+      self.last_scroll_ns = stamp
     if not ticks:
       self.idle = True
     elif self.idle:

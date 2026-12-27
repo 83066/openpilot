@@ -133,8 +133,20 @@ LoggerState::LoggerState(const std::string &log_root) {
 }
 
 LoggerState::~LoggerState() {
+  close();
+}
+
+bool LoggerState::checkpoint() {
+  if (!rlog) return true;
+  bool ok = qlog->checkpoint();
+  return rlog->checkpoint() && ok;
+}
+
+void LoggerState::close() {
   if (rlog) {
     log_sentinel(this, SentinelType::END_OF_ROUTE, exit_signal);
+    qlog.reset();
+    rlog.reset();
     std::remove(lock_file.c_str());
   }
 }
@@ -142,6 +154,8 @@ LoggerState::~LoggerState() {
 bool LoggerState::next() {
   if (rlog) {
     log_sentinel(this, SentinelType::END_OF_SEGMENT);
+    qlog.reset();
+    rlog.reset();
     std::remove(lock_file.c_str());
   }
 

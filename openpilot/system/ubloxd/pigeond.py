@@ -11,7 +11,7 @@ from datetime import datetime, UTC
 from openpilot.cereal import log, messaging
 from openpilot.common.api import Api
 from openpilot.system.ubloxd.recovery import Recovery
-from openpilot.common.time_helpers import system_time_valid
+from openpilot.system.clock_guard import trusted as system_time_valid
 from openpilot.common.params import Params
 from openpilot.common.serial import Serial
 from openpilot.common.swaglog import cloudlog
@@ -176,7 +176,7 @@ def init_baudrate(pigeon: TTYPigeon):
   pigeon.set_baud(460800)
 
 
-def send_position(pigeon: TTYPigeon) -> None:
+def send_position(pigeon: TTYPigeon, *, wait=True) -> None:
   if not (position := Params().get("LastGPSPosition")):
     return
 
@@ -195,10 +195,20 @@ def send_position(pigeon: TTYPigeon) -> None:
       round(gps.altitude * 100),
       100_000 * 100,
     ))
-  pigeon.send_with_ack(msg, ack=UBLOX_ASSIST_ACK)
+  if wait:
+    pigeon.send_with_ack(msg, ack=UBLOX_ASSIST_ACK)
+  else:
+    pigeon.send(msg)
 
 
-def init_pigeon(pigeon: TTYPigeon) -> bool:
+def send_cold_reset(pigeon: TTYPigeon) -> None:
+  # UBX-CFG-RST: navBbrMask=0xFFFF (coldstart: clear stale BBR/ephemeris/almanac), resetMode=0x02 (controlled GNSS reset)
+  cloudlog.warning("Sending UBX-CFG-RST coldstart to ublox")
+  pigeon.send(add_ubx_checksum(b"\xB5\x62\x06\x04\x04\x00\xFF\xFF\x02\x00"))
+  time.sleep(0.2)
+
+
+def init_pigeon(pigeon: TTYPigeon, *, restore_almanac: bool = True) -> bool:
   # try initializing a few times
   for _ in range(10):
     try:
@@ -238,15 +248,18 @@ def init_pigeon(pigeon: TTYPigeon) -> bool:
       pigeon.send_with_ack(b"\xB5\x62\x06\x01\x03\x00\x01\x35\x01\x41\xAD")
       cloudlog.debug("pigeon configured")
 
-      # try restoring almanac backup
-      pigeon.send(b"\xB5\x62\x09\x14\x00\x00\x1D\x60")
-      restore_status = pigeon.wait_for_backup_restore_status()
-      if restore_status == 2:
-        cloudlog.warning("almanac backup restored")
-      elif restore_status == 3:
-        cloudlog.warning("no almanac backup found")
+      if restore_almanac:
+        # try restoring almanac backup
+        pigeon.send(b"\xB5\x62\x09\x14\x00\x00\x1D\x60")
+        restore_status = pigeon.wait_for_backup_restore_status()
+        if restore_status == 2:
+          cloudlog.warning("almanac backup restored")
+        elif restore_status == 3:
+          cloudlog.warning("no almanac backup found")
+        else:
+          cloudlog.error(f"failed to restore almanac backup, status: {restore_status}")
       else:
-        cloudlog.error(f"failed to restore almanac backup, status: {restore_status}")
+        cloudlog.warning("Skipping almanac backup restore during cold recovery")
 
       cloudlog.warning("Pigeon GPS on!")
       break
@@ -266,18 +279,20 @@ def deinitialize_and_exit(pigeon: TTYPigeon | None):
   set_power(False)
   sys.exit(0)
 
-def init(pigeon: TTYPigeon) -> None:
+def init(pigeon: TTYPigeon, *, cold_reset: bool = False) -> None:
   # register exit handler
   signal.signal(signal.SIGINT, lambda sig, frame: deinitialize_and_exit(pigeon))
 
   # power cycle ublox
   set_power(False)
-  time.sleep(0.1)
+  time.sleep(0.2 if cold_reset else 0.1)
   set_power(True)
   time.sleep(0.5)
 
   init_baudrate(pigeon)
-  init_pigeon(pigeon)
+  init_pigeon(pigeon, restore_almanac=not cold_reset)
+  if cold_reset:
+    send_cold_reset(pigeon)
 
   if system_time_valid():
     try:
@@ -297,6 +312,7 @@ def run_receiving(duration: int = 0):
   recovery = Recovery(start_time)
   fixes = messaging.sub_sock("gpsLocationExternal", conflate=True)
   check_at = start_time
+  has_fix = False
   assist_attempted = False
   assist_messages = None
 
@@ -327,19 +343,29 @@ def run_receiving(duration: int = 0):
     dat = pigeon.receive()
     now = time.monotonic()
     fix = None
+    sats = None
     if now >= check_at:
       check_at = now + 1.
       event = messaging.recv_one_or_none(fixes)
       if event is not None and event.valid and 0 <= now - event.logMonoTime * 1e-9 < 2:
-        fix = event.gpsLocationExternal.hasFix
-    # UART chunks need not start on a frame boundary. A leading zero alone
-    # cannot distinguish a partial UBX frame from a stalled receiver.
-    action = recovery.update(now, bool(dat and dat.count(0) != len(dat)), fix)
-    if action == "reinit":
-      cloudlog.warning("No usable u-blox serial data for 5 seconds, retrying receiver initialization")
-      init(pigeon)
+        gps = event.gpsLocationExternal
+        fix = gps.hasFix
+        has_fix = bool(fix)
+        sats = getattr(gps, "satelliteCount", None)
+      if fix is None:
+        has_fix = False
+    # A leading zero alone does not imply a stalled UART.
+    action = recovery.update(now, bool(dat and dat.count(0) != len(dat)), fix, sats)
+    if action in ("reinit", "cold_reinit"):
+      cold = action == "cold_reinit"
+      if cold:
+        cloudlog.warning("u-blox wedged at 0 satellites, power-cycling with coldstart reset")
+      else:
+        cloudlog.warning("Missing u-blox serial data or decoded GPS messages, retrying receiver initialization")
+      init(pigeon, cold_reset=cold)
+      has_fix = False
       assist_attempted = False
-      recovery.last_data = last_almanac_save = time.monotonic()
+      recovery.last_message = recovery.last_data = last_almanac_save = time.monotonic()
       continue
     if action == "assist":
       cloudlog.warning("u-blox still searching for a fix, refreshing UTC without a receiver reset")
@@ -353,8 +379,8 @@ def run_receiving(duration: int = 0):
       msg.ubloxRaw = dat[:]
       pm.send('ubloxRaw', msg)
 
-      # save almanac every 5 minutes
-      if (time.monotonic() - last_almanac_save) > 60*5:
+      # save almanac every 5 minutes only after a valid fix is established (avoids NACK + UART blocking)
+      if has_fix and (time.monotonic() - last_almanac_save) > 60*5:
         save_almanac(pigeon)
         last_almanac_save = time.monotonic()
     else:

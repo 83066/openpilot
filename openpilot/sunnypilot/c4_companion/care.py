@@ -122,6 +122,91 @@ class Storage:
     return dict(token=self.token, **{k: dict(count=len(v), size=sum(item[3] for item in v)) for k,v in self.plan.items()})
 
 
+class LogCleanup:
+  """One short-lived preview, consumed once. Caller serializes with export and video writes."""
+  def __init__(self):
+    self.plan = None
+
+  @staticmethod
+  def scan(root, selected, current, guard):
+    groups, blocked = {}, set()
+    for index, directory in enumerate(root.iterdir()):
+      if index % 32 == 0:
+        guard()
+        time.sleep(.002)
+      if not SEGMENT.fullmatch(directory.name):
+        continue
+      route = directory.name.rsplit("--", 1)[0]
+      if selected is not None and route not in selected:
+        continue
+      if directory.is_symlink() or not directory.is_dir():
+        blocked.add(route)
+        continue
+      if route in current or protected(directory):
+        blocked.add(route)
+      for name in ("rlog.zst", "qlog.zst"):
+        path = directory / name
+        try:
+          s = path.lstat()
+        except FileNotFoundError:
+          continue
+        if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or time.time()-s.st_mtime < 120:
+          blocked.add(route)
+        groups.setdefault(route, {})[path] = (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_size)
+    guard()
+    return {r: files for r, files in groups.items() if r not in blocked}, blocked & groups.keys()
+
+  def preview(self, root, body, current, guard):
+    routes = body.get("routes")
+    if body == {"scope": "all"}:
+      selected = None
+    elif (set(body) == {"scope", "routes"} and body["scope"] == "selected" and isinstance(routes, list) and routes
+          and all(isinstance(r, str) and re.fullmatch(r"[0-9a-f]{8}--[0-9a-f]{10}", r) for r in routes)):
+      selected = set(routes)
+    else:
+      raise ValueError("请选择行程或明确选择全部")
+    groups, blocked = self.scan(root, selected, current(), guard)
+    token = secrets.token_hex(16)
+    self.plan = (token, time.monotonic()+60, groups)
+    return dict(token=token, routes=len(groups), skipped=len(blocked) if selected is None else len(selected)-len(groups),
+                files=sum(map(len, groups.values())), size=sum(s[3] for files in groups.values() for s in files.values()))
+
+  def execute(self, root, body, current, guard):
+    if (not self.plan or set(body) != {"token", "confirm"} or body["confirm"] is not True or
+        body["token"] != self.plan[0] or time.monotonic() >= self.plan[1]):
+      raise ValueError("预览已失效，请重新确认")
+    _, _, groups = self.plan
+    self.plan = None
+    valid, _ = self.scan(root, groups, current(), guard)
+    removed = freed = done = 0
+    for route, files in groups.items():
+      if valid.get(route) != files:
+        continue
+      for path, identity in files.items():
+        if removed % 16 == 0:
+          time.sleep(.005)
+        guard()
+        if route in current() or protected(path.parent):
+          break
+        try:
+          fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+          try:
+            s = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or identity != (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_size):
+              break
+            guard()
+            os.unlink(path.name, dir_fd=fd)
+            removed += 1
+            freed += s.st_size
+          finally:
+            os.close(fd)
+        except FileNotFoundError:
+          break
+      else:
+        done += 1
+    return dict(routes=done, removed=removed, freed=freed, skipped=len(groups)-done)
+
+
 def category(kind, detail):
   if "WebSocketConnectionClosedException" in detail:
     return "WebSocket 连接关闭"

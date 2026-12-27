@@ -119,6 +119,83 @@ class TestCare(unittest.TestCase):
     self.assertEqual(care.identify("NameResolutionError")[0], "网络域名解析失败")
     self.assertEqual(care.identify("WebSocketAddressException")[0], "WebSocket 地址解析失败")
 
+  def logs(self, route):
+    seg = self.root / (route + "--0")
+    seg.mkdir(exist_ok=True)
+    return [self.create(seg / name) for name in ("rlog.zst", "qlog.zst")]
+
+  def preview(self, routes=None):
+    body = {"scope":"all"} if routes is None else {"scope":"selected","routes":routes}
+    return self.api("logs/delete-preview", body)
+
+  def delete(self, plan, expect=200):
+    return self.api("logs/delete", {"token":plan["token"],"confirm":True}, expect)
+
+  def test_multiselect_logs(self):
+    a, b = "00000001--1234567890", "00000002--1234567890"
+    files = self.logs(a) + self.logs(self.route)
+    other = self.logs(b)
+    self.assertEqual(len(self.api("logs/routes")["rows"]), 3)
+    plan = self.preview([a, self.route, a])
+    self.assertEqual(plan["routes"], 2)
+    self.assertEqual(self.delete(plan)["removed"], 4)
+    self.assertTrue(all(p.exists() for p in other + [self.file]))
+    self.assertFalse(any(p.exists() for p in files))
+    self.assertEqual([r["route"] for r in self.api("logs/routes")["rows"]], [b])
+    self.delete(plan, 400)
+
+  def test_all_pages_and_late_arrival(self):
+    for i in range(30):
+      self.logs(f"{i:08x}--1234567890")
+    self.assertTrue(self.api("logs/routes")["more"])
+    plan = self.preview()
+    self.assertEqual(plan["routes"], 30)
+    late = self.logs(self.route)
+    self.assertEqual(self.delete(plan)["removed"], 60)
+    self.assertTrue(all(p.exists() for p in late))
+
+  def test_protected_routes(self):
+    logs = self.logs(self.route)
+    plan = self.preview()
+    other = self.root / (self.route+"--1")
+    other.mkdir()
+    (other / "video.lock").touch()
+    self.assertEqual(self.delete(plan)["skipped"], 1)
+    (other / "video.lock").unlink()
+    with patch.object(care.os, "getxattr", create=True, return_value=b"1"):
+      self.assertEqual(self.preview()["routes"], 0)
+    self.s.CompanionHandler.params.get.return_value = self.route
+    self.assertEqual(self.preview()["routes"], 0)
+    self.assertTrue(all(p.exists() for p in logs))
+
+  def test_log_identity(self):
+    logs = self.logs(self.route)
+    plan = self.preview()
+    logs[0].write_bytes(b"changed")
+    self.assertEqual(self.delete(plan)["removed"], 0)
+    self.assertTrue(logs[1].exists())
+    logs[0].unlink()
+    logs[0].symlink_to(self.file)
+    self.assertEqual(self.preview()["routes"], 0)
+
+  def test_log_scope_and_guard(self):
+    files = self.logs(self.route)
+    for body in ({}, {"scope":"selected","routes":[]}, {"scope":"selected","routes":["../"]}, {"scope":"all","routes":[]}):
+      self.api("logs/delete-preview",body,400)
+    plan = self.preview()
+    self.api("logs/delete", {"token":plan["token"]}, 400)
+    self.s._IGNITION = (self.s._now(), True)
+    self.delete(plan,423)
+    self.s._IGNITION = (self.s._now(), False)
+    self.s.REPORTS.job = {"state":"working"}
+    self.delete(plan,400)
+    self.s.REPORTS.job = {}
+    with patch.object(care.time, "monotonic", return_value=time.monotonic()+65):
+      with self.assertRaises(ValueError):
+        self.s.LOG_CLEANUP.execute(self.root, {"confirm":True,"token":plan["token"]},lambda:"",lambda:None)
+    self.assertTrue(all(p.exists() for p in files))
+
+
   def test_bounded(self):
     f = self.s.FAULTS
     for i in range(300):

@@ -79,6 +79,17 @@ private struct Job: Decodable {
   let missing: [String]?
 }
 
+private struct LogPreview: Decodable {
+  let token: String
+  let routes, files, skipped: Int
+  let size: Int64
+}
+
+private struct LogResult: Decodable {
+  let routes, removed, skipped: Int
+  let freed: Int64
+}
+
 struct LogsView: View {
   @EnvironmentObject var store: C4Store
   @State private var rows: [Trip] = []
@@ -86,41 +97,144 @@ struct LogsView: View {
   @State private var loading = false
   @State private var search = ""
   @State private var message = ""
+  @State private var selecting = false
+  @State private var selected = Set<String>()
+  @State private var preview: LogPreview?
+  @State private var confirm = false
+  @State private var all = false
+  @State private var host = ""
+  @State private var result = ""
+
+  private var visible: [Trip] {
+    rows.filter { search.isEmpty || $0.route.localizedCaseInsensitiveContains(search) }
+  }
+
   var body: some View {
     List {
       Section {
-        Label("仅显示已结束的日志，按行程编号倒序", systemImage: "lock.shield").font(.footnote)
+        if (store.status?.companionAPI ?? 0) >= 15 {
+          Button {
+            selecting.toggle()
+            selected.removeAll()
+            result = ""
+          } label: {
+            Label(selecting ? "取消选择" : "选择行程",systemImage:selecting ? "xmark.circle" : "checkmark.circle")
+          }.disabled(loading)
+          if selecting { controls }
+        }
+        Label("仅显示已结束的日志，按行程编号倒序", systemImage:"lock.shield").font(.footnote)
         if !message.isEmpty { Text(message).foregroundStyle(.orange) }
+        if !result.isEmpty { Text(result).font(.callout) }
         if rows.isEmpty && !loading && message.isEmpty { Text("没有可读取的行程") }
       }
-      ForEach(rows.filter { search.isEmpty || $0.route.localizedCaseInsensitiveContains(search) }) { row in
-        NavigationLink { TripView(trip: row) } label: {
-          VStack(alignment: .leading, spacing: 6) {
+      ForEach(visible) { row in
+        if selecting {
+          Button {
+            if !selected.insert(row.id).inserted { selected.remove(row.id) }
+          } label: {
             HStack {
-              Text(String(row.route.prefix(8)).uppercased()).font(.headline.monospaced())
-              if row.gaps { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
-              Spacer()
-              Text(sizeText(row.size)).font(.subheadline)
-            }
-            Text(Date(timeIntervalSince1970: row.mtime).formatted() + " · \(row.count) 段").font(.caption).foregroundStyle(.secondary)
-          }.padding(.vertical, 4)
+              Image(systemName:selected.contains(row.id) ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(Theme.accent)
+              tripLabel(row)
+            }.contentShape(Rectangle())
+          }.buttonStyle(.plain).disabled(loading)
+        } else {
+          NavigationLink { TripView(trip:row) } label: { tripLabel(row) }
         }
       }
       if loading { ProgressView() }
-      if more { Button("加载更多") { Task { await load(false) } } }
+      if more { Button("加载更多") { Task { await load(false) } }.disabled(loading) }
       Text("时间取自设备文件，校时前可能不准。导出不会上传到云端。").font(.footnote).foregroundStyle(.secondary)
     }
-    .searchable(text: $search, prompt: "搜索已加载的行程编号")
-    .task { await load(true) }.refreshable { await load(true) }
+    .searchable(text:$search,prompt:"搜索已加载的行程编号")
+    .task(id:store.baseURL) {
+      rows = []
+      selected.removeAll()
+      selecting = false
+      confirm = false
+      result = ""
+      await load(true)
+    }
+    .refreshable { await load(true) }
+    .alert(all ? "永久删除全部可清理日志？" : "永久删除选中日志？", isPresented:$confirm, presenting:preview) { p in
+      Button("删除 \(p.routes) 趟日志",role:.destructive) { Task { await remove(p) } }
+      Button("取消",role:.cancel) {}
+    } message: { p in
+      Text("\(all ? "包括所有未加载的分页。" : "")共 \(p.files) 个文件，约 \(sizeText(p.size))，已排除 \(p.skipped) 趟。仅删除 C4 的 rlog 和 qlog，保留视频及其他记录。删除后无法恢复。")
+    }
   }
-  private func load(_ reset: Bool) async {
+
+  private var controls: some View {
+    Group {
+      Button(selected.isEmpty ? "全选当前列表" : "清空选择") {
+        if selected.isEmpty { selected = Set(visible.map(\.id)) } else { selected.removeAll() }
+      }.disabled(loading || (visible.isEmpty && selected.isEmpty))
+      Button("删除已选 · \(selected.count) 趟",role:.destructive) {
+        Task { await prepare(false) }
+      }.disabled(loading || selected.isEmpty)
+      Button("删除全部行驶日志（含所有分页）",role:.destructive) {
+        Task { await prepare(true) }
+      }.disabled(loading || rows.isEmpty || !search.isEmpty)
+      Text("只删除 rlog 和 qlog。跳过当前行程、锁定、受保护和最近两分钟内更新的日志。清空搜索后可删除全部。")
+        .font(.footnote).foregroundStyle(.secondary)
+    }
+  }
+
+  private func tripLabel(_ row:Trip) -> some View {
+    VStack(alignment:.leading,spacing:6) {
+      HStack {
+        Text(String(row.route.prefix(8)).uppercased()).font(.headline.monospaced())
+        if row.gaps { Image(systemName:"exclamationmark.triangle.fill").foregroundStyle(.orange) }
+        Spacer()
+        Text(sizeText(row.size)).font(.subheadline)
+      }
+      Text(Date(timeIntervalSince1970:row.mtime).formatted() + " · \(row.count) 段").font(.caption).foregroundStyle(.secondary)
+    }.padding(.vertical,4)
+  }
+
+  private func prepare(_ everything:Bool) async {
+    guard !loading, store.parked, everything ? search.isEmpty : !selected.isEmpty else { return }
+    loading = true
+    defer { loading = false }
+    message = ""
+    result = ""
+    host = store.baseURL
+    all = everything
+    do {
+      var body: [String:Any] = ["scope":everything ? "all" : "selected"]
+      if !everything { body["routes"] = Array(selected) }
+      let p: LogPreview = try await store.companion("logs/delete-preview",body)
+      guard p.routes > 0 else { message = "暂无可删除的日志，已跳过 \(p.skipped) 趟。"; return }
+      preview = p
+      confirm = true
+    } catch { message = error.localizedDescription }
+  }
+
+  private func remove(_ p:LogPreview) async {
+    guard !loading, store.parked, host == store.baseURL else { return }
+    loading = true
+    do {
+      let r:LogResult = try await store.companion("logs/delete",["token":p.token,"confirm":true])
+      result = "已删除 \(r.routes) 趟、\(r.removed) 个文件，共 \(sizeText(r.freed))。跳过或未完成 \(r.skipped + p.skipped) 趟。"
+      selected.removeAll()
+      selecting = false
+      await store.refreshStatus()
+    } catch {
+      result = error.localizedDescription + " 请刷新核对已删除的行程。"
+    }
+    loading = false
+    await load(true)
+  }
+
+  private func load(_ reset:Bool) async {
     guard !loading else { return }
     loading = true
     defer { loading = false }
     do {
-      let result: RouteList = try await store.companion("logs/routes?offset=\(reset ? 0 : rows.count)")
-      rows = reset ? result.rows : rows + result.rows.filter { !rows.map(\.id).contains($0.id) }
-      more = result.more
+      let page:RouteList = try await store.companion("logs/routes?offset=\(reset ? 0 : rows.count)")
+      let known = Set(rows.map(\.id))
+      rows = reset ? page.rows : rows + page.rows.filter { !known.contains($0.id) }
+      more = page.more
       message = ""
     } catch { message = error.localizedDescription }
   }

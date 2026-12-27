@@ -70,6 +70,7 @@ _TELEM_CACHE: dict = {
 
 
 STORAGE = care.Storage()
+LOG_CLEANUP = care.LogCleanup()
 FAULTS = care.Faults()
 REPORTS = Reports()
 TOOLS = maintenance.Instruments()
@@ -309,7 +310,7 @@ def _build_status(params: Params) -> dict:
 
   return {
     "ok": True,
-    "ts": time.time(), "sample_mono": time.monotonic(), "companion_api": 14,
+    "ts": time.time(), "sample_mono": time.monotonic(), "companion_api": 15,
     "is_offroad": params.get_bool("IsOffroad"),
     "chestnut_present": bool(_USB.get("present")),
     "chestnut_active": params.get_bool("ChestnutActive"),
@@ -1073,6 +1074,22 @@ class CompanionHandler(BaseHTTPRequestHandler):
       self._send_json({"error": "write failed"}, 500)
 
   def _write(self, path, body):
+    if path in ("/api/logs/delete-preview", "/api/logs/delete"):
+      _require_maintenance()
+      if not _MUX_LOCK.acquire(False):
+        raise ValueError("录像或日志正在读取，请稍后再试")
+      try:
+        if REPORTS.job.get("state") == "working":
+          raise ValueError("日志正在导出，请稍后再试")
+        if path == "/api/logs/delete-preview":
+          return LOG_CLEANUP.preview(REALDATA_DIR, body, _current_route, _require_maintenance)
+        try:
+          return LOG_CLEANUP.execute(REALDATA_DIR, body, _current_route, _require_maintenance)
+        finally:
+          with REPORTS.lock:
+            REPORTS.index_time = 0.
+      finally:
+        _MUX_LOCK.release()
     if path == "/api/storage/clear":
       return _storage(body)
     if path in ("/api/driving", "/api/gps", "/api/software", "/api/backup", "/api/logs/export", "/api/logs/cancel", "/api/system/reboot", "/api/system/onroad_cycle"):

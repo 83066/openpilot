@@ -11,6 +11,7 @@ Only the hotspot carries c4 <-> P4 traffic (tesla_drive_assist drops P4 packets 
 Run without arguments as the manager process; `--create-iface` is the root-only helper run through sudo.
 """
 import json
+import threading
 import os
 import select
 import socket
@@ -173,7 +174,27 @@ def devices():
   return result
 
 
-def ensure_sta(uuid, freq, log):
+def target_ap(rescan=False):
+  # Match the exact SSID from the active row. Never persist a BSSID.
+  rc, out = _run(["nmcli", "-t", "-e", "no", "-f", "IN-USE,FREQ,SIGNAL,BSSID,SSID", "dev", "wifi", "list",
+                  "ifname", STA_IFACE, "--rescan", "yes" if rescan else "no"])
+  if rc:
+    return None
+  ssid = None
+  candidates = []
+  for line in out.splitlines():
+    fields = line.split(":", 9)
+    if len(fields) != 10:
+      continue
+    active, freq, signal = fields[:3]
+    if active == "*":
+      ssid = fields[9]
+    elif freq.startswith("24") and signal.isdigit():
+      candidates.append((int(signal), ":".join(fields[3:9]), fields[9]))
+  return max((r for r in candidates if ssid and r[2] == ssid), default=(0, None, None))[1]
+
+
+def ensure_sta(uuid, freq, log, attempts=None):
   # Only change the selected client profile. Leave intentionally disabled networks alone.
   if not uuid:
     return True
@@ -194,8 +215,34 @@ def ensure_sta(uuid, freq, log):
     log("c4_ap_link: failed to constrain STA profile")
     return False
   if freq >= 4900:
-    # Never disable autoconnect. NetworkManager retries the saved bg profile.
-    rc, _ = _nmcli("-w", "12", "con", "up", "uuid", uuid, "ifname", STA_IFACE)
+    from openpilot.system.hardware import cloud_ready
+    if attempts is not None and attempts.get(uuid, 0):
+      return False
+    target = target_ap()
+    if attempts is not None:
+      if not target and "scan:"+uuid not in attempts and time.monotonic() < 60:
+        attempts["scan:"+uuid] = 1
+        target = target_ap(rescan=True)
+      if not target:
+        return False
+      attempts[uuid] = 1
+      try:
+        cloud_ready.SWITCH.write_text(str(time.monotonic()))
+      except OSError:
+        pass
+    # AGNOS may ignore the "ap" hint and rejoin the 5 GHz BSS. Pin only during activation.
+    pin = ["con", "modify", "--temporary", "uuid", uuid, "802-11-wireless.bssid"]
+    if target:
+      rc, previous = _run(["nmcli", "-g", "802-11-wireless.bssid", "con", "show", "uuid", uuid])
+      if rc or previous.strip() or _nmcli(*pin, target)[0]:
+        log("c4_ap_link: no temporary BSSID override available")
+        return False
+    try:
+      extra = ["ap", target] if target else []
+      rc, _ = _nmcli("-w", "8", "con", "up", "uuid", uuid, "ifname", STA_IFACE, *extra)
+    finally:
+      if target and _nmcli(*pin, "")[0]:
+        log("c4_ap_link: failed to release temporary BSSID")
     if rc:
       log("c4_ap_link: 2.4 GHz association failed")
     return False
@@ -212,6 +259,7 @@ class Link:
   def __init__(self):
     self.sta, self.ap = Retry(), Retry()
     self.boot = True
+    self.attempts = {}
     self.sta_uuid = ""
     self.ap_uuid = ""
     self.ssid = ""
@@ -230,12 +278,6 @@ class Link:
       return 2.5
     sta_name, uuid = state.get(STA_IFACE, ("", ""))
     freq = sta_freq_mhz() if uuid else 0
-    if not uuid:
-      self.sta_uuid = ""
-    elif sta_name != HOTSPOT_CONN and now >= self.sta.until and (uuid != self.sta_uuid or freq >= 4900):
-      ok = ensure_sta(uuid, freq, log)
-      self.sta.result(ok)
-      self.sta_uuid = uuid if ok else ""
     ap_name, ap_uuid = state.get(AP_IFACE, ("", ""))
     active = ap_name == HOTSPOT_CONN
     if exists and now >= self.ap.until:
@@ -253,6 +295,12 @@ class Link:
       if not rc:
         self.ap_uuid, self.ssid = ap_uuid, out.strip()
     write_status(active, freq, self.ssid)
+    if not uuid:
+      self.sta_uuid = ""
+    elif sta_name != HOTSPOT_CONN and now >= self.sta.until and (uuid != self.sta_uuid or freq >= 4900):
+      ok = ensure_sta(uuid, freq, log, self.attempts)
+      self.sta.result(ok)
+      self.sta_uuid = uuid if ok else ""
     if self.boot:
       self.boot = False
       return 1.
@@ -269,6 +317,8 @@ def main() -> None:
     return
 
   from openpilot.common.swaglog import cloudlog
+  from openpilot.system.hardware.cloud_ready import Monitor
+  threading.Thread(target=Monitor().run, daemon=True).start()
   link = Link()
   monitor = None
   try:

@@ -1157,9 +1157,17 @@ def main(exit_event: threading.Event | None = None):
   ws_uri = ATHENA_HOST + "/ws/v2/" + dongle_id
   api = Api(dongle_id)
 
+  from openpilot.system.hardware import cloud_ready
   conn_start = None
   conn_retries = 0
   while exit_event is None or not exit_event.is_set():
+    if not cloud_ready.ready("athena"):
+      conn_retries = 0
+      if exit_event is None:
+        time.sleep(1)
+      else:
+        exit_event.wait(1)
+      continue
     try:
       if conn_start is None:
         conn_start = time.monotonic()
@@ -1190,7 +1198,11 @@ def main(exit_event: threading.Event | None = None):
       conn_retries += 1
       params.remove("LastAthenaPingTime")
 
-    time.sleep(backoff(conn_retries))
+    delay = max(1, min(30, backoff(min(conn_retries, 6))))
+    if exit_event is None:
+      time.sleep(delay)
+    else:
+      exit_event.wait(delay)
 
 
 if __name__ == "__main__":

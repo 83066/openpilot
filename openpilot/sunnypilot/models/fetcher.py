@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 import time
+from openpilot.system.hardware import cloud_ready
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 import requests
 from requests.exceptions import (SSLError, RequestException, HTTPError)
@@ -92,7 +93,7 @@ class ModelCache:
     """Checks if the cache has expired"""
     current_time = int(time.monotonic() * 1e9)
     last_sync = self.params.get(self._LAST_SYNC_KEY) or 0
-    return bool(last_sync == 0) or (current_time - last_sync) >= self.cache_timeout
+    return not last_sync or not 0 <= current_time - last_sync < self.cache_timeout
 
   def get(self) -> tuple[dict, bool]:
     """
@@ -135,6 +136,9 @@ class ModelFetcher:
       for source, (_, suffix) in self.MODEL_SOURCES.items()
     }
     self._refetched: set[str] = set()
+    self.retry_at = {}
+    self.failures = {}
+    self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="manifest")
     self.params.put("ModelManager_ActiveJson", {
       "qcom": self.MODEL_URL,
       "chestnut": self.MODEL_URL_CHESTNUT,
@@ -210,7 +214,12 @@ class ModelFetcher:
     # 1. Try primary (origin or persisted winning mirror) first with tight connect/read timeout
     first_idx, first_url = candidates[0]
     first_timeout = (3.0, 5.0) if len(candidates) > 1 else (5.0, 10.0)
-    idx, url, res, http_err = _run_one(first_idx, first_url, first_timeout)
+    first = self.pool.submit(_run_one, first_idx, first_url, first_timeout)
+    try:
+      idx, url, res, http_err = first.result(timeout=FETCH_BUDGET_S)
+    except FuturesTimeoutError:
+      first.cancel()
+      return None
     if res is not None:
       json_data, parsed = res
       self.model_caches[source].set(json_data)
@@ -224,15 +233,15 @@ class ModelFetcher:
     # 2. Race remaining mirrors in bounded parallel waves (first valid manifest wins immediately)
     remaining = candidates[1:]
     if remaining:
-      wave_size = 4
+      wave_size = 2
       for start in range(0, len(remaining), wave_size):
         if time.monotonic() >= deadline:
           cloudlog.warning(f"Giving up on the {source} manifest until the next refresh")
           break
         wave = remaining[start:start + wave_size]
-        pool = ThreadPoolExecutor(max_workers=len(wave))
+        futs = []
         try:
-          futs = [pool.submit(_run_one, c_idx, c_url, (3.0, 6.0)) for c_idx, c_url in wave]
+          futs = [self.pool.submit(_run_one, c_idx, c_url, (3.0, 6.0)) for c_idx, c_url in wave]
           for fut in as_completed(futs, timeout=max(0.1, deadline - time.monotonic())):
             w_idx, w_url, w_res, w_err = fut.result()
             if w_res is not None:
@@ -246,7 +255,8 @@ class ModelFetcher:
         except FuturesTimeoutError:
           pass  # the deadline above ends it
         finally:
-          pool.shutdown(wait=False, cancel_futures=True)
+          for future in futs:
+            future.cancel()
 
     if last_http_error is not None:
       raise last_http_error
@@ -282,17 +292,24 @@ class ModelFetcher:
           # manifest version) - do not trust it, refetch so the source is repopulated
           cloudlog.warning(f"Cached models for {source} have no valid bundles; refetching")
       else:
-        self._refetched.add(source)
         cloudlog.warning(f"Cached models for {source} not valid; refetching once")
 
-    fetched_bundles = self._fetch_and_cache_models(source)
-    if fetched_bundles is not None:
-      return fetched_bundles
+    if time.monotonic() >= self.retry_at.get(source, 0) and cloud_ready.ready("catalog"):
+      try:
+        fetched_bundles = self._fetch_and_cache_models(source)
+      except HTTPError:
+        fetched_bundles = None
+      if fetched_bundles is not None:
+        self._refetched.add(source)
+        self.failures.pop(source, None)
+        self.retry_at.pop(source, None)
+        return fetched_bundles
+      self.failures[source] = min(6, self.failures.get(source, 0)+1)
+      self.retry_at[source] = time.monotonic() + min(120, 2**self.failures[source]*2)
+    if not cached_data or (not self._cache_matches_source(source, cached_data) and source not in self._refetched):
+      return []
 
-    if not cached_data:
-      cloudlog.warning("Failed to fetch fresh data and no cache available")
 
-    cloudlog.warning("Failed to fetch fresh data. Using expired cache as fallback")
     try:
       return self.model_parser.parse_models(cached_data)
     except Exception:

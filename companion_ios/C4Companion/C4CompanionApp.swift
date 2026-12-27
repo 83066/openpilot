@@ -71,6 +71,16 @@ struct RootTabView: View {
           Label("记录仪", systemImage: "video.fill")
         }
         .tag(2)
+
+        NavigationStack {
+          Group { if store.parked { LogsView() } else { Text("停车连接后可读取行程") } }
+            .navigationTitle("行驶日志").toolbar { connectToolbar }
+        }.tabItem { Label("日志", systemImage: "list.bullet.rectangle") }.tag(3)
+
+        NavigationStack {
+          Group { if store.parked { DeviceView() } else { Text("停车连接后可管理设备") } }
+            .navigationTitle("设备中心").toolbar { connectToolbar }
+        }.tabItem { Label("设备", systemImage: "cpu") }.tag(4)
       }
       .tint(Theme.accent)
 

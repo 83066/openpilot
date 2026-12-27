@@ -5,6 +5,7 @@ import platform
 from opendbc.car.structs import car
 from openpilot.cereal import custom
 from openpilot.common.params import Params
+from openpilot.sunnypilot.c4_companion.maintenance import gps_requested
 from openpilot.common.hardware import PC, COMMA_HARDWARE
 from openpilot.system.hardware.road_speed_control import TeslaLogRoute, shadow_enabled
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
@@ -53,7 +54,7 @@ def ublox(started: bool, params: Params, CP: car.CarParams) -> bool:
   use_ublox = ublox_available()
   if use_ublox != params.get_bool("UbloxAvailable"):
     params.put_bool("UbloxAvailable", use_ublox, block=True)
-  return started and use_ublox
+  return use_ublox and (started or (params.get_bool("IsOffroad") and gps_requested()))
 
 def joystick(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and params.get_bool("JoystickDebugMode")

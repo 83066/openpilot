@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 import asyncio
+from openpilot.system.hardware import cloud_ready
 import itertools
 import os
 import re
@@ -37,7 +38,7 @@ from openpilot.sunnypilot.system.opc4_model_choices import (get_choice_seq, is_d
 DOWNLOAD_TIMEOUT = (30, 30)
 DOWNLOAD_BACKOFF_S = (5.0, 15.0, 30.0, 60.0, 300.0)  # waits between attempts of a failing download, then it is dropped
 # 6 concurrent 4 MB pieces balance mobile/portable-WiFi stability and link saturation with lower retry waste
-MAX_CONCURRENT_PIECES = 6
+MAX_CONCURRENT_PIECES = 2
 PIECE_SIZE = 4 * 1024 * 1024
 PIECE_ATTEMPTS = 3
 PIECE_BACKOFF = 1.0  # seconds, growing linearly: waits 1 s then 2 s between a piece's three attempts
@@ -662,7 +663,7 @@ class ModelManagerSP:
         self.sm.update(0)
         self.chestnut_present = self.sm['deviceState'].chestnutPresent
         self.chestnut_seen = self.chestnut_seen or self.params.get_bool("ChestnutSeen")  # only ever set
-        self.online = self.sm['deviceState'].networkType != log.DeviceState.NetworkType.none
+        self.online = self.sm["deviceState"].networkType != log.DeviceState.NetworkType.none and cloud_ready.ready("catalog")
         if self.online and not self._prev_online:
           self._retry_after.clear()
           self._big_files_checked.clear()
@@ -688,7 +689,8 @@ class ModelManagerSP:
         self._ensure_backup_small_model()  # after carry_over_picks, so a pick waiting for its files is queued first
 
         self._fetch_big_model_files()
-        self._process_download_requests()
+        if cloud_ready.ready("catalog"):
+          self._process_download_requests()
         self._update_missing_alert()
 
         if self.params.get("ModelManager_ClearCache"):

@@ -3,6 +3,9 @@ import Foundation
 struct C4Status: Codable, Equatable {
   let ok: Bool
   let ts: Double
+  let companionAPI: Int?
+  let faultCount: Int?
+  let latestFault: String?
   let driveSync: Bool?
   let isOffroad: Bool
   let chestnutPresent: Bool
@@ -20,6 +23,9 @@ struct C4Status: Codable, Equatable {
 
   enum CodingKeys: String, CodingKey {
     case ok, ts, gpu, p4
+    case companionAPI = "companion_api"
+    case faultCount = "fault_count"
+    case latestFault = "latest_fault"
     case driveSync = "drive_sync"
     case isOffroad = "is_offroad"
     case chestnutPresent = "chestnut_present"
@@ -70,6 +76,8 @@ struct GpuTelemetry: Codable, Equatable {
 struct P4Status: Codable, Equatable {
   let enabled: Bool
   let online: Bool
+  let front, rear: [Int?]?
+  let hz, gap: Double?
   let frontMinCm: Int
   let rearMinCm: Int
   let packTempC: Double?
@@ -79,7 +87,7 @@ struct P4Status: Codable, Equatable {
   let preheatTargetC: Double
 
   enum CodingKeys: String, CodingKey {
-    case enabled, online
+    case enabled, online, front, rear, hz, gap
     case frontMinCm = "front_min_cm"
     case rearMinCm = "rear_min_cm"
     case packTempC = "pack_temp_c"

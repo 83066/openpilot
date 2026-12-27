@@ -14,6 +14,7 @@
 		AA0000050000000000000001 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000050000000000000001 /* Theme.swift */; };
 		AA0000060000000000000001 /* DashboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000060000000000000001 /* DashboardView.swift */; };
 		AA0000070000000000000001 /* ConfigView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000070000000000000001 /* ConfigView.swift */; };
+		AA0000170000000000000001 /* MaintenanceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000170000000000000001 /* MaintenanceViews.swift */; };
 		AA0000080000000000000001 /* DashcamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000080000000000000001 /* DashcamView.swift */; };
 		AA0000090000000000000001 /* ConnectionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000090000000000000001 /* ConnectionSheet.swift */; };
 		AA0000100000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000100000000000000001 /* Assets.xcassets */; };
@@ -27,6 +28,7 @@
 		BB0000050000000000000001 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		BB0000060000000000000001 /* DashboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardView.swift; sourceTree = "<group>"; };
 		BB0000070000000000000001 /* ConfigView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigView.swift; sourceTree = "<group>"; };
+		BB0000170000000000000001 /* MaintenanceViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaintenanceViews.swift; sourceTree = "<group>"; };
 		BB0000080000000000000001 /* DashcamView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashcamView.swift; sourceTree = "<group>"; };
 		BB0000090000000000000001 /* ConnectionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionSheet.swift; sourceTree = "<group>"; };
 		BB0000100000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -63,6 +65,7 @@
 				BB0000050000000000000001 /* Theme.swift */,
 				BB0000060000000000000001 /* DashboardView.swift */,
 				BB0000070000000000000001 /* ConfigView.swift */,
+				BB0000170000000000000001 /* MaintenanceViews.swift */,
 				BB0000080000000000000001 /* DashcamView.swift */,
 				BB0000090000000000000001 /* ConnectionSheet.swift */,
 				BB0000100000000000000001 /* Assets.xcassets */,
@@ -151,6 +154,7 @@
 				AA0000050000000000000001 /* Theme.swift in Sources */,
 				AA0000060000000000000001 /* DashboardView.swift in Sources */,
 				AA0000070000000000000001 /* ConfigView.swift in Sources */,
+				AA0000170000000000000001 /* MaintenanceViews.swift in Sources */,
 				AA0000080000000000000001 /* DashcamView.swift in Sources */,
 				AA0000090000000000000001 /* ConnectionSheet.swift in Sources */,
 			);
@@ -195,13 +199,13 @@
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_IDENTITY = "";
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 6;
 				INFOPLIST_FILE = C4Companion/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.2.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.opc4.companion;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = iphoneos;
@@ -217,13 +221,13 @@
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_IDENTITY = "";
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 6;
 				INFOPLIST_FILE = C4Companion/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.2;
+				MARKETING_VERSION = 1.2.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.opc4.companion;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = iphoneos;

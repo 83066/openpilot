@@ -4,8 +4,6 @@ struct ConnectionSheet: View {
   @EnvironmentObject var store: C4Store
   @Environment(\.dismiss) var dismiss
   @ObservedObject var discovery: BonjourDiscovery
-  @State private var pin = ""
-  @State private var revoke = false
   @State private var customHost = ""
 
   var body: some View {
@@ -21,26 +19,15 @@ struct ConnectionSheet: View {
                   Toggle("行驶同步", isOn: Binding(get: { store.status?.driveSync == true }, set: { on in
                     Task { await store.access("drive_sync", ["enabled": on]) }
                   }))
-                  Text("默认关闭。开启后，所有已配对设备在行驶中只能查看状态和 GPU 诊断。").font(.caption)
-                  Button("解除全部设备配对", role: .destructive) { revoke = true }
-                    .confirmationDialog("同时关闭行驶同步？", isPresented: $revoke) {
-                      Button("全部解除", role: .destructive) { Task { await store.access("unpair") } }
-                    }
+                  Text("默认关闭。开启后，行驶中只读仪表和 GPU 状态。").font(.caption)
                 } else if store.connected {
                   Text("行驶中只读，停车后可修改同步设置")
                 } else {
-                  Text(store.pairingHint).font(.caption)
+                  Text(store.connectionHint).font(.caption)
                   Button("停车后重新连接") { store.reconnect() }
                     .disabled(store.accessBusy)
-                  Button("让 C4 显示配对码") { Task { await store.access("pair/start") } }
-                    .disabled(store.accessBusy)
-                  HStack {
-                    SecureField("六位配对码", text: $pin).keyboardType(.numberPad)
-                    Button("配对") { Task { await store.access("pair", ["code": pin]); pin = "" } }
-                      .disabled(store.accessBusy || pin.count != 6)
-                  }
-                  Text("仅在可信热点配对，局域网传输未加密。").font(.caption)
                 }
+                Text("局域网直连，无需输入代码。仅在可信网络使用，局域网传输未加密。").font(.caption).foregroundStyle(.secondary)
               }
             }
             GlassCard {

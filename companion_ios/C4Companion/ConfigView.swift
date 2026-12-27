@@ -7,6 +7,9 @@ struct ConfigView: View {
   var body: some View {
     ScrollView {
       VStack(spacing: 14) {
+        NavigationLink { DrivingView() } label: {
+          GlassCard { HStack { Label("智能限速与驾驶学习", systemImage: "speedometer"); Spacer(); Image(systemName: "chevron.right") } }
+        }
         if let cfg = store.config {
           drivingStyleCard(cfg)
           togglesCard(cfg)
@@ -83,6 +86,16 @@ struct ConfigView: View {
             Task { await store.patchConfig(["follow_level": v]) }
           }
         }
+        configRow("原车限速辅助") {
+          PillSegmentPicker(options: ["关闭","原限速","+5","+10%"], selection: cfg.levels.slaMode) { v in
+            Task { await store.patchConfig(["sla_mode": v]) }
+          }
+        }
+        configRow("混控转向档位") {
+          PillSegmentPicker(options: ["关闭","微调","标准","大角","自由"], selection: cfg.levels.coopMode) { v in
+            Task { await store.patchConfig(["coop_mode": v]) }
+          }
+        }
         configRow("松油滑行") {
           PillSegmentPicker(options: ["柔和", "标准", "积极"], selection: cfg.levels.coastLevel) { v in
             Task { await store.patchConfig(["coast_level": v]) }
@@ -105,6 +118,9 @@ struct ConfigView: View {
         toggleRow("近距加塞预减速", subtitle: "识别旁车切入提前轻收油", isOn: cfg.flags.cutin, key: "cutin")
         toggleRow("大车/窄路轻避让", subtitle: "超越大车或窄路时轻微偏置", isOn: cfg.flags.sideAvoid, key: "side_avoid")
         toggleRow("智能切换端到端 (CEM)", subtitle: "低速/弯道/路口自动切 e2e", isOn: cfg.flags.cem, key: "cem")
+        toggleRow("平滑变道", subtitle: "变道过程平滑处理", isOn: cfg.flags.autoLcSmooth, key: "auto_lc_smooth")
+        toggleRow("转向灯暂停横向", subtitle: "与设备当前设置同步", isOn: cfg.flags.blinkerPause, key: "blinker_pause")
+        toggleRow("变道中止保护", subtitle: "保留原车及辅助驾驶保护", isOn: cfg.flags.lcAbort, key: "lc_abort")
         toggleRow("P4 雷达与电池预热联动", subtitle: "极端近距 ≤50cm 防撞 + 停车测距", isOn: cfg.flags.p4Enabled, key: "p4_enabled")
         toggleRow("行车日志自动上传", subtitle: "默认关闭，省随身 Wi-Fi 流量；连家用 Wi-Fi 可开启", isOn: cfg.flags.logUpload, key: "log_upload")
       }

@@ -78,7 +78,7 @@ class FirehoseLayoutBase(Widget):
       if not dongle_id or dongle_id == UNREGISTERED_DONGLE_ID:
         return
       identity_token = get_token(dongle_id)
-      response = api_get(f"v1/devices/{dongle_id}/firehose_stats", access_token=identity_token, session=self._session)
+      response = api_get(f"v1/devices/{dongle_id}/firehose_stats", timeout=4, access_token=identity_token, session=self._session)
       if response.status_code == 200:
         data = response.json()
         self._segment_count = data.get("firehose", 0)
@@ -88,7 +88,11 @@ class FirehoseLayoutBase(Widget):
 
   def _update_loop(self):
     drop_realtime()
+    from openpilot.system.hardware import cloud_ready
     while self._running:
+      if not cloud_ready.ready("comma"):
+        time.sleep(2)
+        continue
       if not ui_state.started and device._awake:
         self._fetch_firehose_stats()
       time.sleep(self.UPDATE_INTERVAL)

@@ -291,9 +291,17 @@ def main(exit_event: threading.Event | None = None):
   update_car_list_param()
 
   ws_uri = f"{SUNNYLINK_ATHENA_HOST}"
+  from openpilot.system.hardware import cloud_ready
   conn_start = None
   conn_retries = 0
   while (exit_event is None or not exit_event.is_set()) and sunnylink_ready(params):
+    if not cloud_ready.ready("sunny"):
+      conn_retries = 0
+      if exit_event is None:
+        time.sleep(1)
+      else:
+        exit_event.wait(1)
+      continue
     try:
       if conn_start is None:
         conn_start = time.monotonic()
@@ -330,7 +338,11 @@ def main(exit_event: threading.Event | None = None):
       else:
         cloudlog.exception("sunnylinkd.main.exception")
 
-    time.sleep(backoff(conn_retries))
+    delay = max(1, min(30, backoff(min(conn_retries, 6))))
+    if exit_event is None:
+      time.sleep(delay)
+    else:
+      exit_event.wait(delay)
 
   if not sunnylink_ready(params):
     cloudlog.debug("Reached end of sunnylinkd.main while sunnylink is not ready. Waiting 60s before retrying")

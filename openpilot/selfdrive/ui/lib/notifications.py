@@ -75,8 +75,9 @@ class Notifications:
   def _worker_thread(self) -> None:
     drop_realtime()
     from openpilot.selfdrive.ui.ui_state import ui_state, device
+    from openpilot.system.hardware import cloud_ready
     while True:
-      if not ui_state.started and device.awake:
+      if not ui_state.started and device.awake and cloud_ready.ready("comma"):
         try:
           self._fetch_notifications()
         except Exception as e:

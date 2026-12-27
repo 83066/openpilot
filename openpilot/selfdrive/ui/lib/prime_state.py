@@ -30,7 +30,7 @@ class Provider(str):
 
 class PrimeState:
   FETCH_INTERVAL = 5.0  # seconds between API calls
-  API_TIMEOUT = 10.0  # seconds for API requests
+  API_TIMEOUT = 4.0  # seconds for API requests
   SLEEP_INTERVAL = 0.5  # seconds to sleep between checks in the worker thread
 
   def __init__(self):
@@ -58,10 +58,10 @@ class PrimeState:
       pass
     return PrimeType.UNKNOWN
 
-  def _fetch_prime_status(self) -> None:
+  def _fetch_prime_status(self) -> bool:
     dongle_id = self._params.get("DongleId")
     if not dongle_id or dongle_id == UNREGISTERED_DONGLE_ID:
-      return
+      return True
 
     try:
       identity_token = get_token(dongle_id)
@@ -81,13 +81,15 @@ class PrimeState:
 
         commacare = data.get("commacare", False)
         self.set_commacare(commacare)
+      return response.status_code == 200
     except Exception as e:
       cloudlog.error(f"Failed to fetch prime status: {e}")
+      return False
 
-  def _fetch_pairing_provider(self) -> None:
+  def _fetch_pairing_provider(self) -> bool:
     dongle_id = self._params.get("DongleId")
     if not dongle_id or dongle_id == UNREGISTERED_DONGLE_ID:
-      return
+      return True
 
     try:
       identity_token = get_token(dongle_id)
@@ -98,8 +100,10 @@ class PrimeState:
         provider = Provider(user_id.partition("_")[0])
         email = data.get("email")
         self.set_provider(provider, email)
+      return response.status_code == 200
     except Exception as e:
       cloudlog.error(f"Failed to fetch pairing provider: {e}")
+      return False
 
   def set_type(self, prime_type: PrimeType) -> None:
     with self._lock:
@@ -147,12 +151,17 @@ class PrimeState:
   def _worker_thread(self) -> None:
     drop_realtime()
     from openpilot.selfdrive.ui.ui_state import ui_state, device
+    from openpilot.system.hardware import cloud_ready
+    failures = 0
     while self._running:
-      if not ui_state.started and device._awake:
-        self._fetch_prime_status()
-        self._fetch_pairing_provider()
-
-      for _ in range(int(self.FETCH_INTERVAL / self.SLEEP_INTERVAL)):
+      delay = 2.
+      if not ui_state.started and device._awake and cloud_ready.ready("comma"):
+        ok = self._fetch_prime_status()
+        if ok and self._running and not ui_state.started and self.is_paired():
+          ok = self._fetch_pairing_provider()
+        failures = 0 if ok else min(failures+1, 4)
+        delay = (30 if self.is_paired() else self.FETCH_INTERVAL) if ok else min(60, 5 * 2**failures)
+      for _ in range(int(delay / self.SLEEP_INTERVAL)):
         if not self._running:
           break
         time.sleep(self.SLEEP_INTERVAL)

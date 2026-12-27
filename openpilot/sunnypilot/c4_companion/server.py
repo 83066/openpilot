@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lightweight LAN companion HTTP API + iOS PWA server for comma four (c4).
 
-Paired clients only. Driving sync is read-only and disabled by default.
+Trusted LAN only. Driving sync is read-only and disabled by default.
 Provides:
   - GET  /                               -> Mobile Web App (iOS PWA)
   - GET  /api/status                     -> Temps, RAM, disk, Chestnut GPU, active models, P4 radar & battery
@@ -20,7 +20,6 @@ import datetime
 import hashlib
 import math
 from collections import deque
-from http.cookies import SimpleCookie
 import json
 import os
 import re
@@ -39,6 +38,9 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib import tesla_custom_config as tcfg
 from openpilot.common.hardware.usb import is_chestnut_usb_id
+from openpilot.sunnypilot.c4_companion import care, maintenance
+from openpilot.system.hardware import cloud_ready
+from openpilot.sunnypilot.c4_companion.reports import Reports, segments, inspect_segment
 from openpilot.sunnypilot.c4_companion.access import Access, byte_range, parked
 from openpilot.sunnypilot.c4_companion.diagnostics import Diagnostics
 from openpilot.sunnypilot.c4_companion.hevc_mp4 import mux_hevc_clip_to_mp4, mux_hevc_to_mp4
@@ -67,6 +69,11 @@ _TELEM_CACHE: dict = {
 }
 
 
+STORAGE = care.Storage()
+FAULTS = care.Faults()
+REPORTS = Reports()
+TOOLS = maintenance.Instruments()
+TOOLS.faults = FAULTS
 ACCESS = Access()
 DIAG = Diagnostics()
 _STATE = (0., None)
@@ -274,8 +281,21 @@ def _build_status(params: Params) -> dict:
 
   big_b = get_selected_bundle(params, "chestnut")
   small_b = get_selected_bundle(params, "qcom")
-  p4_peer = tcfg.get_p4_peer()
+  p4_peer = tcfg.get_p4_peer(max_age_s=2.)
+  def probes(side):
+    if not p4_peer:
+      return None
+    diag = p4_peer.get("diagnostic_probes", {})
+    stamp = (p4_peer if side == "front" else diag).get(side+"_ts", 0)
+    readings = diag.get(side)
+    if type(stamp) in (int, float) and 0 <= time.monotonic()-stamp <= .5 and isinstance(readings, list) and len(readings) == 6:
+      return [v if type(v) is int and 1 <= v <= 500 else None for v in readings]
+    return None
+
   p4_info = {
+    "front": probes("front"), "rear": probes("rear"),
+    "hz": p4_peer.get("eff_hz") if p4_peer else None,
+    "gap": p4_peer.get("gap_ms") if p4_peer else None,
     "enabled": tcfg.get_p4_enabled(),
     "online": p4_peer is not None,
     "front_min_cm": p4_peer.get("front_min_cm", -1) if p4_peer else -1,
@@ -289,7 +309,7 @@ def _build_status(params: Params) -> dict:
 
   return {
     "ok": True,
-    "ts": time.time(),
+    "ts": time.time(), "sample_mono": time.monotonic(), "companion_api": 14,
     "is_offroad": params.get_bool("IsOffroad"),
     "chestnut_present": bool(_USB.get("present")),
     "chestnut_active": params.get_bool("ChestnutActive"),
@@ -344,6 +364,17 @@ def _build_config() -> dict:
 
 
 def _apply_config(patch: dict) -> dict:
+  flags = {"tlssc", "tlssc_alert", "auto_personality", "auto_lc_smooth", "cutin", "side_avoid", "blinker_pause",
+           "cem", "lc_abort", "p4_enabled", "p4_preheat_enabled", "log_upload"}
+  for key, val in patch.items():
+    if key in flags:
+      valid = type(val) is bool
+    elif key == "p4_preheat_target_c":
+      valid = type(val) in (int, float) and 20 <= val <= 50
+    else:
+      valid = type(val) is int and val in tcfg.CONFIG_VALID_RANGES.get(key, ())
+    if not valid:
+      raise ValueError("设置项或数值无效")
   if "preset_mode" in patch:
     val = int(patch["preset_mode"])
     if val in (0, 1, 2):
@@ -376,7 +407,12 @@ def _apply_config(patch: dict) -> dict:
       setter(bool(patch[key]))
   if "p4_preheat_target_c" in patch:
     tcfg.set_p4_preheat_target_c(float(patch["p4_preheat_target_c"]))
-  return _build_config()
+  saved = _build_config()
+  for key, value in patch.items():
+    actual = saved["flags"].get(key, saved["levels"].get(key, saved.get(key)))
+    if actual != value and key != "preset_mode":
+      raise ValueError("部分配置未保存，请刷新核对")
+  return saved
 
 
 _VERIFY_LOCK = threading.Lock()
@@ -751,6 +787,47 @@ def _get_or_mux_mp4(seg_name: str, cam: str) -> Path:
   return dst
 
 
+def _current_route():
+  value = CompanionHandler.params.get("CurrentRoute") or ""
+  return value.decode() if isinstance(value, bytes) else value
+
+
+def _require_maintenance():
+  if not _offroad_models_ready():
+    raise PermissionError("请结束行程并关闭点火后操作")
+
+
+def _storage(body=None):
+  _require_maintenance()
+  if not _MUX_LOCK.acquire(False):
+    raise ValueError("录像正在处理，请稍后再试")
+  try:
+    if REPORTS.job.get("state") == "working":
+      raise ValueError("日志正在导出，请稍后再试")
+    return STORAGE.run(REALDATA_DIR, MP4_CACHE_DIR, _current_route, _require_maintenance, body)
+  finally:
+    if body is not None:
+      with _ROUTE_LOCK:
+        _ROUTES.clear()
+    _MUX_LOCK.release()
+
+
+def _driver_backup(body):
+  path = maintenance.BACKUP
+  if body.get("action") == "save":
+    config = _build_config()
+    data = {**config["levels"], **{k: v for k, v in config["flags"].items() if k not in ("p4_preheat_enabled", "log_upload", "p4_enabled")}}
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+  elif body.get("action") == "restore" and body.get("confirm") is True:
+    _apply_config(json.loads(path.read_text()))
+  else:
+    raise ValueError("请确认配置操作")
+  return {"ok": True}
+
+
 class CompanionHandler(BaseHTTPRequestHandler):
   protocol_version = "HTTP/1.1"
   params = Params()
@@ -759,16 +836,15 @@ class CompanionHandler(BaseHTTPRequestHandler):
     return
 
   def _authenticated(self):
-    # Direct LAN access without pairing code (kept method for handler compatibility).
-    return True
+    # No PIN. Do not expose management or reports via a public interface.
+    from ipaddress import ip_address, ip_network
+    address = ip_address(self.client_address[0])
+    return address.is_loopback or any(address in ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"))
 
   def _headers(self):
     self.send_header("Cache-Control", "no-store")
     self.send_header("X-Frame-Options", "DENY")
     self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-    if getattr(self, "_issued", None):
-      self.send_header("Set-Cookie", f"c4key={self._issued}; HttpOnly; SameSite=Strict; Path=/api/; Max-Age=2592000")
-      self._issued = None
 
   def _send_json(self, payload: dict, status: int = HTTPStatus.OK) -> None:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -817,7 +893,7 @@ class CompanionHandler(BaseHTTPRequestHandler):
       remaining = length
       while remaining > 0:
         chunk = f.read(min(256 * 1024, remaining))
-        if not chunk or not _parked() or not self._authenticated():
+        if not chunk or (content_type == "application/zip" and not _offroad_models_ready()) or not _parked() or not self._authenticated():
           self.close_connection = True
           return
         self.wfile.write(chunk)
@@ -838,10 +914,43 @@ class CompanionHandler(BaseHTTPRequestHandler):
         self._send_bytes(UI_HTML_PATH.read_bytes(), "text/html; charset=utf-8")
         return
       if not self._authenticated():
-        return self._send_json({"error": "pair required"}, 401)
+        return self._send_json({"error": "LAN only"}, 401)
       if path in ("/api/status", "/api/gpu"):
         return self._send_json(_snapshot(path, query))
       _require_parked()
+      if path == "/api/storage":
+        return self._send_json(_storage())
+      if path == "/api/faults":
+        _require_maintenance()
+        network = cloud_ready.diagnostics(self.params)
+        network["boot"] = FAULTS.boot
+        return self._send_json(dict(events=FAULTS.snapshot(), network=network,
+                                    device=maintenance.system_info(self.params, TOOLS)))
+      if path == "/api/device":
+        return self._send_json(maintenance.system_info(self.params, TOOLS))
+      if path == "/api/driving":
+        return self._send_json(maintenance.settings())
+      if path == "/api/gps":
+        return self._send_json(TOOLS.gps())
+      if path.startswith("/api/logs/"):
+        _require_maintenance()
+        current = _current_route()
+        if path == "/api/logs/routes":
+          return self._send_json(REPORTS.listing(REALDATA_DIR, current, int(query.get("offset", ["0"])[0])))
+        if path == "/api/logs/segment":
+          route = query.get("route", [""])[0]
+          index = int(query.get("index", ["-1"])[0])
+          if not any(x["index"] == index for x in segments(REALDATA_DIR, current, route).get(route, [])):
+            raise ValueError("无可读日志")
+          with _MUX_LOCK:
+            return self._send_json(inspect_segment(REALDATA_DIR / f"{route}--{index}" / "qlog.zst", _require_maintenance))
+        key = query.get("id", [""])[0]
+        job = REPORTS.status(key)
+        if path == "/api/logs/status":
+          return self._send_json(job)
+        if path == "/api/logs/file" and job["state"] == "ready" and not job.get("cancel"):
+          return self._send_file_range(REPORTS.cache / (key+".zip"), "application/zip", "C4-report.zip")
+        raise ValueError("导出未完成")
       if path == "/api/config":
         self._send_json(_build_config())
         return
@@ -932,6 +1041,9 @@ class CompanionHandler(BaseHTTPRequestHandler):
   def do_POST(self) -> None:
     path = unquote(urlparse(self.path).path)
     try:
+      if not self._authenticated():
+        self.close_connection = True
+        return self._send_json({"error":"LAN only"}, 403)
       clen = int(self.headers.get("Content-Length", "0"))
       if not 0 <= clen <= 65536 or self.headers.get_content_type() != "application/json" or (
           "Origin" in self.headers and self.headers["Origin"] != "http://" + self.headers.get("Host", "")):
@@ -940,13 +1052,17 @@ class CompanionHandler(BaseHTTPRequestHandler):
       body = json.loads(self.rfile.read(clen))
       if not isinstance(body, dict):
         raise ValueError("expected object")
-      with ACCESS.lock:
+      if not ACCESS.lock.acquire(False):
+        return self._send_json({"error": "设备正在处理其他操作，请稍后再试"}, 409)
+      try:
         if path in ("/api/pair/start", "/api/pair", "/api/unpair"):
           # Pairing code removed; keep endpoints as no-op for older iOS app builds.
           result = {"ok": True}
         else:
           _require_parked()
           result = self._write(path, body)
+      finally:
+        ACCESS.lock.release()
       self._send_json(result, 200)
     except PermissionError as e:
       self._send_json({"error": str(e)}, 423)
@@ -957,6 +1073,26 @@ class CompanionHandler(BaseHTTPRequestHandler):
       self._send_json({"error": "write failed"}, 500)
 
   def _write(self, path, body):
+    if path == "/api/storage/clear":
+      return _storage(body)
+    if path in ("/api/driving", "/api/gps", "/api/software", "/api/backup", "/api/logs/export", "/api/logs/cancel", "/api/system/reboot", "/api/system/onroad_cycle"):
+      _require_maintenance()
+      if path == "/api/gps":
+        return TOOLS.request(body.get("seconds"), _offroad_models_ready)
+      if path == "/api/driving":
+        return maintenance.apply_settings(body)
+      if path == "/api/software":
+        return maintenance.update(self.params, body.get("action"))
+      if path == "/api/backup":
+        return _driver_backup(body)
+      if path == "/api/logs/cancel":
+        return REPORTS.status(body.get("id"), True)
+      if path == "/api/logs/export":
+        route = body.get("route")
+        return REPORTS.start(REALDATA_DIR, _current_route(), body,
+                             lambda: _offroad_models_ready() and _current_route() != route,
+                             dict(system=maintenance.system_info(self.params, TOOLS), gpu=DIAG.details(),
+                                  progress=maintenance.settings()["progress"]))
     if path == "/api/drive_sync" and isinstance(body.get("enabled"), bool):
       ACCESS.save(ACCESS.devices, body["enabled"])
     elif path == "/api/config":
@@ -970,7 +1106,7 @@ class CompanionHandler(BaseHTTPRequestHandler):
     elif path == "/api/system/onroad_cycle" and body.get("confirm") is True:
       self.params.put_bool("OnroadCycleRequested", True)
     elif path == "/api/system/reboot" and body.get("confirm") is True:
-      threading.Timer(.5, lambda: _parked() and subprocess.run(["sudo", "reboot"], check=False)).start()
+      threading.Timer(.5, lambda: _offroad_models_ready() and subprocess.run(["sudo", "reboot"], check=False)).start()
     else:
       raise ValueError("unknown operation or missing confirmation")
     return {"ok": True}
@@ -988,20 +1124,27 @@ def _snapshot(path, query):
     return base
   if time.monotonic() >= _DEMAND:
     _READY.clear()
-    _DEMAND = time.monotonic() + 5
+    _DEMAND = time.monotonic() + 7
     _WAKE.set()
   else:
-    _DEMAND = time.monotonic() + 5
+    _DEMAND = time.monotonic() + 7
   if not _READY.is_set():
     _READY.wait(1.5)
     if _parked() != off or (not off and not (ACCESS.sync and _STATE[1] is True and 0 <= _now() - _STATE[0] < 2)):
       raise PermissionError("parking state changed")
   snap = _SNAPSHOT
-  if not snap or time.time() - snap["ts"] > 6:
+  if not snap or not (0 <= (time.monotonic() - snap["sample_mono"] if "sample_mono" in snap else time.time() - snap["ts"]) <= 6):
     raise ValueError("sampler unavailable")
   if path == "/api/gpu":
     return DIAG.details()
   result = {**snap, **base}
+  if models_ready:
+    with FAULTS.lock:
+      result["fault_count"] = len(FAULTS.rows)
+      if FAULTS.rows:
+        result["latest_fault"] = FAULTS.rows[0]["kind"]
+  if "p4" in snap and time.monotonic()-snap.get("sample_mono",0.) > .5:
+    result["p4"] = dict(snap["p4"], front=None, rear=None)
   gpu = snap["gpu"]
   if gpu["online"] and (not _USB.get("present") or not 0 <= time.time() - gpu["sample_ts"] <= 15):
     result.update(gpu={"online": False}, chestnut_active=False)
@@ -1019,6 +1162,11 @@ def _sample_loop():
   global _SNAPSHOT
   while True:
     try:
+      FAULTS.flush()
+      try:
+        REPORTS.expire()
+      except OSError:
+        pass
       if time.monotonic() < _DEMAND:
         snap = _build_status(CompanionHandler.params)
       else:
@@ -1039,14 +1187,19 @@ def _sample_loop():
       _READY.set()
     except Exception:
       cloudlog.exception("companion sampler failed")
-    time.sleep(1)
+    time.sleep(1 if _SNAPSHOT.get("p4", {}).get("online") else 2)
 
 
 def _start_logs():
   sock = messaging.sub_sock("logMessage", conflate=False)
   while True:
     for msg in messaging.drain_sock(sock, wait_for_one=True):
-      DIAG.observe(str(msg.logMessage))
+      try:
+        text = str(msg.logMessage)
+        DIAG.observe(text)
+        TOOLS.observe(text)
+      except (ValueError, TypeError, AttributeError, RecursionError):
+        continue
 
 
 def _start_bonjour(port: int) -> subprocess.Popen | None:
@@ -1063,6 +1216,27 @@ def _start_bonjour(port: int) -> subprocess.Popen | None:
     return None
 
 
+class CompanionServer(ThreadingHTTPServer):
+  slots = threading.BoundedSemaphore(8)
+
+  def process_request(self, request, client_address):
+    if not self.slots.acquire(False):
+      self.shutdown_request(request)
+      return
+    try:
+      request.settimeout(15)
+      super().process_request(request, client_address)
+    except Exception:
+      self.slots.release()
+      raise
+
+  def process_request_thread(self, request, client_address):
+    try:
+      super().process_request_thread(request, client_address)
+    finally:
+      self.slots.release()
+
+
 def main() -> None:
   try:
     os.nice(10)
@@ -1070,10 +1244,11 @@ def main() -> None:
     pass
 
   ACCESS.cancel()
+  threading.Thread(target=TOOLS.watch, args=(messaging, _offroad_models_ready, CompanionHandler.params, cloudlog), daemon=True).start()
   for worker in (_telemetry_loop, _sample_loop, _start_logs):
     threading.Thread(target=worker, daemon=True).start()
   avahi = _start_bonjour(PORT)
-  server = ThreadingHTTPServer(("0.0.0.0", PORT), CompanionHandler)
+  server = CompanionServer(("0.0.0.0", PORT), CompanionHandler)
   cloudlog.warning(f"c4_companion listening on 0.0.0.0:{PORT}")
   try:
     server.serve_forever()

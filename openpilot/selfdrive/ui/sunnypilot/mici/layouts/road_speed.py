@@ -35,6 +35,8 @@ class RoadSpeedLayout(NavScroller):
     self.confirm.set_click_callback(self.accept)
     self.resume = BigButton("恢复调速", description="解除本次手动调速暂停。")
     self.resume.set_click_callback(self.accept)
+    self.stock_only = BigButton("当前限速来源", description="仅原车 CAN。旧配置点击切换，前方预告仍由独立开关管理。")
+    self.stock_only.set_click_callback(lambda: self.save("source", 3) if ui_state.is_offroad() else None)
     self.verify = BigToggle("自动增速确认", toggle_callback=lambda on: self.save("mode", 3 if on else 2),
                             description="开启后，提速需要确认。\n仅在两种升降速模式间切换。")
     self.sync = toggle("sync", "原车巡航同步", "需要车辆总线和匹配的 Panda 固件。停车开启，下一行程生效。可能上调原车设定速度。")
@@ -56,7 +58,7 @@ class RoadSpeedLayout(NavScroller):
       self.target, self.action, self.confirm, self.resume,
       choice("mode", "控制模式", road.MODES, "仅显示、仅降速、自动升降或确认提速。"),
       choice("style", "自动提速节奏", road.STYLES, "原车滚轮每次加速同步间隔 1 / 0.75 / 0.5 秒。降速不受影响。"),
-      choice("source", "限速来源", road.SOURCES, "默认仅原车 CAN（国内高德/视觉融合限速），也可与 C4 地图对比。"),
+      self.stock_only,
       self.verify, self.offset, self.ceiling,
       toggle("ahead", "前方提前减速", "地图预告只用于降速。当前限速冲突或无法核实方向时不采用预告。"),
       toggle("manual", "手动调速优先", "手动降速后暂停提速，仍按道路降速。自动模式上调至限速目标并确认后恢复。\n支持原车滚轮时，1.5 秒内反向滚动并收到双向反馈也可恢复。"),
@@ -72,6 +74,8 @@ class RoadSpeedLayout(NavScroller):
       button.set_checked(self.cfg[key])
     for key, (button, labels) in self.choices.items():
       button.set_value(labels[self.cfg[key]])
+    self.stock_only.set_value("仅原车 CAN" if self.cfg["source"] == 3 else "旧配置 · 点击切换")
+    self.stock_only.set_enabled(self.cfg["source"] != 3 and ui_state.is_offroad())
     self.verify.set_enabled(self.cfg["mode"] >= 2)
     self.verify.set_checked(self.cfg["mode"] == 3)
     self.ceiling.set_value(f'{self.cfg["maximum"]} km/h')
@@ -106,6 +110,11 @@ class RoadSpeedLayout(NavScroller):
     if time.monotonic() < self.next_refresh:
       return
     self.next_refresh = time.monotonic() + .3
+    if ui_state.is_offroad():
+      updated = road.config()
+      if updated != self.cfg:
+        self.cfg = updated
+        self.refresh()
     now = time.monotonic_ns()
     self.sync.set_enabled(ui_state.is_offroad() or self.cfg["sync"])
     data = road.status(now)

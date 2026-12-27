@@ -953,6 +953,7 @@ class P4RadarUdpClient:
         json.dump({
           "p4_ip": self.p4_ip,
           "front_ts": self.front_ts,
+          "diagnostic_probes": getattr(self, "_diagnostic_probes", {}),
           "front_frames": self.front_frame,
           "udp_ts": self.last_rx_ts,
           "gap_ms": self.gap_ms,
@@ -1077,6 +1078,12 @@ class P4RadarUdpClient:
       self._front_seq, self._front_ms = seq, source
       self._clear_probes = (frame is not None and fresh_on_p4 and f_min > P4_RADAR_BLOCK_CM
                             and all(v > P4_RADAR_BLOCK_CM for v in probes))
+      # Diagnostic copy only. Never feed rear samples into the control path.
+      rear = d.get("rear_raw", d.get("rear"))
+      rear_age = d.get("rear_age_ms")
+      self._diagnostic_probes = {"front": probes, "rear": [_p4_probe_cm(v) for v in rear]
+                                 if isinstance(rear, list) and len(rear) == 6 else [],
+                                 "rear_ts": ts - rear_age / 1000 if type(rear_age) is int and 0 <= rear_age <= 500 else 0}
       self.front_rx_ts = ts
       self.front_ts = ts - f_age_ms / 1000.0 if fresh_on_p4 else 0.0
       self.front_min_cm = f_min if fresh_on_p4 else -1

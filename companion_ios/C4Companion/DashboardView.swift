@@ -11,7 +11,7 @@ struct DashboardView: View {
       VStack(spacing: 14) {
         heroCard
         if store.paused {
-          Text(store.pairingHint)
+          Text(store.connectionHint)
           Button("停车后重新连接") { store.reconnect() }
         }
         if store.connected {
@@ -19,9 +19,27 @@ struct DashboardView: View {
             Label("GPU 诊断与最近 30 分钟趋势", systemImage: "chart.xyaxis.line")
           }
         }
+        if store.parked && (store.status?.companionAPI ?? 0) >= 13 {
+          NavigationLink { FaultHistoryView() } label: {
+            Label("网络诊断与故障记录", systemImage:"stethoscope")
+            Text("历史 \(store.status?.faultCount ?? 0) 组").font(.caption).foregroundStyle(.secondary)
+          }
+        }
+        if store.parked {
+          if (store.status?.companionAPI ?? 0) >= 12 {
+            NavigationLink { DeviceView() } label: {
+              Label("GPS 测试与设备健康", systemImage:"waveform.path.ecg")
+            }
+          } else {
+            Text("当前 C4 服务版本较早，日志与独立测试需升级设备端。").font(.caption).foregroundStyle(.orange)
+          }
+        }
         gpuDetailCard
         telemetryGrid
-        p4Card.disabled(!store.parked)
+        if store.status?.p4.online == true {
+          p4Card.disabled(!store.parked)
+          if let radar = store.status?.p4 { ProbeView(radar: radar) }
+        }
         if store.parked { quickActionsCard }
       }
       .padding(.horizontal, 16)
@@ -200,9 +218,7 @@ struct DashboardView: View {
           )
           gpuMiniTile(
             title: "功耗 / 上限",
-            value: (g?.powerW != nil)
-              ? String(format: "%.0f/%.0fW", g?.powerW ?? 0, g?.powerLimitW ?? 100)
-              : String(format: "--/%.0fW", g?.powerLimitW ?? 100),
+            value: (g?.powerW.map { String(format:"%.0f W",$0) } ?? "—") + " / " + (g?.powerLimitW.map { String(format:"%.0f W",$0) } ?? "—"),
             color: Theme.amber
           )
           gpuMiniTile(
@@ -254,12 +270,14 @@ struct DashboardView: View {
         value: s.map { "\($0.memUsedPct)%" } ?? "--",
         color: (s?.memUsedPct ?? 0) > 85 ? Theme.amber : Theme.blue
       )
+      NavigationLink { StorageView() } label: {
       metricTile(
         icon: "internaldrive.fill",
-        title: "剩余存储",
+        title: "剩余存储 ›",
         value: s.map { String(format: "%.1f GB", $0.diskFreeGb) } ?? "--",
         color: (s?.diskFreeGb ?? 10) < 3.0 ? Theme.red : Theme.accent
       )
+      }.buttonStyle(.plain).disabled(!store.parked || (s?.companionAPI ?? 0) < 13)
     }
   }
 
@@ -452,7 +470,7 @@ struct DashboardView: View {
   }
 }
 
-private struct GPUDiagnostics: View {
+struct GPUDiagnostics: View {
   @EnvironmentObject var store: C4Store
   private let names = ["disconnect": "USB 断开", "timeout": "超时线索（含 -7）", "usb_error": "USB -71",
                        "load_failed": "模型加载失败", "fallback": "模型回退", "telemetry_lost": "遥测中断"]

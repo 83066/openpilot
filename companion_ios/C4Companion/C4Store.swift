@@ -25,6 +25,7 @@ final class C4Store: ObservableObject {
 
   init() {
     let cfg = URLSessionConfiguration.default
+    cfg.httpMaximumConnectionsPerHost = 4
     cfg.timeoutIntervalForRequest = 4.0
     cfg.timeoutIntervalForResource = 120.0
     cfg.waitsForConnectivity = false
@@ -34,7 +35,7 @@ final class C4Store: ObservableObject {
   @Published var paused = false
   @Published var diagnostics: GPUReport?
   @Published var active = false
-  @Published var pairingHint = ""
+  @Published var connectionHint = ""
   var tab = 0
   var showingGPU = false
   var parked: Bool { active && connected && status?.isOffroad == true && !paused }
@@ -45,6 +46,25 @@ final class C4Store: ObservableObject {
   private var statusID = 0
   private var downloadID: UUID?
   private var transfer: URLSession?
+
+  func companion<T: Decodable>(_ path: String, _ body: [String: Any]? = nil) async throws -> T {
+    guard parked, let url = URL(string: baseURL + "/api/" + path) else { throw CompanionError("请停车连接 C4") }
+    let id = generation
+    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+    if let body {
+      request.httpMethod = "POST"
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      request.httpBody = try JSONSerialization.data(withJSONObject: body)
+    }
+    let (data, response) = try await session.data(for: request)
+    guard id == generation, parked, !Task.isCancelled else { throw CancellationError() }
+    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+      if (response as? HTTPURLResponse)?.statusCode == 404 { throw CompanionError("此功能需要同步更新 C4 服务至 1.2") }
+      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      throw CompanionError(obj?["error"] as? String ?? "请求失败，请结束行程后重试")
+    }
+    return try JSONDecoder().decode(T.self, from: data)
+  }
 
   private func clear() {
     connected = false
@@ -65,9 +85,10 @@ final class C4Store: ObservableObject {
     pollTask = Task {
       await refreshAll()
       while !Task.isCancelled && !paused {
-        try? await Task.sleep(nanoseconds: tab == 0 ? 3_000_000_000 : 15_000_000_000)
+        let seconds: UInt64 = !connected ? 10 : showingGPU ? 3 : tab == 0 ? 5 : 15
+        try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
         guard !Task.isCancelled, active, !paused else { return }
-        if tab == 0 || !connected {
+        if tab == 0 || showingGPU || !connected {
           await refreshStatus()
         } else {
           await checkAccess()
@@ -86,7 +107,7 @@ final class C4Store: ObservableObject {
 
   func reconnect() {
     paused = false
-    pairingHint = ""
+    connectionHint = ""
     start()
   }
 
@@ -114,8 +135,8 @@ final class C4Store: ObservableObject {
       generation += 1
       pollTask?.cancel()
       clear()
-      pairingHint = http.statusCode == 423 ? "交互已锁定，停车后重新连接" : "请先配对 C4"
-      lastError = pairingHint
+      connectionHint = http.statusCode == 423 ? "交互已锁定，停车后重新连接" : "C4 拒绝连接，请检查服务版本"
+      lastError = connectionHint
     }
     return http.statusCode == 200
   }
@@ -126,45 +147,18 @@ final class C4Store: ObservableObject {
     guard active, !accessBusy, let url = URL(string: "\(baseURL)/api/\(action)") else { return }
     accessBusy = true
     defer { accessBusy = false }
-    if action == "pair/start" || action == "pair" {
-      // A pending unauthenticated poll must not overwrite a fresh pairing response.
-      generation += 1
-      paused = true
-      pollTask?.cancel()
-      pairingHint = action == "pair/start" ? "正在请求 C4 显示配对码…" : "正在验证配对码…"
-    }
     let id = generation
     do {
       var req = URLRequest(url: url)
       req.httpMethod = "POST"
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
       req.httpBody = try JSONSerialization.data(withJSONObject: body)
-      let (data, response) = try await session.data(for: req)
+      let (_, response) = try await session.data(for: req)
       guard id == generation else { return }
-      let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-      guard accept(response) else {
-        guard id == generation else { return }
-        switch result?["error"] as? String {
-        case "pairing cooldown": pairingHint = "尝试次数过多，请等 60 秒再请求配对码"
-        case "expired": pairingHint = "配对码已过期，请重新请求"
-        case "invalid code": pairingHint = "配对码不正确，请核对 C4 屏幕"
-        default: pairingHint = "操作失败，请检查 C4 服务或稍后重试"
-        }
-        return
-      }
-      if action == "unpair" {
-        clear()
-        paused = true
-        pollTask?.cancel()
-        pairingHint = "已解除所有配对"
-      } else if action == "pair/start" {
-        let seconds = result?["expires_in"] as? Int ?? 90
-        pairingHint = "请查看 C4 屏幕，配对码还剩约 \(seconds) 秒有效"
-      } else {
-        reconnect()
-      }
+      guard accept(response) else { showToast("操作失败，请确认停车状态"); return }
+      reconnect()
     } catch {
-      if id == generation { pairingHint = "未收到 C4 响应，请检查局域网权限和设备地址" }
+      if id == generation { connectionHint = "未收到 C4 响应，请检查局域网权限和设备地址" }
     }
   }
 
@@ -203,7 +197,7 @@ final class C4Store: ObservableObject {
     }
     guard var parts = URLComponents(string: trimmed), parts.host != nil, parts.user == nil,
           parts.password == nil, parts.query == nil, parts.fragment == nil, ["","/"].contains(parts.path)
-    else { pairingHint = "地址格式错误"; return }
+    else { connectionHint = "地址格式错误"; return }
     parts.path = ""
     if parts.port == nil { parts.port = 8088 }
     guard let host = parts.string else { return }
@@ -217,14 +211,19 @@ final class C4Store: ObservableObject {
     await refreshStatus()
     if parked && !Task.isCancelled {
       if tab == 2 { if !isLoadingRoutes { await refreshRoutes() } }
-      else {
+      else if tab == 0 || tab == 1 {
         await refreshConfig()
         if tab == 1 { await refreshModels() }
       }
     }
   }
 
+  private var refreshingEpoch: Int?
   func refreshStatus() async {
+    guard refreshingEpoch != generation else { return }
+    refreshingEpoch = generation
+    let requestGeneration = generation
+    defer { if refreshingEpoch == requestGeneration { refreshingEpoch = nil } }
     guard active, !paused, let url = URL(string: "\(baseURL)/api/status") else { return }
     statusID += 1
     let id = statusID, epoch = generation
@@ -236,7 +235,7 @@ final class C4Store: ObservableObject {
       guard decoded.driveSync != nil else {
         clear()
         paused = true
-        pairingHint = "请先更新 C4 服务"
+        connectionHint = "请先更新 C4 服务"
         return
       }
       if !decoded.isOffroad {
@@ -321,7 +320,11 @@ final class C4Store: ObservableObject {
         let (data, resp) = try await session.data(for: req)
         guard id == generation, accept(resp), parked else { showToast("未保存"); return }
         config = try JSONDecoder().decode(C4Config.self, from: data)
-      } catch { pending = [:]; showToast("保存失败，请刷新核对"); return }
+      } catch {
+        guard id == generation else { return }
+        showToast("部分设置未保存，请刷新核对")
+        if pending.isEmpty { await refreshConfig(); return }
+      }
     }
     showToast(toast)
   }
@@ -479,6 +482,7 @@ final class C4Store: ObservableObject {
     downloadLabel = "正在封装并下载 \(label)..."
     downloadProgress = 0
     let cfg = URLSessionConfiguration.default
+    cfg.httpMaximumConnectionsPerHost = 4
     cfg.timeoutIntervalForRequest = 90
     cfg.timeoutIntervalForResource = 900
     let client = URLSession(configuration: cfg)

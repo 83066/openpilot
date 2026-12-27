@@ -60,7 +60,7 @@ class CompanionTest(unittest.TestCase):
     sock.makefile.return_value = io.BytesIO(req)
     output = io.BytesIO()
     sock.sendall.side_effect = output.write
-    self.s.CompanionHandler(sock, ("localhost", 0), None)
+    self.s.CompanionHandler(sock, ("127.0.0.1", 0), None)
     result = output.getvalue()
     return int(result.split()[1]), result
 

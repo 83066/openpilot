@@ -79,7 +79,8 @@ class RoadSpeed:
     if ps.safetyModel != "tesla" or not (ps.safetyParam & 1):
       return "mode"
     if not getattr(ps, "teslaCapabilitiesKnown", False):
-      return "unknown"
+      reader = getattr(ps, "teslaCapabilityReader", None)
+      return "unknown" if reader is None else "h7_legacy" if reader else "pandad_legacy"
     if not ps.teslaLongConfigured:
       return "no_long"
     if not ps.teslaWheelConfigured:
@@ -213,6 +214,14 @@ class RoadSpeed:
                     preview_shortfall_m=round(road.preview_shortfall_m(row), 1) if self.active else 0.,
                     warning=road.short_notice(row, self.active, cfg, (now - start) * 1e-9))
     return self.cap
+
+  def verified_sign(self):
+    r = self.row
+    if (self.active and r and r["source"] in ("car", "both") and not r["conflict"] and r["car"]
+        and not r["tracking"] and not r["preview_hold"] and not self.sync_fault
+        and self.cap == self.policy.confirmed_limit == r["effective_limit"] and r["car"] <= self.cap <= r["car"] + road.MAX_OFFSET_KPH):
+      return float(r["car"])
+    return 0.
 
   def ahead_distance(self):
     return float(self.row["distance"]) if self.active and road.active_preview(self.row) else 0.

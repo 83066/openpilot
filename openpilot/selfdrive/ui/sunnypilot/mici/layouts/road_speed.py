@@ -176,10 +176,12 @@ class DrivingShadowLayout(NavScroller):
     self.learn_status = BigButton("学习状态")
     self.habits = {k: BigButton(v + " · 习惯", description="至少两趟手动驾驶，按行程取中位数。仅供参考。") for k, v in learning.ROADS.items()}
     self.validation = {k: BigButton(v + " · 偏差", description="至少五趟，最近一趟与之前行程中位数的绝对差值。") for k, v in learning.ROADS.items()}
+    self.starts = {k: BigButton(v + " · 起步", description="空车道 / 跟车。踩下踏板后首秒平均加速度（m/s²），仅统计手动起步。") for k, v in learning.ROADS.items()}
     self.progress = {k: BigButton(v + " · 估计") for k, v in learning.ROADS.items()}
     self._scroller.add_widgets([self.toggle, self.status, self.last, self.learn_toggle, self.learn_status,
                                 BigButton("样本进度", "响应 / 跟车 / 收油"), *self.progress.values(),
                                 BigButton("驾驶习惯", "加速响应 / 跟车时距 / 收油响应"), *self.habits.values(),
+                                *self.starts.values(),
                                 BigButton("最近一趟偏差", "加速响应 / 跟车时距 / 收油响应"), *self.validation.values(),
                                 BigButton("个性化控制", "未启用 · 仅学习"),
                                 BigButton("采集范围", "特斯拉 · D 挡 · 约 10 Hz"),
@@ -237,6 +239,7 @@ class DrivingShadowLayout(NavScroller):
     self.learn_status.set_value(state)
     profile = road.read(learning.ROOT / "profile.json")
     for key, value in learning.display(profile).items():
+      self.starts[key].set_value(learning.start_text(profile, key))
       self.habits[key].set_value(learning.habit_text(profile, key))
       self.validation[key].set_value(learning.habit_text(profile, key, "last_trip_error"))
       self.progress[key].set_value(value)

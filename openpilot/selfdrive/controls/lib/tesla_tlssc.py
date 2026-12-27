@@ -2,6 +2,8 @@ import json
 import math
 import os
 import time
+from typing import NamedTuple
+
 import numpy as np
 
 from opendbc.car.interfaces import ACCEL_MAX
@@ -124,6 +126,15 @@ def read_tlssc_enabled(param_path: str = TLSSC_PARAM_PATH) -> bool:
     return False
 
 
+class GreenWait(NamedTuple):
+  start: float
+  stamp: int
+  session: int
+  first_green: float
+  timeout: float
+  positive: bool = False
+
+
 class TeslaTlsscController:
   """Conservative Tesla 0x25D TLSSC red-light smooth stopping controller with 0x238 highway suppression.
 
@@ -209,7 +220,7 @@ class TeslaTlsscController:
   def _reset_launch(self) -> None:
     self.launch_resumed = False
     self.launch_flicker = None  # since when the model's stop flag shows during a running start
-    self.launch_wait = None  # (start, model timestamp, stop session) before first assist only
+    self.launch_wait: GreenWait | None = None
     self.launch_until = -10.0
     self.launch_accel = 0.0
     self.launch_active = False
@@ -291,17 +302,26 @@ class TeslaTlsscController:
                   and math.isfinite(a_e2e) and math.isfinite(model_a) and min(a_e2e, model_a) > LAUNCH_E2E_ABORT
                   and model_ns > 0)
       if eligible and self.launch_wait is None:
-        self.launch_wait = (self.now, model_ns, self.session_id)
-      if eligible:
-        start, stamp, session = self.launch_wait
-        eligible = (0 <= self.now-start < MODEL_WAIT_S and session == self.session_id and model_ns >= stamp)
-      if eligible and (model_stop or model_ns == stamp or min(a_e2e, model_a) <= 0.):
-        self.launch_wait = (start, model_ns, session)
-        self.launch_accel = 0.
-        self._publish_ui_state(self.now, False)
-        return False, 0.
+        self.launch_wait = GreenWait(self.now, model_ns, self.session_id, self.green_last,
+                                     self.launch_profile.get("model_wait_s", MODEL_WAIT_S))
+      wait = self.launch_wait
+      ready = False
+      if eligible and wait is not None:
+        elapsed = self.now - wait.start
+        extended = elapsed >= MODEL_WAIT_S
+        eligible = (0 <= elapsed < wait.timeout and wait.session == self.session_id and model_ns >= wait.stamp
+                    and (not extended or self.green_last > wait.first_green))
+        # After the normal deadline require two consecutive fresh, positive model outputs.
+        positive = not model_stop and min(a_e2e, model_a) > 0.
+        fresh = model_ns > wait.stamp
+        ready = positive and fresh and (not extended or (wait.positive and model_ns - wait.stamp <= 100_000_000))
+        if eligible and not ready:
+          self.launch_wait = wait._replace(stamp=model_ns, positive=positive and (fresh or wait.positive))
+          self.launch_accel = 0.
+          self._publish_ui_state(self.now, False)
+          return False, 0.
       self.launch_wait = None
-      allowed = eligible and not model_stop
+      allowed = eligible and ready
       if allowed:
         self.launch_resumed = True
         self.launch_accel = self.launch_profile["a_start"]

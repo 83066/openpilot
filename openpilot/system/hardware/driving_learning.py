@@ -102,12 +102,47 @@ class Trip:
     self.kind = None
     self.since = 0
     self.last_lift = 0
+    self.starts = deque(maxlen=40)
 
   def add(self, key, value):
     # Cap one trip's contribution and memory, regardless of how long the journey is.
     values = self.data["cells"].setdefault(key, [])
     if len(values) < 120:
       values.append(round(value, 4))
+
+  def observe_start(self, r, kind):
+    # Only learn measured motion after a deliberate pedal input from rest.
+    # A shift in lead identity or a missing stream invalidates the entire window.
+    lead, second = r["leads"]
+    pct = r.get("pedal_pct")
+    if (r["brake"] or r["blinker"] or second or pct is None or not 0 <= pct <= 100
+        or not r.get("pedal_ns") or not 0 <= r["read_ns"] - r["pedal_ns"] <= .2 * SECOND
+        or (lead and (lead["m"] < 4 or lead["m"] > 35 or (lead["id"] < 0 and (lead.get("prob") or 0) < .85)))):
+      self.starts.clear()
+      return
+    if self.starts:
+      prev = self.starts[-1]
+      old = prev["leads"][0]
+      if (r["pedal_ns"] <= prev["pedal_ns"] or bool(old) != bool(lead)
+          or any(r["stamps"].get(k, 0) <= prev["stamps"].get(k, 0) for k in ("carState", "radarState"))
+          or (lead and (lead["id"] != old["id"] or abs(lead["m"] - old["m"] - old["rel_ms"] * (r["ns"] - prev["ns"]) / SECOND) > .6))):
+        self.starts.clear()
+    if not self.starts and (not r.get("stopped") or pct > 1. or abs(r["kph"]) > .3):
+      return
+    self.starts.append(r)
+    first = next((x for x in self.starts if x["pedal_pct"] >= 3.), None)
+    if first is None:
+      return
+    if (first["ns"] - self.starts[0]["ns"] < .5 * SECOND or abs(first["kph"]) > .5
+        or (lead and lead["rel_ms"] < 0.) or pct < 1.):
+      self.starts.clear()
+      return
+    dt = (r["ns"] - first["ns"]) / SECOND
+    if dt >= 1.:
+      a = (r["kph"] - first["kph"]) / (3.6 * dt)
+      if .15 <= a <= 2.5 and not r.get("stopped") and not r["model_stop"]:
+        self.add(f"{kind}/start/{'queue' if lead else 'clear'}", a)
+      self.starts.clear()
 
   def feed(self, r):
     t = r["ns"]
@@ -117,10 +152,13 @@ class Trip:
     self.data["last"] = t
     kind = classify(r) if manual(r) else None
     if kind != self.kind or r.get("interrupted") or not 0.05 <= (t - last) / SECOND <= 0.2:
+      self.starts.clear()
       self.since = t
       self.kind = kind
       self.window.clear()
       self.history.clear()
+    if kind:
+      self.observe_start(r, kind)
     if not kind or t - self.since < 2 * SECOND or r["brake"] or r["blinker"] or r["model_stop"] or r["kph"] < 10:
       self.window.clear()
       self.history.clear()
@@ -192,6 +230,20 @@ def habit_text(report, kind, field="median"):
     return " / ".join(parts)
   except (KeyError, TypeError, ValueError, AttributeError):
     return "等待样本"
+
+
+def start_text(report, kind):
+  parts = []
+  for scene in ("clear", "queue"):
+    try:
+      cell = report["cells"][f"{kind}/start/{scene}"]
+      value = cell["median"]
+      if not math.isfinite(value) or not .15 <= value <= 2.5:
+        raise ValueError
+      parts.append(f"{value:.2f}" if cell["trips"] >= 5 and cell["windows"] >= 20 else f'{cell["windows"]}/20次 {cell["trips"]}/5趟')
+    except (KeyError, TypeError, ValueError):
+      parts.append("--")
+  return " / ".join(parts)
 
 
 def aggregate(trips):

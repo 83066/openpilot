@@ -228,6 +228,7 @@ class Car:
       CS_SP.roadSpeedCapKph = self.road_speed.update(can_list, CS, self.sm, self.CI.CC._lat_only_mode)
       CS_SP.roadSpeedAheadDistance = self.road_speed.ahead_distance()
       CS_SP.roadSpeedSyncActive = self.road_speed.automatic_setting
+      CS_SP.roadSpeedVerifiedSignKph = self.road_speed.verified_sign()
     return CS, CS_SP, RD
 
   def state_publish(self, CS: car.CarState, CS_SP: custom.CarStateSP, RD: structs.RadarDataT | None):

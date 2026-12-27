@@ -850,6 +850,26 @@ class TestLeadTrendAndThreeTierReplay(unittest.TestCase):
     self.assertTrue(active)
     self.assertAlmostEqual(accel, cfg_mod.LEAD_LAUNCH_PROFILES[1]["a_start"], places=3)
 
+  def test_fast_follow_model_release_no_p4(self):
+    for case in ("release", "cached", "stale", "still_stopped", "braking", "signal", "sensor", "second_target", "driver", "p4", "mpc_stop"):
+      c = self._make(2)
+      for i in range(6):
+        ns = 1_000_000_000 + i * 50_000_000
+        gap = 5. + i * .075
+        c.observe_lead_trend(v_ego=0., lead_present=True, d_rel=gap, v_lead=1.5, v_rel=1.5,
+                             red_light_blocking=False, track_id=7, radar_ns=ns)
+        release = i == 5
+        block = case if release and case in ("signal", "sensor", "second_target", "driver", "p4", "mpc_stop") else None
+        stop = not release or case == "still_stopped"
+        model_ns = ns + ({"cached": -50_000_000, "stale": 110_000_000}.get(case, 0) if release else 0)
+        prior = c.release_motion(permitted=True, block=block, model_stop=stop, hesitates=False, model_ns=model_ns,
+                                 model_a=-.1 if case == "braking" else .1, mpc_a=.3, observation=(ns, 7, gap, 1.5, 1.5))
+        active, _ = c.update(0., not stop and not block, True, False, True, gap, 1.5, 1.5, .3, False, .1,
+                             radar_ns=ns, track_id=7, prior_motion=prior, p4_blocked=False)
+        self.assertEqual(active, release and case == "release", (case, i))
+        if release and case != "release":
+          self.assertIsNone(prior, case)
+
   def test_prior_motion_credit_requires_continuity_and_current_permission(self):
     def run(*, age=50, track=7, gap=5.3, speed=1.5, stopped=False, mpc=.12, blocked=False, level=2):
       controller = self._make(level)

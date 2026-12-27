@@ -116,6 +116,7 @@ class TeslaSpeedLimitAssist:
     self._confirmed_lim_kph = 0.0
     self._pending_lim_kph = 0.0
     self._pending_timer = 0.0
+    self._fixed_target = None
     self._v_cap = None  # ramped speed cap in m/s
     self._prev_v_cruise = None
     self._override_lim_kph = 0.0
@@ -126,6 +127,7 @@ class TeslaSpeedLimitAssist:
     self._cfg_cnt += 1
 
   def reset(self):
+    self._fixed_target = None
     self._v_cap = None
     self._confirmed_lim_kph = self._pending_lim_kph = 0.0
     self._pending_timer = 0.0
@@ -142,17 +144,21 @@ class TeslaSpeedLimitAssist:
       return lim_kph * 1.10
     return lim_kph
 
+  def _confirmed_target(self):
+    return self._fixed_target or self.apply_offset_kph(self._confirmed_lim_kph, self._mode)
+
   def sync_ceiling_kph(self, lim_ms: float) -> float:
     if not self._mode:
       return 130.
     # A pending, missing or invalid sign must never authorize an upward tick.
     if not SLA_MIN_VALID_KPH <= lim_ms * CV.MS_TO_KPH <= SLA_MAX_VALID_KPH or self._pending_lim_kph or not self._confirmed_lim_kph:
       return 0.
-    return self.apply_offset_kph(self._confirmed_lim_kph, self._mode)
+    return self._confirmed_target()
 
   def update(self, v_ego: float, v_cruise: float, lim_ms: float, enabled: bool, gas_pressed: bool,
-             dt: float = DT_MDL, v_cruise_driver: float | None = None, *, automatic_setting=False) -> float:
+             dt: float = DT_MDL, v_cruise_driver: float | None = None, *, automatic_setting=False, verified_sign=0., road_cap=0.) -> float:
     self._refresh_config()
+    self._fixed_target = None
     if self._mode == 0 or not enabled or gas_pressed:
       self.reset()
       return v_cruise
@@ -187,11 +193,18 @@ class TeslaSpeedLimitAssist:
         self._override_lim_kph = 0.0
         self._pending_timer = 0.0
 
+    # One offset for the same confirmed sign. Keep independent lower signs, unconfirmed
+    # transitions, map previews and the explicit unoffset/+5 modes as separate constraints.
+    if (self._mode == 3 and not self._pending_lim_kph and 20 <= verified_sign <= 130
+        and abs(verified_sign - lim_kph) < .1 and abs(verified_sign - self._confirmed_lim_kph) < .1
+        and verified_sign <= road_cap <= min(130., verified_sign + 10.)):
+      self._fixed_target = road_cap
+
     if self._override_lim_kph > 0.0 and abs(self._confirmed_lim_kph - self._override_lim_kph) < 1.0:
       self._v_cap = v_cruise
       return v_cruise
 
-    target_ms = self.apply_offset_kph(self._confirmed_lim_kph, self._mode) * CV.KPH_TO_MS
+    target_ms = self._confirmed_target() * CV.KPH_TO_MS
     if target_ms >= v_cruise:
       self._v_cap = v_cruise
       return v_cruise
@@ -1330,6 +1343,7 @@ class LeadPullawayLaunchController:
     self.p4_radar = p4_radar if p4_radar is not None else P4RadarUdpClient()
 
   def _reset_trend(self):
+    self._release_sample = None
     self._trend_track_id: int | None = None
     self._trend_radar_ns: int | None = None
     self._trend_d0 = 0.0
@@ -1393,6 +1407,24 @@ class LeadPullawayLaunchController:
     return (model_stop and self._go_ns[1] - self._go_ns[0] >= HESITATE_CONFIRM_S * 1e9
             and (self._active or self._confirm_s > 0. or self.trend_ready))
 
+  def release_motion(self, *, permitted, block, model_stop, hesitates, model_ns, model_a, mpc_a, observation):
+    previous, self._release_sample = self._release_sample, None
+    if not permitted or not self.trend_ready or model_ns <= 0:
+      return None
+    # Preserve the existing MPC hold path. A model-only hold can only help AFTER the stop clears.
+    if block == "mpc_stop" and hesitates and 0. < mpc_a < .1:
+      self._release_sample = (model_ns, observation, False)
+    elif block is None and model_stop and not hesitates and model_a >= 0. and mpc_a >= LEAD_LAUNCH_MPC_MIN_A:
+      self._release_sample = (model_ns, observation, True)
+    if previous is None or block is not None:
+      return None
+    stamp, motion, model_only = previous
+    if not 0 < model_ns - stamp <= 100_000_000:
+      return None
+    if (not model_stop and model_a > 0.) or (not model_only and hesitates):
+      return motion
+    return None
+
   def limit_hesitant(self, active: bool, a_cmd: float, *, model_hesitates: bool, model_a: float) -> tuple[bool, float]:
     """Call after update(). A launch the model hesitated on stays gentle until the model wants to go, and ends if it brakes."""
     if not active:
@@ -1414,6 +1446,7 @@ class LeadPullawayLaunchController:
     self._relax_a = None
     self._hesitant = False
     self._from_stop = False
+    self._rolling_speed = None
     self._radar_ns = None
     self._cached_lead = False
     self._track = None
@@ -1426,7 +1459,7 @@ class LeadPullawayLaunchController:
              lead_present: bool, d_rel: float, v_lead: float, v_rel: float,
              mpc_a: float, mpc_should_stop: bool, e2e_a: float, dt: float = DT_MDL,
              op_active: bool | None = None, track_id: int = -1, p4_blocked: bool | None = None,
-             radar_ns: int | None = None, prior_motion: tuple[int, int, float, float, float] | None = None) -> tuple[bool, float]:
+             radar_ns: int | None = None, ego_moving: bool = False, prior_motion: tuple[int, int, float, float, float] | None = None) -> tuple[bool, float]:
     self._refresh_config()
     p = self._profile
     if p4_blocked is None:
@@ -1492,11 +1525,19 @@ class LeadPullawayLaunchController:
       self.reset()
       return False, 0.0
 
-    # Until actual ego movement, hold the initial assist. Never accumulate
-    # acceleration while waiting for the vehicle to respond.
+    # A confirmed roll can precede 0.3 m/s. Require two increasing observations
+    # and leave both the normal jerk limit and the MPC candidate intact.
     if self._from_stop and self._radar_ns is not None and v_ego < .3:
-      self._a_cmd = p["a_start"]
+      rolling = (self._level == 2 and ego_moving and .15 <= v_ego and not self._cached_lead
+                 and v_rel >= p["v_rel_min"] and v_lead >= p["v_lead_min"] and d_rel >= p["d_rel_min"]
+                 and mpc_a > p["a_start"] and e2e_a > 0.)
+      if rolling and self._rolling_speed is not None and v_ego > self._rolling_speed:
+        self._a_cmd = min(mpc_a, p["a_max"], self._a_cmd + p["jerk"] * dt)
+      else:
+        self._a_cmd = p["a_start"]
+      self._rolling_speed = v_ego if rolling else None
     elif not self._cached_lead:
+      self._rolling_speed = None
       self._a_cmd = min(p["a_max"], self._a_cmd + p["jerk"] * dt)
     return True, self._a_cmd
 

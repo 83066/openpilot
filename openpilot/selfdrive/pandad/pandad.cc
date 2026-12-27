@@ -137,6 +137,7 @@ void fill_panda_state(cereal::PandaState::Builder &ps, cereal::PandaState::Panda
   ps.setControlsAllowedLateral(health.controls_allowed_sp_pkt & 1);
   ps.setControlsAllowedLongitudinal((health.controls_allowed_sp_pkt >> 1) & 1);
   const auto caps = health.controls_allowed_sp_pkt & TESLA_CAPS_MASK;
+  ps.setTeslaCapabilityReader(true);
   ps.setTeslaCapabilitiesKnown(caps == TESLA_CAPS_V1 || caps == TESLA_CAPS_V1_LONG || caps == TESLA_CAPS_V1_WHEEL);
   ps.setTeslaLongConfigured(caps == TESLA_CAPS_V1_LONG || caps == TESLA_CAPS_V1_WHEEL);
   ps.setTeslaWheelConfigured(caps == TESLA_CAPS_V1_WHEEL);
@@ -441,7 +442,7 @@ void pandad_main_thread(std::string serial) {
   }
 
   if (!do_exit) {
-    LOGW("connected to panda");
+    LOGW("connected to panda (TESLA_CAPS_V1_RX)");
     pandad_run(panda);
   }
 

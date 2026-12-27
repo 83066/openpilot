@@ -14,7 +14,7 @@ from openpilot.common.road_limits import PREVIEW_MAX_DECEL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.tesla_custom_config import GAS_COAST_PROFILES, load_config as load_custom_config
-from openpilot.selfdrive.controls.lib.tesla_tlssc import LAUNCH_E2E_ABORT, MODEL_WAIT_S, TeslaTlsscController
+from openpilot.selfdrive.controls.lib.tesla_tlssc import LAUNCH_E2E_ABORT, TeslaTlsscController
 from openpilot.selfdrive.controls.lib.tesla_drive_assist import (
   AutoPersonalityController,
   ConditionalExperimentalController,
@@ -135,7 +135,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.tesla_cem = ConditionalExperimentalController()
     self.hybrid_lat_only = HybridLatOnlyController()
     self.lead_pullaway = LeadPullawayLaunchController()
-    self._lead_observation = None
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -156,6 +155,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     LongitudinalPlannerSP.update(self, sm)
 
     v_ego = sm['carState'].vEgo
+    # At standstill the speed filter can ring through zero (~-4e-24 m/s on route 132).
+    if self.CP.brand == "tesla" and sm['carState'].standstill and -1e-6 < v_ego < 0.:
+      v_ego = 0.
     personality = self.auto_personality.update(v_ego, sm['selfdriveState'].personality)
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
@@ -193,10 +195,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     except KeyError:
       fresh = False
       _sla_lim_ms = 0.0
+    verified = fresh and self.CP.brand == "tesla" and self.CP.openpilotLongitudinalControl
     legacy_target = self.tesla_sla.update(
       v_ego, v_cruise, _sla_lim_ms,
       not long_control_off and not sm['controlsState'].forceDecel,
       sm['carState'].gasPressed, self.dt, v_cruise_driver=v_cruise_driver,
+      verified_sign=getattr(sm["carStateSP"], "roadSpeedVerifiedSignKph", 0.) if verified else 0.,
+      road_cap=getattr(sm["carStateSP"], "roadSpeedCapKph", 0.) if verified else 0.,
       automatic_setting=fresh and getattr(sm["carStateSP"], "roadSpeedSyncActive", False),
     )
 
@@ -373,14 +378,18 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     waiting = self.tesla_tlssc.launch_wait
     wait_change = (previous_wait is None) != (waiting is None)
     if wait_change or (green_requested and not launch_active and not waiting):
-      elapsed = max(0., time.monotonic() - previous_wait[0]) if previous_wait else 0.
+      elapsed = max(0., time.monotonic() - previous_wait.start) if previous_wait else 0.
       if waiting:
         reason = "model_stop"
       elif launch_active:
         reason = "resumed"
       else:
-        reason = green_block or ("timeout" if previous_wait and elapsed >= MODEL_WAIT_S else "cancelled")
-      cloudlog.info(f"green_launch sid={self.tesla_tlssc.session_id} reason={reason} wait_s={elapsed:.3f}")
+        reason = green_block or ("timeout" if previous_wait and elapsed >= previous_wait.timeout else "cancelled")
+      tl = self.tesla_tlssc
+      cloudlog.info(f"green_launch sid={tl.session_id} reason={reason} wait_s={elapsed:.3f} "
+                    f"v={v_ego:.2f} age={tl.dist_age:.3f} green={tl.green_last is not None} "
+                    f"ambiguous={tl.signal_ambiguous} highway={tl.highway_suppressed} "
+                    f"model_stop={bool(model_stop)} model_a={model_action.desiredAcceleration:.3f}")
     if launch_active:
       output_a_target_e2e = max(output_a_target_e2e, a_launch)
       output_should_stop_e2e = False
@@ -408,16 +417,17 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     same_lead = self.mpc.source == LongitudinalPlanSource.lead0 or (
       self.mpc.source == LongitudinalPlanSource.lead1 and _is_same_target(_lead_one, sm['radarState'].leadTwo))
     lead_ok = lead_block is None and (not model_stop or model_hesitates) and same_lead
-    # Observe one prior motion sample while MPC still holds. Never retain an actuator request.
-    prior = self._lead_observation
-    self._lead_observation = None
-    if (lead_block == "mpc_stop" and model_hesitates and lead_trend_ready and same_lead and not red_light_blocking
-        and not p4_blocked and 0. < output_a_target_mpc < .1):
-      self._lead_observation = (sm.logMonoTime["radarState"], _lead_one.radarTrackId, _lead_one.dRel, _lead_one.vLead, _lead_one.vRel)
+    # Carry only motion evidence across one blocked tick, never an acceleration request.
+    prior = self.lead_pullaway.release_motion(
+      permitted=lead_trend_ready and same_lead and not red_light_blocking and not p4_blocked,
+      block=lead_block, model_stop=model_stop, hesitates=model_hesitates, model_ns=sm.logMonoTime["modelV2"],
+      model_a=min(output_a_target_e2e, float(model_action.desiredAcceleration)), mpc_a=output_a_target_mpc,
+      observation=(sm.logMonoTime["radarState"], _lead_one.radarTrackId, _lead_one.dRel, _lead_one.vLead, _lead_one.vRel))
     lead_launch_active, a_lead_launch = self.lead_pullaway.update(
       v_ego=v_ego,
       engaged=lead_ok,
-      prior_motion=prior if model_hesitates and lead_trend_ready and not red_light_blocking else None,
+      prior_motion=prior,
+      ego_moving=not model_stop and not sm["carState"].standstill and sm["carState"].aEgo > .1,
       sensors_valid=launch_valid,
       track_id=_lead_one.radarTrackId,
       radar_ns=sm.logMonoTime["radarState"],
@@ -465,7 +475,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                    output_should_stop_mpc, model_action.desiredAcceleration, lead_launch_active, relax_active,
                    green=launch_active, model_stop=model_stop, sid=self.tesla_tlssc.session_id,
                    reason=green_block or ("model_stop" if model_stop else "model_recheck" if waiting else None),
-                   wait_s=max(0., now_ns*1e-9 - waiting[0]) if waiting else 0.,
+                   wait_s=max(0., now_ns*1e-9 - waiting.start) if waiting else 0.,
                    trend=lead_trend_ready)
     if relax_active:
       output_a_target_mpc = a_relax

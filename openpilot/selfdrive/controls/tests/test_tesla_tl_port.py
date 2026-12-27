@@ -625,6 +625,30 @@ class TestGreenModelWait(unittest.TestCase):
         self.assertFalse(out[0], case)
       self.assertFalse(c.launch_assist(.05, .2, allowed=True, model_ns=99, model_a=.2)[0], case)
 
+  def test_fast_green_wait_needs_live_green_and_two_new_go_frames(self):
+    for case in ("release", "timeout", "red", "cached", "driver", "veto", "repeat", "brake", "session"):
+      c, sm, t = self.start(2)
+      origin = t
+      for i in range(1, 56):
+        t = origin + i * .05
+        sm.stamp(t)
+        sm["carState"].gasPressed = case == "driver" and i == 23
+        ts = origin if case == "cached" else origin + (i // 10) * .5
+        light = sim.RED if case == "red" and i >= 20 else sim.GREEN
+        c.update(sm, 0., 0., False, now=t, tlssc_data=dict(frame(ts, light, 3.), ts=ts))
+        if case == "session" and i == 23:
+          c.session_id += 1
+        stop = i < (54 if case == "timeout" else 25)
+        ns = min(i, 25) if case == "repeat" else i
+        a = -.8 if case == "brake" and i == 23 else .15
+        active, accel = c.launch_assist(0., a, allowed=not (case == "veto" and i == 23),
+                                        model_ns=(ns+7)*50_000_000, model_stop=stop, model_a=a)
+        if case == "release" and i == 26:
+          self.assertTrue(active)
+          self.assertEqual(accel, c.launch_profile["a_start"])
+          break
+        self.assertEqual((active, accel), (False, 0.), (case, i))
+
   def test_wait_cancellation_is_terminal(self):
     for case in ("timeout", "stop_return", "dark", "driver", "veto", "near", "p4", "session", "old_model",
                  "cached_green", "moving", "hard_brake", "missing"):

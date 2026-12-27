@@ -188,6 +188,7 @@ def approach_distance(speed, ahead):
 
 
 SYNC_STATES = {"disabled": "已关闭", "bus": "未识别车辆总线", "restart": "下一行程生效", "offline": "等待 Panda",
+               "pandad_legacy": "旧版 pandad · 仅 OP 限速", "h7_legacy": "Panda 能力缺失 · 仅 OP 限速",
                "unknown": "固件能力未知·同步停用", "no_long": "固件未开放纵向", "mode": "等待 Tesla 纵向模式",
                "firmware": "固件未开放同步", "locked": "安全层未放行", "stale": "等待车辆报文", "units": "仅支持公里制",
                "idle": "等待全控", "ready": "就绪", "pending": "等待原车反馈", "manual": "驾驶员调速",

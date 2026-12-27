@@ -32,7 +32,7 @@ CONTROL_MODE_LABELS = ["全控", "混控"]
 LAUNCH_PROFILES = {
   0: {"a_start": 0.35, "a_max": 1.00, "jerk": 1.2},
   1: {"a_start": 0.50, "a_max": 1.35, "jerk": 1.6},
-  2: {"a_start": 0.65, "a_max": 1.85, "jerk": 2.1},
+  2: {"a_start": 0.65, "a_max": 1.85, "jerk": 2.1, "model_wait_s": 2.5},
 }
 
 TLSSC_BRAKE_PROFILES = {

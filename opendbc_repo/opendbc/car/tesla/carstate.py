@@ -305,11 +305,11 @@ class CarState(CarStateBase, CarStateExt):
           "fused_lim_kph": float(ret_sp.speedLimit * CV.MS_TO_KPH),
         }
         if payload != self.tlssc_last_payload:
-          self.tlssc_last_payload = payload
           tmp_path = "/dev/shm/tesla_tlssc.json.tmp"
           with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, separators=(",", ":"))
           os.replace(tmp_path, "/dev/shm/tesla_tlssc.json")
+          self.tlssc_last_payload = payload
       except Exception:
         pass
 

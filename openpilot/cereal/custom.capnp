@@ -463,6 +463,7 @@ struct CarStateSP @0xb86e6369214c01c8 {
   roadSpeedCapKph @2 :Float32;
   roadSpeedAheadDistance @3 :Float32;  # m, only for a confirmed lower limit
   roadSpeedSyncActive @4 :Bool;
+  roadSpeedVerifiedSignKph @5 :Float32;  # confirmed car sign matched to this cap, zero on conflict/preview
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {

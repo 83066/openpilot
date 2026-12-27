@@ -296,7 +296,7 @@ int main(void) {
   // print hello
   print("\n\n\n************************ MAIN START ************************\n");
 
-  print("Config:\n");
+  print("Config: TESLA_CAPS_V1_TX\n");
   print("  Board type: 0x"); puth(hw_type); print("\n");
   print("  MCU UID: "); hexdump((const uint8_t *)UID_BASE, 12);
 

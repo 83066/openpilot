@@ -81,7 +81,7 @@ class TeslaCustomLayoutMici(NavScroller):
       "视觉限速",
       SLA_MODE_LABELS,
       select_callback=self._on_sla_select,
-      description="基于特斯拉视觉+地图融合限速自动平滑压低巡航上限，防区间测速与骤降限速：\n关闭 / 原限速 / +5 / +10%",
+      description="选择 +10% 时，若智能道路限速已确认同一原车限速，使用其公里偏移。来源冲突或失效时保留独立限制。",
     )
     self._cutin_toggle = BigToggle(
       "加塞缓刹",
